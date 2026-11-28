@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -876,6 +877,28 @@ func publicResourceName(header *http.Header, serviceName,
 	return fallback
 }
 
+// clientCanceled reports whether the request failed because its own context
+// was canceled, which for a proxied request means the client went away: it
+// closed a stream, reset the request or dropped the connection.
+func clientCanceled(r *http.Request) bool {
+	return errors.Is(r.Context().Err(), context.Canceled)
+}
+
+// logProxyError logs a request that the backend never answered. A client that
+// hangs up is not a fault of the proxy or the backend, and clients of
+// long-lived streams do it all the time, so that case is only logged at debug
+// level. Everything else is an error.
+func logProxyError(r *http.Request, err error) {
+	if clientCanceled(r) {
+		log.Debugf("Client canceled request %s before the backend "+
+			"answered: %v", r.URL.Path, err)
+
+		return
+	}
+
+	log.Errorf("Error proxying request to backend: %v", err)
+}
+
 // UpdateServices re-configures the proxy to use a new set of backend services.
 func (p *Proxy) UpdateServices(services []*Service) error {
 	// Prepare copies rather than the given services. Callers such as the
@@ -959,7 +982,7 @@ func (p *Proxy) UpdateServices(services []*Service) error {
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request,
 			err error) {
 
-			log.Errorf("Error proxying request to backend: %v", err)
+			logProxyError(r, err)
 
 			if info, ok := r.Context().Value(
 				meteringContextKey{},
