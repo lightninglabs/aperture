@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,6 +13,19 @@ import (
 
 	"github.com/btcsuite/btclog/v2"
 	"github.com/stretchr/testify/require"
+)
+
+const (
+	// proxyErrText is the start of every error level line for a request
+	// the backend did not answer.
+	proxyErrText = "Error proxying request to backend"
+
+	// proxyCancelText is part of the debug level line for a request that
+	// was canceled before the backend answered.
+	proxyCancelText = "canceled before the backend answered"
+
+	// errorLogTimeout bounds every wait in these tests.
+	errorLogTimeout = 5 * time.Second
 )
 
 // lockedBuffer is a log sink that is safe to read while requests are served.
@@ -36,6 +50,9 @@ func (b *lockedBuffer) String() string {
 
 // captureProxyLog redirects the proxy's log, at debug level, into a buffer for
 // the duration of the test.
+//
+// It replaces the package's logger, which is not synchronized, so a test that
+// uses it must not call t.Parallel.
 func captureProxyLog(t *testing.T) *lockedBuffer {
 	t.Helper()
 
@@ -70,62 +87,193 @@ func newErrorLogProxy(t *testing.T, address string) *Proxy {
 	return p
 }
 
-// TestProxyErrorLogClientCancel checks that a client that hangs up while the
-// backend is still working on its request is not reported as an error. Clients
-// of long-lived streams do this routinely, and an error line per hang-up hides
-// real backend failures and trips log based alerts.
-func TestProxyErrorLogClientCancel(t *testing.T) {
-	output := captureProxyLog(t)
+// errorLogHarness is a proxy served by a real HTTP server, in front of a
+// backend that never answers.
+type errorLogHarness struct {
+	// proxy is the proxy under test.
+	proxy *Proxy
 
-	// The backend holds every request open until the test ends, like a
-	// streaming RPC that has nothing to send yet.
-	arrived := make(chan struct{}, 1)
+	// front serves the proxy to clients.
+	front *httptest.Server
+
+	// backendAddr is the address the proxy forwards to.
+	backendAddr string
+
+	// arrived receives a value for every request the backend gets.
+	arrived chan struct{}
+
+	// output is everything the proxy logged.
+	output *lockedBuffer
+}
+
+// newErrorLogHarness starts a silent backend and a TLS server for the proxy
+// in front of it. With http2 the server speaks HTTP/2. A non-zero writeTimeout
+// is set on the server and passed to the proxy, as aperture does.
+func newErrorLogHarness(t *testing.T, http2 bool,
+	writeTimeout time.Duration) *errorLogHarness {
+
+	t.Helper()
+
+	h := &errorLogHarness{
+		arrived: make(chan struct{}, 4),
+		output:  captureProxyLog(t),
+	}
+
+	// The backend holds every request open until its client, the proxy,
+	// gives up or the test ends, like a streaming RPC that has nothing
+	// to send yet.
 	release := make(chan struct{})
 	backend := httptest.NewServer(http.HandlerFunc(
 		func(w http.ResponseWriter, r *http.Request) {
-			arrived <- struct{}{}
-			<-release
+			h.arrived <- struct{}{}
+
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
 		},
 	))
 	t.Cleanup(backend.Close)
 	t.Cleanup(func() { close(release) })
 
-	p := newErrorLogProxy(t, strings.TrimPrefix(backend.URL, "http://"))
+	h.backendAddr = strings.TrimPrefix(backend.URL, "http://")
+	h.proxy = newErrorLogProxy(t, h.backendAddr)
+	h.proxy.SetWriteDeadlineWindow(writeTimeout)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	h.front = httptest.NewUnstartedServer(
+		http.HandlerFunc(h.proxy.ServeHTTP),
+	)
+	h.front.EnableHTTP2 = http2
+	h.front.Config.WriteTimeout = writeTimeout
+	h.front.StartTLS()
+	t.Cleanup(h.front.Close)
 
-	req := httptest.NewRequest(
-		http.MethodGet, "http://proxy/stream", nil,
-	).WithContext(ctx)
-	req.RemoteAddr = "192.0.2.10:1234"
+	return h
+}
 
-	served := make(chan struct{})
-	go func() {
-		defer close(served)
-		p.ServeHTTP(httptest.NewRecorder(), req)
-	}()
+// get sends a request for the given path through the proxy and returns once
+// it has failed, which it always does because the backend never answers.
+func (h *errorLogHarness) get(ctx context.Context, path string) error {
+	req, err := http.NewRequestWithContext(
+		ctx, http.MethodGet, h.front.URL+path, nil,
+	)
+	if err != nil {
+		return err
+	}
+
+	resp, err := h.front.Client().Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	return errors.New("the backend answered: " + resp.Status)
+}
+
+// waitBackend waits until the backend has received a request.
+func (h *errorLogHarness) waitBackend(t *testing.T) {
+	t.Helper()
 
 	select {
-	case <-arrived:
-	case <-time.After(5 * time.Second):
+	case <-h.arrived:
+	case <-time.After(errorLogTimeout):
 		t.Fatal("backend never received the request")
 	}
+}
 
-	// The client goes away while the backend is still busy.
-	cancel()
+// waitLogged waits until the proxy has logged the given text.
+func (h *errorLogHarness) waitLogged(t *testing.T, text string) {
+	t.Helper()
 
-	select {
-	case <-served:
-	case <-time.After(5 * time.Second):
-		t.Fatal("proxy did not return after the client canceled")
+	require.Eventually(t, func() bool {
+		return strings.Contains(h.output.String(), text)
+	}, errorLogTimeout, 10*time.Millisecond, "never logged %q, got:\n%s",
+		text, h.output)
+}
+
+// TestProxyErrorLogClientCancel checks that a client that hangs up while the
+// backend is still working on its request is not reported as an error, over
+// HTTP/1.1 and HTTP/2. Clients of long-lived streams do this routinely, and an
+// error line per hang-up hides real backend failures and trips log based
+// alerts.
+func TestProxyErrorLogClientCancel(t *testing.T) {
+	tests := []struct {
+		name  string
+		http2 bool
+
+		// writeTimeout is far longer than the test, so that a client
+		// that leaves early is told apart from the timeout.
+		writeTimeout time.Duration
+	}{
+		{name: "HTTP/1.1"},
+		{name: "HTTP/2", http2: true},
+		{
+			name:         "HTTP/2 with write timeout",
+			http2:        true,
+			writeTimeout: time.Minute,
+		},
 	}
 
-	logged := output.String()
-	require.NotContains(t, logged, "[ERR]")
-	require.NotContains(t, logged, "Error proxying request to backend")
-	require.Contains(t, logged, "[DBG]")
-	require.Contains(t, logged, "Client canceled request /stream")
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			h := newErrorLogHarness(
+				t, test.http2, test.writeTimeout,
+			)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			failed := make(chan error, 1)
+			go func() {
+				failed <- h.get(ctx, "/stream")
+			}()
+
+			// The client goes away while the backend is busy.
+			h.waitBackend(t)
+			cancel()
+
+			select {
+			case err := <-failed:
+				require.ErrorIs(t, err, context.Canceled)
+			case <-time.After(errorLogTimeout):
+				t.Fatal("client request did not return")
+			}
+
+			h.waitLogged(t, proxyCancelText)
+
+			logged := h.output.String()
+			require.NotContains(t, logged, proxyErrText)
+			require.Contains(
+				t, logged, "[DBG]: Request to backend "+
+					h.backendAddr+"/stream canceled",
+			)
+		})
+	}
+}
+
+// TestProxyErrorLogWriteTimeout checks that a request the proxy's own server
+// cut off is reported as an error. On HTTP/2 the server resets a stream whose
+// write timeout passes before the backend has sent anything, and that cancels
+// the request exactly as a client hanging up does. The client is still
+// waiting, so the backend being too slow must not be blamed on it.
+func TestProxyErrorLogWriteTimeout(t *testing.T) {
+	const writeTimeout = 300 * time.Millisecond
+
+	h := newErrorLogHarness(t, true, writeTimeout)
+
+	// The client is patient: it sets no deadline and never cancels.
+	err := h.get(context.Background(), "/slow")
+	require.Error(t, err)
+	require.NotErrorIs(t, err, context.Canceled)
+
+	h.waitLogged(t, proxyErrText)
+
+	logged := h.output.String()
+	require.Contains(
+		t, logged, "[ERR]: "+proxyErrText+" "+h.backendAddr+
+			"/slow: no answer within the write timeout of 300ms",
+	)
+	require.NotContains(t, logged, proxyCancelText)
 }
 
 // TestProxyErrorLogBackendFailure checks that a backend that cannot be reached
@@ -148,31 +296,137 @@ func TestProxyErrorLogBackendFailure(t *testing.T) {
 	require.Equal(t, http.StatusBadGateway, recorder.Code)
 
 	logged := output.String()
-	require.Contains(t, logged, "[ERR]")
-	require.Contains(t, logged, "Error proxying request to backend")
-	require.NotContains(t, logged, "Client canceled request")
+	require.Contains(
+		t, logged, "[ERR]: "+proxyErrText+" "+address+"/unary: ",
+	)
+	require.NotContains(t, logged, proxyCancelText)
 }
 
-// TestClientCanceled checks that only a canceled request context counts as the
-// client going away. A deadline that expires is a timeout, and an error that
-// merely says "canceled" while the client is still there comes from the proxy
-// or the backend.
-func TestClientCanceled(t *testing.T) {
-	live := httptest.NewRequest(http.MethodGet, "http://proxy/", nil)
-	require.False(t, clientCanceled(live))
-
+// TestLogProxyError checks which failures of a proxied request count as a
+// cancellation, and that the logged path cannot pass for another log line.
+func TestLogProxyError(t *testing.T) {
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
-	require.True(t, clientCanceled(live.WithContext(canceledCtx)))
 
 	expiredCtx, cancelExpired := context.WithDeadline(
 		context.Background(), time.Unix(0, 0),
 	)
 	defer cancelExpired()
-	require.False(t, clientCanceled(live.WithContext(expiredCtx)))
 
-	// The error alone does not decide it.
+	// withStart returns the context of a request that the proxy began
+	// serving the given time ago.
+	withStart := func(ctx context.Context, ago time.Duration,
+		http2 bool) context.Context {
+
+		return context.WithValue(
+			ctx, proxiedRequestContextKey{}, proxiedRequest{
+				start: time.Now().Add(-ago),
+				http2: http2,
+			},
+		)
+	}
+
+	const window = time.Minute
+	refused := errors.New("dial tcp 127.0.0.1:1: connection refused")
+
+	tests := []struct {
+		name string
+		ctx  context.Context
+		err  error
+
+		// wantErr is true if the failure must be logged as an error.
+		wantErr bool
+
+		// wantText must be part of the logged line.
+		wantText string
+	}{
+		{
+			name:     "canceled request",
+			ctx:      canceledCtx,
+			err:      context.Canceled,
+			wantText: proxyCancelText,
+		},
+		{
+			// Only the error says canceled, the request is still
+			// wanted.
+			name:    "cancel error on a live request",
+			ctx:     context.Background(),
+			err:     context.Canceled,
+			wantErr: true,
+		},
+		{
+			// A real backend failure that coincides with the
+			// client leaving.
+			name:     "backend error on a canceled request",
+			ctx:      canceledCtx,
+			err:      refused,
+			wantErr:  true,
+			wantText: "connection refused",
+		},
+		{
+			name:    "expired deadline",
+			ctx:     expiredCtx,
+			err:     context.DeadlineExceeded,
+			wantErr: true,
+		},
+		{
+			name:     "HTTP/2 canceled before the write timeout",
+			ctx:      withStart(canceledCtx, time.Second, true),
+			err:      context.Canceled,
+			wantText: proxyCancelText,
+		},
+		{
+			name:     "HTTP/2 canceled at the write timeout",
+			ctx:      withStart(canceledCtx, window, true),
+			err:      context.Canceled,
+			wantErr:  true,
+			wantText: "no answer within the write timeout of 1m0s",
+		},
+		{
+			// The write timeout does not cancel HTTP/1 requests,
+			// so this is the client leaving late.
+			name:     "HTTP/1 canceled after the write timeout",
+			ctx:      withStart(canceledCtx, 2*window, false),
+			err:      context.Canceled,
+			wantText: proxyCancelText,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			output := captureProxyLog(t)
+
+			p := &Proxy{writeDeadlineWindow: window}
+			req := httptest.NewRequest(
+				http.MethodGet, "http://backend/a%20b", nil,
+			).WithContext(test.ctx)
+			p.logProxyError(req, test.err)
+
+			logged := output.String()
+			require.Contains(t, logged, "backend/a%20b")
+			require.Contains(t, logged, test.wantText)
+
+			if test.wantErr {
+				require.Contains(
+					t, logged, "[ERR]: "+proxyErrText,
+				)
+
+				return
+			}
+
+			require.Contains(t, logged, "[DBG]: ")
+			require.NotContains(t, logged, proxyErrText)
+		})
+	}
+
+	// Without a write timeout, as with writetimeout set to 0, no canceled
+	// request is blamed on it.
 	output := captureProxyLog(t)
-	logProxyError(live, context.Canceled)
-	require.Contains(t, output.String(), "[ERR]")
+	p := &Proxy{}
+	req := httptest.NewRequest(
+		http.MethodGet, "http://backend/stream", nil,
+	).WithContext(withStart(canceledCtx, time.Hour, true))
+	p.logProxyError(req, context.Canceled)
+	require.Contains(t, output.String(), proxyCancelText)
+	require.NotContains(t, output.String(), proxyErrText)
 }
