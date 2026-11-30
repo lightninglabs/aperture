@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -27,6 +28,24 @@ import (
 // receiptContextKey is the context key used to pass Payment-Receipt headers
 // from the authentication check to the response modifier.
 type receiptContextKey struct{}
+
+// proxiedRequestContextKey is the context key used to pass what the error
+// handler of the reverse proxy needs to know about the client's request.
+type proxiedRequestContextKey struct{}
+
+// proxiedRequest describes a client request that was handed to a backend.
+type proxiedRequest struct {
+	// start is when the proxy began serving the request.
+	start time.Time
+
+	// http2 is true if the client sent the request over HTTP/2.
+	http2 bool
+}
+
+// writeTimeoutSlack is how far short of the write timeout a canceled request
+// may be and still count as cut off by that timeout. The server arms the
+// timeout slightly before the proxy notes the start of the request.
+const writeTimeoutSlack = 100 * time.Millisecond
 
 const (
 	// formatPattern is the pattern in which the request log will be
@@ -306,6 +325,13 @@ func New(auth auth.Authenticator, services []*Service,
 //
 //nolint:gocyclo
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Note when the request arrived and how, for the error handler of the
+	// reverse proxy: see logProxyError.
+	proxied := proxiedRequest{
+		start: time.Now(),
+		http2: r.ProtoMajor == 2,
+	}
+
 	// Parse and log the remote IP address. We also need the parsed IP
 	// address for the freebie count.
 	remoteIP := p.clientIP(r)
@@ -627,7 +653,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// If we got here, it means everything is OK to pass the request to the
 	// service backend via the reverse proxy.
-	proxyBackend.ServeHTTP(w, r)
+	proxyBackend.ServeHTTP(w, r.WithContext(context.WithValue(
+		r.Context(), proxiedRequestContextKey{}, proxied,
+	)))
 }
 
 // canonicalizeRequestPath rejects paths that a backend could resolve to another
@@ -876,6 +904,70 @@ func publicResourceName(header *http.Header, serviceName,
 	return fallback
 }
 
+// requestCanceled reports whether a proxied request failed for no other reason
+// than that it was canceled before the backend answered. Both the request's
+// own context and the error must say so: an error that merely mentions a
+// cancellation while the request is still wanted comes from the proxy or the
+// backend, and a backend error that happens to coincide with a cancellation is
+// still a backend error.
+func requestCanceled(r *http.Request, err error) bool {
+	return errors.Is(r.Context().Err(), context.Canceled) &&
+		errors.Is(err, context.Canceled)
+}
+
+// cutOffByWriteTimeout reports whether a canceled request was most likely
+// canceled by the proxy's own server. An HTTP/2 server resets a stream whose
+// write timeout passes before the backend has sent anything, and that cancels
+// the request just as a client hanging up does. The client is still waiting in
+// that case, so it is the backend that was too slow. HTTP/1 requests are not
+// canceled by the write timeout.
+func (p *Proxy) cutOffByWriteTimeout(r *http.Request) bool {
+	if p.writeDeadlineWindow <= 0 {
+		return false
+	}
+
+	proxied, ok := r.Context().Value(
+		proxiedRequestContextKey{},
+	).(proxiedRequest)
+	if !ok || !proxied.http2 {
+		return false
+	}
+
+	return time.Since(proxied.start) >=
+		p.writeDeadlineWindow-writeTimeoutSlack
+}
+
+// logProxyError logs a request that the backend never answered.
+//
+// A request that was canceled before the backend answered is only logged at
+// debug level. In nearly all cases the client went away: it closed a stream,
+// reset the request or dropped its connection. That is not a fault of the
+// proxy or the backend, and clients of long-lived streams do it all the time.
+// Requests in flight when the proxy shuts down end the same way.
+//
+// Everything else is an error, including a request the proxy itself cut off
+// because the backend did not answer within the write timeout.
+func (p *Proxy) logProxyError(r *http.Request, err error) {
+	// The request is the one sent to the backend, so its URL names the
+	// backend and the path after any rewrite.
+	target := r.URL.Host + r.URL.EscapedPath()
+
+	switch {
+	case !requestCanceled(r, err):
+		log.Errorf("Error proxying request to backend %s: %v", target,
+			err)
+
+	case p.cutOffByWriteTimeout(r):
+		log.Errorf("Error proxying request to backend %s: no answer "+
+			"within the write timeout of %v: %v", target,
+			p.writeDeadlineWindow, err)
+
+	default:
+		log.Debugf("Request to backend %s canceled before the "+
+			"backend answered: %v", target, err)
+	}
+}
+
 // UpdateServices re-configures the proxy to use a new set of backend services.
 func (p *Proxy) UpdateServices(services []*Service) error {
 	// Prepare copies rather than the given services. Callers such as the
@@ -959,7 +1051,7 @@ func (p *Proxy) UpdateServices(services []*Service) error {
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request,
 			err error) {
 
-			log.Errorf("Error proxying request to backend: %v", err)
+			p.logProxyError(r, err)
 
 			if info, ok := r.Context().Value(
 				meteringContextKey{},
