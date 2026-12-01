@@ -19,6 +19,8 @@ env:
 
   # If you change this value, please change it in the following files as well:
   # /Dockerfile
+  # /tools/Dockerfile
+  # /pricesrpc/Dockerfile
   GO_VERSION: 1.26.11
 
 jobs:
