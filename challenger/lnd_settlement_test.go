@@ -2,6 +2,7 @@ package challenger
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"sort"
 	"sync"
@@ -83,6 +84,9 @@ type fakeLnd struct {
 	// calls records the order of the list and subscribe calls.
 	calls []string
 
+	// listSizes records the page size asked for by each list call.
+	listSizes []uint64
+
 	// listFails makes ListInvoices fail.
 	listFails bool
 
@@ -135,6 +139,7 @@ func (f *fakeLnd) ListInvoices(ctx context.Context,
 
 	f.mu.Lock()
 	f.calls = append(f.calls, "list")
+	f.listSizes = append(f.listSizes, r.NumMaxInvoices)
 	blocks := f.listBlocks
 	f.mu.Unlock()
 
@@ -1507,4 +1512,160 @@ func TestSettlementTrackingAmpOnFirstPage(t *testing.T) {
 			t, []string{"list", "list", "subscribe"}, f.calls,
 		)
 	})
+}
+
+// TestSettlementTrackingFiltersListed makes sure the settlement callback only
+// runs for the listed invoices the unsettled filter returns, while every
+// settlement read from the subscription is passed on.
+func TestSettlementTrackingFiltersListed(t *testing.T) {
+	t.Parallel()
+
+	lnd := &fakeLnd{}
+	lnd.settle(lntypes.Hash{1})
+	lnd.settle(lntypes.Hash{2})
+	lnd.settle(lntypes.Hash{3})
+
+	var asked []lntypes.Hash
+	var askedMu sync.Mutex
+	h := newSettlementHarness(t, lnd, testRetry, func(l *LndChallenger) {
+		l.unsettled = func(_ context.Context,
+			hashes []lntypes.Hash) ([]lntypes.Hash, error) {
+
+			askedMu.Lock()
+			defer askedMu.Unlock()
+			asked = append(asked, hashes...)
+
+			return []lntypes.Hash{{2}}, nil
+		}
+	})
+
+	lnd.subscription(t, 1)
+	h.assertSettled(lntypes.Hash{2})
+
+	askedMu.Lock()
+	require.ElementsMatch(t, []lntypes.Hash{{1}, {2}, {3}}, asked)
+	askedMu.Unlock()
+
+	lnd.settle(lntypes.Hash{4})
+	h.assertSettled(lntypes.Hash{2}, lntypes.Hash{4})
+}
+
+// TestSettlementTrackingFilterFails makes sure that the settlement callback
+// runs for every listed settled invoice if the unsettled filter fails.
+func TestSettlementTrackingFilterFails(t *testing.T) {
+	t.Parallel()
+
+	lnd := &fakeLnd{}
+	lnd.settle(lntypes.Hash{1})
+	lnd.settle(lntypes.Hash{2})
+	lnd.add(lntypes.Hash{3})
+
+	h := newSettlementHarness(t, lnd, testRetry, func(l *LndChallenger) {
+		l.unsettled = func(context.Context,
+			[]lntypes.Hash) ([]lntypes.Hash, error) {
+
+			return nil, errors.New("database down")
+		}
+	})
+
+	h.assertSettled(lntypes.Hash{1}, lntypes.Hash{2})
+}
+
+// TestSettlementTrackingPageSize makes sure invoices are listed in pages of
+// at most maxSettlementListPage invoices whatever the batch size, and that
+// the unsettled filter is asked about as many at a time.
+func TestSettlementTrackingPageSize(t *testing.T) {
+	t.Parallel()
+
+	const numSettled = 2*maxSettlementListPage + 500
+
+	lnd := &fakeLnd{}
+	want := make([]lntypes.Hash, 0, numSettled)
+	for i := range numSettled {
+		var hash lntypes.Hash
+		binary.BigEndian.PutUint32(hash[:], uint32(i+1))
+		lnd.settle(hash)
+		want = append(want, hash)
+	}
+
+	var chunks []int
+	var chunksMu sync.Mutex
+	h := newSettlementHarness(t, lnd, testRetry, func(l *LndChallenger) {
+		l.batchSize = 100_000
+		l.unsettled = func(_ context.Context,
+			hashes []lntypes.Hash) ([]lntypes.Hash, error) {
+
+			chunksMu.Lock()
+			defer chunksMu.Unlock()
+			chunks = append(chunks, len(hashes))
+
+			return hashes, nil
+		}
+	})
+
+	h.assertSettled(want...)
+
+	lnd.set(func(f *fakeLnd) {
+		require.NotEmpty(t, f.listSizes)
+		for _, size := range f.listSizes {
+			require.EqualValues(t, maxSettlementListPage, size)
+		}
+	})
+
+	chunksMu.Lock()
+	defer chunksMu.Unlock()
+	require.Equal(
+		t, []int{maxSettlementListPage, maxSettlementListPage, 500},
+		chunks,
+	)
+}
+
+// TestSettlementTrackingSlowFilter makes sure a slow unsettled filter does
+// not hold up the subscription, so a settlement read from it is recorded
+// while the listed ones are still being filtered, and that the challenger
+// stops while the filter is still running.
+func TestSettlementTrackingSlowFilter(t *testing.T) {
+	t.Parallel()
+
+	lnd := &fakeLnd{}
+	lnd.settle(lntypes.Hash{1})
+	lnd.settle(lntypes.Hash{2})
+
+	release := make(chan struct{})
+	h := newSettlementHarness(t, lnd, testRetry, func(l *LndChallenger) {
+		l.unsettled = func(ctx context.Context,
+			hashes []lntypes.Hash) ([]lntypes.Hash, error) {
+
+			select {
+			case <-release:
+				return hashes, nil
+
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+	})
+
+	lnd.subscription(t, 1)
+	lnd.settle(lntypes.Hash{3})
+	h.assertSettled(lntypes.Hash{3})
+
+	close(release)
+	h.assertSettled(lntypes.Hash{3}, lntypes.Hash{1}, lntypes.Hash{2})
+
+	// A second challenger whose filter never returns stops.
+	lnd2 := &fakeLnd{}
+	lnd2.settle(lntypes.Hash{1})
+	lnd2.settle(lntypes.Hash{2})
+	h2 := newSettlementHarness(t, lnd2, testRetry, func(l *LndChallenger) {
+		l.unsettled = func(ctx context.Context,
+			_ []lntypes.Hash) ([]lntypes.Hash, error) {
+
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+	})
+	lnd2.subscription(t, 1)
+	h2.stop()
+	require.Zero(t, h2.numSettled())
 }

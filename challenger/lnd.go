@@ -27,6 +27,19 @@ func WithSettlementCallback(fn func(hash lntypes.Hash)) LndChallengerOption {
 	}
 }
 
+// WithUnsettledFilter sets a function that, given the payment hashes of
+// invoices found settled when lnd's invoices are listed, returns those that
+// still need the settlement callback. Without it, the callback runs for every
+// settled invoice on every listing, which happens each time aperture starts.
+// If the function fails, the callback runs for all of them.
+func WithUnsettledFilter(fn func(context.Context,
+	[]lntypes.Hash) ([]lntypes.Hash, error)) LndChallengerOption {
+
+	return func(l *LndChallenger) {
+		l.unsettled = fn
+	}
+}
+
 // LndChallenger is a challenger that uses an lnd backend to create new L402
 // payment challenges.
 type LndChallenger struct {
@@ -49,6 +62,11 @@ type LndChallenger struct {
 	// invoices it is instead invoked the first time a credential for the
 	// payment hash passes verification.
 	onSettled func(hash lntypes.Hash)
+
+	// unsettled is an optional filter for the settled invoices found by a
+	// listing. See WithUnsettledFilter.
+	unsettled func(context.Context, []lntypes.Hash) ([]lntypes.Hash,
+		error)
 
 	// untracked is true when the client cannot list or subscribe to its
 	// invoices. Settlement is then inferred from verified credentials
@@ -333,6 +351,15 @@ const (
 
 	// settlementRetryMax is the longest wait between two such attempts.
 	settlementRetryMax = 15 * time.Second
+
+	// maxSettlementListPage is the most invoices asked for in one call
+	// when the invoices are listed to record settlements. Only the
+	// payment hashes of the settled ones are kept once a page is read,
+	// so this bounds the invoices held in memory at a time, which the
+	// invoice batch size, by default 100,000 invoices or more than 100
+	// MiB decoded, does not. It is also how many invoices the unsettled
+	// filter is asked about at a time.
+	maxSettlementListPage = 1000
 )
 
 // maxSettlementsAhead is how many settlements read ahead of a missing one the
@@ -523,6 +550,10 @@ func (l *LndChallenger) trackSettlements(ctx context.Context) {
 func (l *LndChallenger) followSettlements(ctx context.Context,
 	cursor *settlementCursor) (bool, time.Duration, error) {
 
+	// The listed settlements are recorded in the background, which can
+	// outlast this attempt, so it uses the context of the tracking.
+	trackCtx := ctx
+
 	// Close the subscription when this attempt is over, however it ends.
 	// lnd keeps queueing invoices for a subscription that stays open and
 	// is not read.
@@ -535,7 +566,13 @@ func (l *LndChallenger) followSettlements(ctx context.Context,
 		listAgain bool
 	)
 	if !resumed {
-		settled, firstPage, whole, err := l.listSettled(ctx)
+		// The settled invoices are only kept if the newest page has
+		// one, see below.
+		settled, firstPage, whole, err := l.listSettled(
+			ctx, func(firstPage uint64) bool {
+				return firstPage != 0
+			},
+		)
 		if err != nil {
 			return false, 0, err
 		}
@@ -543,9 +580,7 @@ func (l *LndChallenger) followSettlements(ctx context.Context,
 		switch {
 		// The settled invoices are all found by this list.
 		case firstPage != 0:
-			if !l.enqueueSettlements(settled) {
-				return false, 0, context.Canceled
-			}
+			l.recordSettledLater(trackCtx, settled)
 			cursor.index = firstPage
 			subIndex = firstPage
 
@@ -586,13 +621,15 @@ func (l *LndChallenger) followSettlements(ctx context.Context,
 	// invoice ever settled can be missed if it is settled in just that
 	// moment. It then stays unrecorded until aperture restarts.
 	if listAgain {
-		settled, _, _, err := l.listSettled(ctx)
+		settled, _, _, err := l.listSettled(
+			ctx, func(uint64) bool {
+				return true
+			},
+		)
 		if err != nil {
 			return false, 0, err
 		}
-		if !l.enqueueSettlements(settled) {
-			return false, 0, context.Canceled
-		}
+		l.recordSettledLater(trackCtx, settled)
 		cursor.index = subIndex
 	}
 
@@ -617,9 +654,11 @@ func (l *LndChallenger) followSettlements(ctx context.Context,
 	}
 }
 
-// listSettled reads all invoices from lnd, newest first. It returns the
-// payment hashes of the settled ones, the highest settle index among the
-// invoices on the first page, and the highest one of the whole list.
+// listSettled reads all invoices from lnd, newest first, a page at a time. It
+// returns the highest settle index among the invoices on the first page, the
+// highest one of the whole list, and, if keep returns true for the first
+// page's index, the payment hashes of the settled invoices. Only those hashes
+// are kept from one page to the next, never the invoices.
 //
 // The index from the first page is safe to subscribe with: an invoice with a
 // lower or equal settle index was settled before the first page was read, so
@@ -627,14 +666,21 @@ func (l *LndChallenger) followSettlements(ctx context.Context,
 // settle index is replayed by the subscription. The highest settle index of
 // the whole list is not, since an invoice on a page that was already read can
 // be settled before one on a page that is read later.
-func (l *LndChallenger) listSettled(ctx context.Context) ([]lntypes.Hash,
-	uint64, uint64, error) {
+func (l *LndChallenger) listSettled(ctx context.Context,
+	keep func(firstPage uint64) bool) ([]lntypes.Hash, uint64, uint64,
+	error) {
+
+	pageSize := maxSettlementListPage
+	if l.batchSize > 0 {
+		pageSize = min(l.batchSize, maxSettlementListPage)
+	}
 
 	var (
 		settled     []lntypes.Hash
 		firstPage   uint64
 		whole       uint64
 		numInvoices int
+		numSettled  int
 		indexOffset uint64
 	)
 	for page := 0; ; page++ {
@@ -643,7 +689,7 @@ func (l *LndChallenger) listSettled(ctx context.Context) ([]lntypes.Hash,
 		resp, err := l.client.ListInvoices(
 			ctx, &lnrpc.ListInvoiceRequest{
 				IndexOffset:    indexOffset,
-				NumMaxInvoices: uint64(l.batchSize),
+				NumMaxInvoices: uint64(pageSize),
 				Reversed:       true,
 			},
 		)
@@ -657,6 +703,7 @@ func (l *LndChallenger) listSettled(ctx context.Context) ([]lntypes.Hash,
 		}
 		numInvoices += len(resp.Invoices)
 
+		var pageSettled []lntypes.Hash
 		for _, invoice := range resp.Invoices {
 			for _, settleIndex := range settleIndices(invoice) {
 				whole = max(whole, settleIndex)
@@ -666,8 +713,15 @@ func (l *LndChallenger) listSettled(ctx context.Context) ([]lntypes.Hash,
 			}
 
 			if hash, ok := settledHash(invoice); ok {
-				settled = append(settled, hash)
+				pageSettled = append(pageSettled, hash)
 			}
+		}
+		numSettled += len(pageSettled)
+
+		// The first page is read first, so once it is read the answer
+		// is the same for every page.
+		if keep(firstPage) {
+			settled = append(settled, pageSettled...)
 		}
 
 		// The next page ends before the first invoice of this one.
@@ -678,9 +732,68 @@ func (l *LndChallenger) listSettled(ctx context.Context) ([]lntypes.Hash,
 	}
 
 	log.Infof("Read %d invoices from lnd, %d of them settled",
-		numInvoices, len(settled))
+		numInvoices, numSettled)
 
 	return settled, firstPage, whole, nil
+}
+
+// recordSettledLater records the given settled invoices with recordSettled
+// in the background. Asking the unsettled filter takes a database read per
+// invoice, and a payment made after aperture started is not held up behind
+// that: the subscription is opened and read while this runs. A settlement
+// that is recorded both ways is harmless, since the callback has to
+// tolerate one it already saw.
+func (l *LndChallenger) recordSettledLater(ctx context.Context,
+	settled []lntypes.Hash) {
+
+	if len(settled) == 0 {
+		return
+	}
+
+	// The tracking goroutine is counted in the wait group while it calls
+	// this, so Stop cannot be waiting on a count of zero.
+	l.wg.Add(1)
+	go func() {
+		defer l.wg.Done()
+
+		// It only fails when the challenger stops.
+		_ = l.recordSettled(ctx, settled)
+	}()
+}
+
+// recordSettled queues the settlement callback for those of the given
+// settled invoices that the unsettled filter, if there is one, says still
+// need it. The filter is asked about maxSettlementListPage invoices at a
+// time. If it fails, the callback is queued for all of those: the callback
+// has to tolerate a settlement it already saw, and missing one is worse.
+func (l *LndChallenger) recordSettled(ctx context.Context,
+	settled []lntypes.Hash) error {
+
+	for chunk := range slices.Chunk(settled, maxSettlementListPage) {
+		hashes := chunk
+		if l.unsettled != nil {
+			unsettled, err := l.unsettled(ctx, chunk)
+			switch {
+			case ctx.Err() != nil:
+				return ctx.Err()
+
+			case err != nil:
+				log.Warnf("Unable to tell which of %d settled "+
+					"invoices are already recorded, "+
+					"recording all of them: %v",
+					len(chunk), err)
+
+			default:
+				hashes = unsettled
+			}
+		}
+
+		if !l.enqueueSettlements(hashes) {
+			return context.Canceled
+		}
+	}
+
+	return nil
 }
 
 // enqueueSettlements queues the settlement callback for the given payment
