@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"sync"
@@ -123,29 +124,67 @@ func quoteSessionPrices(r *http.Request, target *Service,
 // bearer credential so the response modifier can reconcile what it was charged
 // against what it turns out to cost.
 //
-// It deliberately does not admit or refuse the request. The authenticator
-// already did both when it accepted the credential: it verified the preimage
-// and deducted the challenge's per-unit amount from the balance, refusing the
-// request outright if the balance could not cover it. What is left is only the
-// second half of post-hoc reconciliation.
-func (p *Proxy) checkSessionMetering(r *http.Request,
-	target *Service) *http.Request {
+// It does not admit the request on balance. The authenticator already did
+// that when it accepted the credential: it verified the preimage and deducted
+// the challenge's per-unit amount from the balance, refusing the request
+// outright if the balance could not cover it. What is left is the second half
+// of post-hoc reconciliation, which prices the response at the model the
+// request names. So a JSON body the backend could read as another model than
+// the pricer does is refused here, and the deducted estimate stands. If it
+// returns false, a response has already been written.
+func (p *Proxy) checkSessionMetering(w http.ResponseWriter, r *http.Request,
+	target *Service) (*http.Request, bool) {
 
 	sp, ok := target.sessionPricer()
 	if !ok {
-		return r
+		return r, true
 	}
 
 	settler, ok := p.sessionSettler()
 	if !ok {
-		return r
+		return r, true
 	}
 
 	sessionID, chargedSats, ok := settler.BearerSessionID(
 		r.Context(), &r.Header,
 	)
 	if !ok {
-		return r
+		return r, true
+	}
+
+	body, err := readMeteredBody(r)
+	if err == nil && body != nil {
+		err = checkBodyKeys(body.data)
+	}
+	switch {
+	case errors.Is(err, errAmbiguousBody):
+		log.Debugf("Refusing session %s request: %v", sessionID, err)
+		addCorsHeaders(w.Header())
+		sendDirectResponse(
+			w, r, http.StatusBadRequest, ambiguousBodyMessage,
+		)
+
+		return r, false
+
+	case errors.Is(err, errBodyTooLarge):
+		log.Debugf("Refusing session %s request: %v", sessionID, err)
+		addCorsHeaders(w.Header())
+		sendDirectResponse(
+			w, r, http.StatusRequestEntityTooLarge,
+			bodyTooLargeMessage,
+		)
+
+		return r, false
+
+	case err != nil:
+		log.Errorf("Error reading session %s request: %v", sessionID,
+			err)
+		sendDirectResponse(
+			w, r, http.StatusBadRequest,
+			"failure reading request body",
+		)
+
+		return r, false
 	}
 
 	// Serializing the request also buffers and restores its body, so this
@@ -178,7 +217,7 @@ func (p *Proxy) checkSessionMetering(r *http.Request,
 
 	ctx := context.WithValue(r.Context(), sessionMeteringContextKey{}, info)
 
-	return r.WithContext(ctx)
+	return r.WithContext(ctx), true
 }
 
 // attachSessionObserver wraps the response body of a bearer request so its true

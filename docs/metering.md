@@ -132,7 +132,15 @@ them. A body it could read differently from the backend is refused with
 top-level keys that are equal when case is ignored (`model` and `Model`, or a
 key repeated), a case variant of one of those fields on its own, a model that
 is not a string or a count that is not an integer, and JSON that does not
-parse as far as it goes.
+parse as far as it goes. The price server sees only the first 64 KiB of a
+body, so aperture reads the whole body itself on metered and session requests,
+and answers 400 to a JSON object body that is not valid JSON or that has such
+keys. A body over 1 MiB is answered 413 (Request Entity Too Large) instead of
+being forwarded unchecked, whatever its content type, so a metered or session
+service cannot take larger uploads. It also answers 400 to a metered or
+session request with a `Content-Encoding` other than `identity`, whose body
+it cannot check. A session request refused this way keeps the estimate it was
+charged.
 
 When a bundle is spent, `AuthorizeRequest` refuses the request with the price
 of the next bundle and aperture mints a fresh 402. If the bundle still has a
@@ -274,8 +282,8 @@ request body with `"stream": true` that does not set `include_usage` gets
 sent and `Content-Length` updated to match. Aperture does this before asking
 the price server to authorize, so the price server sizes the body the backend
 receives. A client that sets `include_usage` explicitly, even to `false`, is
-left alone, and so are non-JSON, content-encoded, non-streaming, and unmetered
-requests, and bodies over 4 MiB. Any metered JSON body aperture reads in full
+left alone, and so are non-JSON, non-streaming, and unmetered
+requests. Any metered JSON body aperture reads in full
 this way is forwarded with a `Content-Length`, so a chunked upload is sized
 from its real length instead of reserving, and settling at, the whole bundle.
 The captured tail is

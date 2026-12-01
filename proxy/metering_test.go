@@ -581,6 +581,222 @@ func TestCheckMeteredAccessBodyIntact(t *testing.T) {
 	require.Equal(t, bodyJSON, string(gotBody))
 }
 
+// countingMeteredPricer counts the AuthorizeRequest calls it answers.
+type countingMeteredPricer struct {
+	*fakeMeteredPricer
+
+	authorized atomic.Int32
+}
+
+func (c *countingMeteredPricer) AuthorizeRequest(ctx context.Context,
+	r *http.Request, tokenID, serviceName string) (*pricer.AuthorizeResult,
+	error) {
+
+	c.authorized.Add(1)
+
+	return c.fakeMeteredPricer.AuthorizeRequest(
+		ctx, r, tokenID, serviceName,
+	)
+}
+
+// TestCheckMeteredAccessRefusesLargeBody checks that a metered request whose
+// body is over the cap is refused before the pricer or the backend sees it,
+// whether or not it declares its length, and that one at the cap is served.
+func TestCheckMeteredAccessRefusesLargeBody(t *testing.T) {
+	t.Parallel()
+
+	mac, _ := newTestMacaroon(t)
+
+	tests := []struct {
+		name    string
+		size    int
+		chunked bool
+		code    int
+	}{{
+		name: "at the cap",
+		size: maxStreamUsageBodyBytes,
+		code: http.StatusOK,
+	}, {
+		name:    "at the cap, chunked",
+		size:    maxStreamUsageBodyBytes,
+		chunked: true,
+		code:    http.StatusOK,
+	}, {
+		name: "past the cap",
+		size: maxStreamUsageBodyBytes + 1,
+		code: http.StatusRequestEntityTooLarge,
+	}, {
+		name:    "past the cap, chunked",
+		size:    maxStreamUsageBodyBytes + 1,
+		chunked: true,
+		code:    http.StatusRequestEntityTooLarge,
+	}}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			fake := newFakeMeteredPricer()
+			fake.authorizeResult = &pricer.AuthorizeResult{
+				Allowed: true,
+			}
+			counting := &countingMeteredPricer{
+				fakeMeteredPricer: fake,
+			}
+			svc := newMeteredService(fake)
+			svc.pricer = counting
+
+			body := paddedBody(tc.size)
+			r := httptest.NewRequest(
+				http.MethodPost, "/v1/chat/completions",
+				strings.NewReader(body),
+			)
+			r.Header.Set("Content-Type", "application/json")
+			r.Header.Set(
+				"Authorization", authHeaderForMacaroon(t, mac),
+			)
+			if tc.chunked {
+				r.ContentLength = -1
+				r.TransferEncoding = []string{"chunked"}
+			}
+
+			w := httptest.NewRecorder()
+			r, proceed := (&Proxy{}).checkMeteredAccess(
+				w, r, svc, "inference",
+			)
+			if tc.code != http.StatusOK {
+				require.False(t, proceed)
+				require.Equal(t, tc.code, w.Code)
+				require.Zero(t, counting.authorized.Load())
+
+				// A browser client can read the refusal.
+				require.NotEmpty(t, w.Header().Get(
+					"Access-Control-Allow-Origin",
+				))
+
+				return
+			}
+
+			require.True(t, proceed)
+			require.EqualValues(t, 1, counting.authorized.Load())
+
+			got, err := io.ReadAll(r.Body)
+			require.NoError(t, err)
+			require.Equal(t, body, string(got))
+		})
+	}
+}
+
+// TestCheckMeteredAccessRefusesAmbiguousBody checks that a JSON body a backend
+// could read differently from the pricer is refused before the pricer is
+// asked, including when the second key sits past the prefix the pricer sees.
+func TestCheckMeteredAccessRefusesAmbiguousBody(t *testing.T) {
+	t.Parallel()
+
+	mac, _ := newTestMacaroon(t)
+
+	// A prompt longer than the prefix the pricer is sent.
+	pad := strings.Repeat("a", 128*1024)
+
+	// encoded is a body that is only refused with a Content-Encoding
+	// header: it is plain JSON, and nothing here would have checked it.
+	const encoded = `{"model":"cheap","messages":[]}`
+
+	refused := map[string]string{
+		"content encoding": encoded,
+		"case variant of the model": `{"model":"expensive",` +
+			`"Model":"cheap","messages":[]}`,
+		"case variant alone": `{"MODEL":"cheap","messages":[]}`,
+		"case variant of max_tokens": `{"model":"m","Max_Tokens":1,` +
+			`"messages":[]}`,
+		"case variants of n":   `{"model":"m","N":1,"n":8}`,
+		"unicode case variant": "{\"top_k\":1,\"top_\u212a\":2}",
+		"repeat past the prefix": `{"model":"cheap","messages":` +
+			`[{"role":"user","content":"` + pad + `"}],` +
+			`"model":"expensive"}`,
+		"invalid JSON past the prefix": `{"model":"cheap","messages":` +
+			`[{"role":"user","content":"` + pad + `"}],"x":NaN,` +
+			`"model":"expensive"}`,
+		"leading whitespace": " \n" + `{"model":"a","Model":"b"}`,
+	}
+	for name, body := range refused {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			fake := newFakeMeteredPricer()
+			fake.authorizeResult = &pricer.AuthorizeResult{
+				Allowed: true,
+			}
+			counting := &countingMeteredPricer{
+				fakeMeteredPricer: fake,
+			}
+			svc := newMeteredService(fake)
+			svc.pricer = counting
+
+			r := httptest.NewRequest(
+				http.MethodPost, "/v1/chat/completions",
+				strings.NewReader(body),
+			)
+			r.Header.Set("Content-Type", "application/json")
+			r.Header.Set(
+				"Authorization", authHeaderForMacaroon(t, mac),
+			)
+			if body == encoded {
+				r.Header.Set("Content-Encoding", " GZip")
+			}
+
+			w := httptest.NewRecorder()
+			_, proceed := (&Proxy{}).checkMeteredAccess(
+				w, r, svc, "inference",
+			)
+			require.False(t, proceed)
+			require.Equal(t, http.StatusBadRequest, w.Code)
+			require.Zero(t, counting.authorized.Load())
+
+			// A browser client can read the refusal.
+			require.NotEmpty(t, w.Header().Get(
+				"Access-Control-Allow-Origin",
+			))
+		})
+	}
+
+	// A body that is not a JSON object is left to the pricer.
+	allowed := map[string]string{
+		"exact keys": `{"model":"m","max_tokens":5,"n":2,` +
+			`"messages":[]}`,
+		"multipart": "--b\r\nContent-Disposition: form-data; " +
+			"name=\"model\"\r\n\r\nm\r\n--b--\r\n",
+	}
+	for name, body := range allowed {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			fake := newFakeMeteredPricer()
+			fake.authorizeResult = &pricer.AuthorizeResult{
+				Allowed: true,
+			}
+			svc := newMeteredService(fake)
+
+			r := httptest.NewRequest(
+				http.MethodPost, "/v1/chat/completions",
+				strings.NewReader(body),
+			)
+			r.Header.Set(
+				"Authorization", authHeaderForMacaroon(t, mac),
+			)
+
+			w := httptest.NewRecorder()
+			r, proceed := (&Proxy{}).checkMeteredAccess(
+				w, r, svc, "inference",
+			)
+			require.True(t, proceed)
+
+			got, err := io.ReadAll(r.Body)
+			require.NoError(t, err)
+			require.Equal(t, body, string(got))
+		})
+	}
+}
+
 // TestAttachUsageObserver tests that only annotated requests get their
 // response bodies wrapped.
 func TestAttachUsageObserver(t *testing.T) {

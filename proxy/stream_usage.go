@@ -3,17 +3,15 @@ package proxy
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
-	"io"
 	"mime"
 	"net/http"
-	"strconv"
 )
 
-// maxStreamUsageBodyBytes is the largest request body that is buffered to ask
-// for streamed usage. A larger body is forwarded untouched, and a stream that
-// then ends without usage settles at the pricer's estimate.
-const maxStreamUsageBodyBytes = 4 << 20
+// maxStreamUsageBodyBytes is the largest request body a metered or session
+// request may have. A body up to it is read in full, to check its keys and to
+// ask for streamed usage. A larger one is refused, since the pricer and the
+// backend could read a body that was not checked differently.
+const maxStreamUsageBodyBytes = 1 << 20
 
 // requestStreamUsage makes a metered streaming request ask the upstream for a
 // final usage chunk, by setting stream_options.include_usage to true in an
@@ -23,68 +21,23 @@ const maxStreamUsageBodyBytes = 4 << 20
 //
 // The edit is a byte splice, so the rest of the body, key order included, is
 // forwarded exactly as the client sent it. An include_usage the client set
-// explicitly, true or false, is left alone. A body that is not JSON, is
-// content-encoded, is not a stream, or is larger than
-// maxStreamUsageBodyBytes is never modified.
+// explicitly, true or false, is left alone. A body that is not JSON, is not a
+// stream, or was not read in full is never modified.
 //
-// Every JSON body read in full here is forwarded with a Content-Length that
-// matches it, whether or not it changed. That covers a body edited here, and it
-// gives the pricer the full size of a chunked body it would otherwise only see
-// a prefix of, so the request is not reserved and settled at the whole bundle.
-func requestStreamUsage(r *http.Request) error {
-	if r.Body == nil || r.Body == http.NoBody {
-		return nil
-	}
-
+// Every JSON body read in full is forwarded with a Content-Length that matches
+// it, whether or not it changed. That covers a body edited here, and it gives
+// the pricer the full size of a chunked body it would otherwise only see a
+// prefix of, so the request is not reserved and settled at the whole bundle.
+func requestStreamUsage(r *http.Request, body *meteredBody) {
 	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mediaType != "application/json" {
-		return nil
+		body.install(r, false)
+
+		return
 	}
 
-	if enc := r.Header.Get("Content-Encoding"); enc != "" &&
-		enc != "identity" {
-
-		return nil
-	}
-
-	if r.ContentLength > maxStreamUsageBodyBytes {
-		return nil
-	}
-
-	// Read one byte past the cap to tell a body that fits from one that
-	// does not. Either way the bytes read are put back in front of the
-	// unread remainder.
-	original := r.Body
-	body, err := io.ReadAll(
-		io.LimitReader(original, maxStreamUsageBodyBytes+1),
-	)
-	if err != nil {
-		_ = original.Close()
-
-		return fmt.Errorf("unable to read request body: %w", err)
-	}
-
-	var reader io.Reader
-	if len(body) > maxStreamUsageBodyBytes {
-		reader = io.MultiReader(bytes.NewReader(body), original)
-	} else {
-		body = withStreamUsage(body)
-		reader = bytes.NewReader(body)
-
-		r.ContentLength = int64(len(body))
-		r.TransferEncoding = nil
-		r.Header.Set("Content-Length", strconv.Itoa(len(body)))
-	}
-
-	r.Body = struct {
-		io.Reader
-		io.Closer
-	}{
-		Reader: reader,
-		Closer: original,
-	}
-
-	return nil
+	body.data = withStreamUsage(body.data)
+	body.install(r, true)
 }
 
 // withStreamUsage returns the JSON body with stream_options.include_usage set
@@ -151,10 +104,11 @@ type fieldSpan struct {
 
 // bodyFields are the top-level fields of a JSON object body, keyed by name,
 // with the offset of the object's opening brace. A repeated key keeps its last
-// occurrence, which is the one JSON decoders use.
+// occurrence in spans, and every occurrence in keys, in order.
 type bodyFields struct {
 	open  int
 	spans map[string]fieldSpan
+	keys  []string
 }
 
 // topLevelFields locates the value of every top-level field of a JSON object
@@ -193,6 +147,7 @@ func topLevelFields(body []byte) (bodyFields, bool) {
 		// is the exact source bytes, so its span ends at the offset.
 		end := int(dec.InputOffset())
 		index.spans[key] = fieldSpan{start: end - len(value), end: end}
+		index.keys = append(index.keys, key)
 	}
 
 	return index, true
