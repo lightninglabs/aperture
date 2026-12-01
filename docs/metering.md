@@ -109,6 +109,15 @@ From then on, every authenticated request runs the same loop:
    as the previous one finishes finds that reservation already released;
    only retries of a failed report run in the background.
 
+Metering applies to every request a credential authenticated, whether the
+service's `auth` is `on` or `freebie N`: L402 and charge requests run this
+loop, and session requests settle as described below. On a `freebie N`
+service the free requests have no credential, so they are served without being
+metered, and once an address has used them up it is offered a bundle. A free
+request is not reserved or capped either: it reaches the backend with whatever
+`max_tokens` it names, so bound it upstream if that matters. Paths in
+`authwhitelistpaths` are public and not metered.
+
 A usage report can be lost (aperture gives up retrying, or restarts mid
 request), which would hold its reservation until meterd restarts. So a
 reservation is dropped after `reservationttl` (default 30 minutes, negative to
