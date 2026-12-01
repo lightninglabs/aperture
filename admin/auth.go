@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -30,6 +31,12 @@ const (
 
 	// adminMacaroonID is the identifier embedded in the admin macaroon.
 	adminMacaroonID = "admin"
+
+	// maxMacaroonHexLen is the longest hex-encoded macaroon that is
+	// decoded. The admin macaroon is 108 characters long. The bound keeps
+	// a request without a valid macaroon from making the server parse a
+	// header of up to a megabyte.
+	maxMacaroonHexLen = 1024
 )
 
 // verifyMacaroon extracts and verifies a macaroon from gRPC metadata.
@@ -50,6 +57,13 @@ func verifyMacaroon(ctx context.Context, rootKey []byte) error {
 		)
 	}
 
+	if len(macHexSlice[0]) > maxMacaroonHexLen {
+		return status.Error(
+			codes.Unauthenticated,
+			"macaroon too long",
+		)
+	}
+
 	macBytes, err := hex.DecodeString(macHexSlice[0])
 	if err != nil {
 		return status.Error(
@@ -66,9 +80,12 @@ func verifyMacaroon(ctx context.Context, rootKey []byte) error {
 		)
 	}
 
-	// Verify the macaroon signature against the root key with
-	// no additional caveats.
-	if err := mac.Verify(rootKey, nil, nil); err != nil {
+	// Verify the macaroon signature against the root key. The admin
+	// macaroon has no caveats and there is nothing to check one against,
+	// so a macaroon with any caveat is refused. The check function must
+	// not be nil: the library calls it for every first-party caveat,
+	// before it compares the signature.
+	if err := mac.Verify(rootKey, refuseCaveat, nil); err != nil {
 		return status.Error(
 			codes.Unauthenticated,
 			"macaroon verification failed",
@@ -76,6 +93,12 @@ func verifyMacaroon(ctx context.Context, rootKey []byte) error {
 	}
 
 	return nil
+}
+
+// refuseCaveat is the caveat check for admin macaroons. It refuses every
+// caveat.
+func refuseCaveat(string) error {
+	return errors.New("caveats are not supported")
 }
 
 // unauthenticatedMethods lists gRPC full-method paths that should bypass

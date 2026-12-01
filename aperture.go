@@ -98,6 +98,14 @@ const (
 	// meant for the admin REST API to be handled.
 	adminRESTPrefix = "/api/admin/"
 
+	// maxAdminRESTBodySize is the largest admin REST request body that
+	// is read. The gateway reads and re-encodes the whole body before the
+	// gRPC server checks the macaroon, so without a bound a request
+	// without credentials could make it hold a body many times its size.
+	// The largest admin request, a service with a regexp of the longest
+	// allowed length, is a few KiB.
+	maxAdminRESTBodySize = 64 * 1024
+
 	// defaultAdminMacaroonFilename is the default filename for the admin
 	// macaroon.
 	defaultAdminMacaroonFilename = "admin.macaroon"
@@ -1212,7 +1220,8 @@ func createAdminServer(cfg *Config,
 		return nil, nil, nil, err
 	}
 
-	corsHandler := allowCORS(mux, cfg.Admin.CORSOrigins)
+	restHandler := limitAdminRESTBody(mux)
+	corsHandler := allowCORS(restHandler, cfg.Admin.CORSOrigins)
 	priorityServices = append(priorityServices, proxy.NewLocalService(
 		corsHandler, func(r *http.Request) bool {
 			return strings.HasPrefix(
@@ -1452,7 +1461,7 @@ func createAdminServer(cfg *Config,
 				r2.Header.Set(
 					"Grpc-Metadata-Macaroon", macHex,
 				)
-				mux.ServeHTTP(w, r2)
+				restHandler.ServeHTTP(w, r2)
 			},
 		)
 
@@ -2065,6 +2074,13 @@ func cleanup(server io.Closer, proxy io.Closer) {
 	if err != nil {
 		log.Errorf("Could not close log rotator: %v", err)
 	}
+}
+
+// limitAdminRESTBody wraps the admin REST gateway so that it reads at most
+// maxAdminRESTBodySize bytes of a request body. A longer body fails to
+// decode and the request is refused before it reaches the gRPC server.
+func limitAdminRESTBody(gateway http.Handler) http.Handler {
+	return http.MaxBytesHandler(gateway, maxAdminRESTBodySize)
 }
 
 // allowCORS wraps the given http.Handler with a function that adds the
