@@ -538,6 +538,10 @@ func (a *Aperture) Start(errChan chan error, shutdown <-chan struct{}) error {
 	// off as a stall even though the client is healthy.
 	a.proxy.SetWriteDeadlineWindow(a.cfg.WriteTimeout)
 
+	// Without a write timeout, the stall timeout bounds each write
+	// instead.
+	a.proxy.SetWriteStallTimeout(a.cfg.WriteStallTimeout)
+
 	handler := http.HandlerFunc(a.proxy.ServeHTTP)
 	a.httpsServer = &http.Server{
 		Addr:         a.cfg.ListenAddr,
@@ -545,6 +549,9 @@ func (a *Aperture) Start(errChan chan error, shutdown <-chan struct{}) error {
 		IdleTimeout:  a.cfg.IdleTimeout,
 		ReadTimeout:  a.cfg.ReadTimeout,
 		WriteTimeout: a.cfg.WriteTimeout,
+		HTTP2: &http.HTTP2Config{
+			WriteByteTimeout: http2WriteByteTimeout(a.cfg),
+		},
 	}
 
 	log.Infof("Creating server with idle_timeout=%v, read_timeout=%v "+
@@ -563,7 +570,9 @@ func (a *Aperture) Start(errChan chan error, shutdown <-chan struct{}) error {
 		serveFn = a.httpsServer.ListenAndServe
 		// Go's native HTTP/2 server does not support HTTP/1.1 Upgrade.
 		//nolint:staticcheck
-		a.httpsServer.Handler = h2c.NewHandler(handler, &http2.Server{})
+		a.httpsServer.Handler = h2c.NewHandler(
+			handler, newH2CServer(a.cfg),
+		)
 	} else {
 		a.httpsServer.TLSConfig, err = getTLSConfig(
 			a.cfg.ServerName, a.cfg.BaseDir, a.cfg.AutoCert,
@@ -611,7 +620,9 @@ func (a *Aperture) Start(errChan chan error, shutdown <-chan struct{}) error {
 		a.torHTTPServer = &http.Server{
 			Addr: fmt.Sprintf("localhost:%d", a.cfg.Tor.ListenPort),
 			// Retain HTTP/1.1 Upgrade support for onion clients.
-			Handler: h2c.NewHandler(handler, &http2.Server{}), //nolint:staticcheck
+			Handler: h2c.NewHandler( //nolint:staticcheck
+				handler, newH2CServer(a.cfg),
+			),
 		}
 		a.wg.Add(1)
 		go func() {
@@ -625,6 +636,25 @@ func (a *Aperture) Start(errChan chan error, shutdown <-chan struct{}) error {
 	}
 
 	return nil
+}
+
+// http2WriteByteTimeout returns the HTTP/2 servers' WriteByteTimeout: the
+// write stall timeout while no write timeout is set. A client that stops
+// reading its socket blocks the connection's writer, so the proxy cannot
+// reset its streams and the connection has to be closed instead.
+func http2WriteByteTimeout(cfg *Config) time.Duration {
+	if cfg.WriteTimeout > 0 {
+		return 0
+	}
+
+	return cfg.WriteStallTimeout
+}
+
+// newH2CServer returns the HTTP/2 server for plaintext connections.
+func newH2CServer(cfg *Config) *http2.Server { //nolint:staticcheck
+	return &http2.Server{ //nolint:staticcheck
+		WriteByteTimeout: http2WriteByteTimeout(cfg),
+	}
 }
 
 // serviceHolder provides synchronized access to the service list so the admin
