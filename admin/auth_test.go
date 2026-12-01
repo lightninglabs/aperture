@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -12,6 +13,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"gopkg.in/macaroon.v2"
 )
 
 func TestMacaroonInterceptor(t *testing.T) {
@@ -136,74 +138,140 @@ func TestMacaroonInterceptorCaveats(t *testing.T) {
 	t.Parallel()
 
 	rootKey := []byte("test-root-key-for-admin-macaroon")
+	otherKey := []byte("some-other-key-not-the-root-key!")
 
-	interceptor := MacaroonInterceptor(rootKey)
-	streamInterceptor := MacaroonStreamInterceptor(rootKey)
-	info := &grpc.UnaryServerInfo{
-		FullMethod: "/adminrpc.Admin/ListServices",
+	firstParty := func(t *testing.T, mac *macaroon.Macaroon) {
+		require.NoError(t, mac.AddFirstPartyCaveat([]byte("a = b")))
 	}
-	streamInfo := &grpc.StreamServerInfo{
-		FullMethod: "/adminrpc.Admin/ListServices",
+	thirdParty := func(t *testing.T, mac *macaroon.Macaroon) {
+		require.NoError(t, mac.AddThirdPartyCaveat(
+			[]byte("third-party-root-key"), []byte("caveat id"),
+			"elsewhere",
+		))
 	}
 
 	testCases := []struct {
-		name    string
-		rootKey []byte
+		name      string
+		rootKey   []byte
+		version   macaroon.Version
+		addCaveat func(*testing.T, *macaroon.Macaroon)
 	}{{
-		name:    "signed with another key",
-		rootKey: []byte("some-other-key-not-the-root-key!"),
+		name:      "first party, another key",
+		rootKey:   otherKey,
+		version:   macaroon.LatestVersion,
+		addCaveat: firstParty,
 	}, {
-		name:    "signed with the root key",
-		rootKey: rootKey,
+		name:      "first party, root key",
+		rootKey:   rootKey,
+		version:   macaroon.LatestVersion,
+		addCaveat: firstParty,
+	}, {
+		name:      "first party, root key, v1",
+		rootKey:   rootKey,
+		version:   macaroon.V1,
+		addCaveat: firstParty,
+	}, {
+		name:      "third party, another key",
+		rootKey:   otherKey,
+		version:   macaroon.LatestVersion,
+		addCaveat: thirdParty,
+	}, {
+		name:      "third party, root key",
+		rootKey:   rootKey,
+		version:   macaroon.LatestVersion,
+		addCaveat: thirdParty,
 	}}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			mac, err := GenerateAdminMacaroon(tc.rootKey)
-			require.NoError(t, err)
-			require.NoError(
-				t, mac.AddFirstPartyCaveat([]byte("a = b")),
+			mac, err := macaroon.New(
+				tc.rootKey, []byte(adminMacaroonID),
+				adminMacaroonLocation, tc.version,
 			)
+			require.NoError(t, err)
+			tc.addCaveat(t, mac)
 
 			macBytes, err := mac.MarshalBinary()
 			require.NoError(t, err)
 
-			md := metadata.Pairs(
-				macaroonMetadataKey,
-				hex.EncodeToString(macBytes),
-			)
-			ctx := metadata.NewIncomingContext(
-				context.Background(), md,
-			)
-
-			called := false
-			_, err = interceptor(
-				ctx, nil, info, func(context.Context,
-					interface{}) (interface{}, error) {
-
-					called = true
-					return nil, nil
-				},
-			)
-			require.Equal(
-				t, codes.Unauthenticated, status.Code(err),
-			)
-
-			err = streamInterceptor(
-				nil, &ctxServerStream{ctx: ctx}, streamInfo,
-				func(interface{}, grpc.ServerStream) error {
-					called = true
-					return nil
-				},
-			)
-			require.Equal(
-				t, codes.Unauthenticated, status.Code(err),
-			)
-			require.False(t, called)
+			requireRefused(t, rootKey, hex.EncodeToString(macBytes))
 		})
 	}
+}
+
+// TestMacaroonInterceptorLength makes sure a macaroon value that is longer
+// than the limit is refused, and that the admin macaroon is well below the
+// limit.
+func TestMacaroonInterceptorLength(t *testing.T) {
+	t.Parallel()
+
+	// A request without a valid macaroon must not be able to make the
+	// server parse a large value, so the limit has to stay small.
+	require.Equal(t, 1024, maxMacaroonHexLen)
+
+	rootKey := []byte("test-root-key-for-admin-macaroon")
+
+	mac, err := GenerateAdminMacaroon(rootKey)
+	require.NoError(t, err)
+	macBytes, err := mac.MarshalBinary()
+	require.NoError(t, err)
+	macHex := hex.EncodeToString(macBytes)
+	require.Less(t, len(macHex), maxMacaroonHexLen/2)
+
+	// The library ignores bytes after the signature, so the valid
+	// macaroon followed by zero bytes passes the signature check. Only
+	// the length check can refuse it.
+	padTo := func(length int) string {
+		return macHex + strings.Repeat("0", length-len(macHex))
+	}
+
+	// A value of exactly the limit is still decoded.
+	ctx := metadata.NewIncomingContext(
+		context.Background(), metadata.Pairs(
+			macaroonMetadataKey, padTo(maxMacaroonHexLen),
+		),
+	)
+	require.NoError(t, verifyMacaroon(ctx, rootKey))
+
+	// The next longer valid hex string is refused, and so is a much
+	// longer one.
+	requireRefused(t, rootKey, padTo(maxMacaroonHexLen+2))
+	requireRefused(t, rootKey, padTo(4*maxMacaroonHexLen))
+}
+
+// requireRefused asserts that both interceptors refuse the given macaroon
+// metadata value and do not call the handler.
+func requireRefused(t *testing.T, rootKey []byte, macHex string) {
+	t.Helper()
+
+	ctx := metadata.NewIncomingContext(
+		context.Background(),
+		metadata.Pairs(macaroonMetadataKey, macHex),
+	)
+
+	_, err := MacaroonInterceptor(rootKey)(
+		ctx, nil, &grpc.UnaryServerInfo{
+			FullMethod: "/adminrpc.Admin/ListServices",
+		},
+		func(context.Context, interface{}) (interface{}, error) {
+			t.Error("unary handler called")
+			return nil, nil
+		},
+	)
+	require.Equal(t, codes.Unauthenticated, status.Code(err))
+
+	err = MacaroonStreamInterceptor(rootKey)(
+		nil, &ctxServerStream{ctx: ctx}, &grpc.StreamServerInfo{
+			FullMethod: "/adminrpc.Admin/SomeStream",
+		},
+		func(interface{}, grpc.ServerStream) error {
+			t.Error("stream handler called")
+			return nil
+		},
+	)
+	require.Equal(t, codes.Unauthenticated, status.Code(err))
 }
 
 // ctxServerStream is a grpc.ServerStream that only has a context.

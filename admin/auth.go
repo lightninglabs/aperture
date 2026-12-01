@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -30,6 +31,12 @@ const (
 
 	// adminMacaroonID is the identifier embedded in the admin macaroon.
 	adminMacaroonID = "admin"
+
+	// maxMacaroonHexLen is the longest hex-encoded macaroon that is
+	// decoded. The admin macaroon is 108 characters long. The bound keeps
+	// a request without a valid macaroon from making the server parse a
+	// header of up to a megabyte.
+	maxMacaroonHexLen = 1024
 )
 
 // verifyMacaroon extracts and verifies a macaroon from gRPC metadata.
@@ -47,6 +54,13 @@ func verifyMacaroon(ctx context.Context, rootKey []byte) error {
 		return status.Error(
 			codes.Unauthenticated,
 			"missing macaroon",
+		)
+	}
+
+	if len(macHexSlice[0]) > maxMacaroonHexLen {
+		return status.Error(
+			codes.Unauthenticated,
+			"macaroon too long",
 		)
 	}
 
@@ -84,7 +98,7 @@ func verifyMacaroon(ctx context.Context, rootKey []byte) error {
 // refuseCaveat is the caveat check for admin macaroons. It refuses every
 // caveat.
 func refuseCaveat(string) error {
-	return fmt.Errorf("caveats are not supported")
+	return errors.New("caveats are not supported")
 }
 
 // unauthenticatedMethods lists gRPC full-method paths that should bypass
