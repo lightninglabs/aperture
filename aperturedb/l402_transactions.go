@@ -303,6 +303,46 @@ func (s *L402TransactionsStore) SettleTransaction(ctx context.Context,
 	return nil
 }
 
+// PendingPaymentHashes returns those of the given payment hashes that have a
+// pending transaction, in the order given. Settling the others would change
+// nothing, so a caller that learns of many settled invoices at once can use
+// it to settle only the ones that need it. It reads in one transaction, with
+// one indexed lookup per hash.
+func (s *L402TransactionsStore) PendingPaymentHashes(ctx context.Context,
+	paymentHashes [][]byte) ([][]byte, error) {
+
+	var pending [][]byte
+	readOpts := NewL402TransactionsDBReadTx()
+	err := s.db.ExecTx(ctx, &readOpts, func(tx L402TransactionsDB) error {
+		// The transaction can be retried, so start from scratch.
+		pending = nil
+
+		for _, hash := range paymentHashes {
+			txns, err := tx.GetL402TransactionsByPaymentHash(
+				ctx, hash,
+			)
+			if err != nil {
+				return err
+			}
+
+			for _, txn := range txns {
+				if txn.State == "pending" {
+					pending = append(pending, hash)
+					break
+				}
+			}
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("unable to look up pending L402 "+
+			"transactions: %w", err)
+	}
+
+	return pending, nil
+}
+
 // ListTransactions returns a paginated list of all transactions.
 func (s *L402TransactionsStore) ListTransactions(ctx context.Context,
 	limit, offset int32) ([]L402Transaction, error) {

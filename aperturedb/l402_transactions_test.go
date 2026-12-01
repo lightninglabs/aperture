@@ -92,6 +92,42 @@ func TestSettleTransaction(t *testing.T) {
 	require.True(t, txns[0].SettledAt.Valid)
 }
 
+// TestPendingPaymentHashes makes sure only the payment hashes with a pending
+// transaction are returned, in the order given.
+func TestPendingPaymentHashes(t *testing.T) {
+	db := NewTestDB(t)
+	store := newL402TransactionsStoreWithDB(db.BaseDB)
+
+	ctxt, cancel := context.WithTimeout(
+		context.Background(), defaultTestTimeout,
+	)
+	defer cancel()
+
+	pending1 := []byte("hash_pending_1__________________")
+	pending2 := []byte("hash_pending_2__________________")
+	settled := []byte("hash_settled____________________")
+	unknown := []byte("hash_unknown____________________")
+
+	for i, hash := range [][]byte{pending1, pending2, settled} {
+		tokenID := sha256.Sum256([]byte{byte(i)})
+		err := store.RecordTransaction(
+			ctxt, tokenID[:], hash, "svc", 1, nil,
+		)
+		require.NoError(t, err)
+	}
+	require.NoError(t, store.SettleTransaction(ctxt, settled))
+
+	got, err := store.PendingPaymentHashes(ctxt, [][]byte{
+		unknown, pending2, settled, pending1,
+	})
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{pending2, pending1}, got)
+
+	got, err = store.PendingPaymentHashes(ctxt, nil)
+	require.NoError(t, err)
+	require.Empty(t, got)
+}
+
 func TestListByService(t *testing.T) {
 	db := NewTestDB(t)
 	store := newL402TransactionsStoreWithDB(db.BaseDB)

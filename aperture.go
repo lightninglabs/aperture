@@ -1039,13 +1039,26 @@ func initTorListener(cfg *Config, store tor.OnionStore) (*tor.Controller,
 
 // buildChallengerOpts builds the LndChallengerOptions. If a transaction
 // store is provided, a settlement callback is added to mark transactions
-// as settled when invoices are paid.
+// as settled when invoices are paid. A filter is added too, so that the
+// invoices found settled when the challenger lists lnd's invoices, which
+// it does each time aperture starts, are only written if their transaction
+// is still pending.
 func buildChallengerOpts(
 	txnStore *aperturedb.L402TransactionsStore,
 ) []challenger.LndChallengerOption {
 
 	var opts []challenger.LndChallengerOption
 	if txnStore != nil {
+		opts = append(opts, challenger.WithUnsettledFilter(
+			func(ctx context.Context,
+				hashes []lntypes.Hash) ([]lntypes.Hash, error) {
+
+				return pendingPaymentHashes(
+					ctx, txnStore, hashes,
+				)
+			},
+		))
+
 		opts = append(opts, challenger.WithSettlementCallback(
 			func(hash lntypes.Hash) {
 				ctx, cancel := context.WithTimeout(
@@ -1067,6 +1080,37 @@ func buildChallengerOpts(
 	}
 
 	return opts
+}
+
+// pendingPaymentHashes returns those of the given payment hashes that have a
+// pending transaction in the store.
+func pendingPaymentHashes(ctx context.Context,
+	txnStore *aperturedb.L402TransactionsStore,
+	hashes []lntypes.Hash) ([]lntypes.Hash, error) {
+
+	ctx, cancel := context.WithTimeout(ctx, aperturedb.DefaultStoreTimeout)
+	defer cancel()
+
+	raw := make([][]byte, len(hashes))
+	for i := range hashes {
+		raw[i] = hashes[i][:]
+	}
+
+	pending, err := txnStore.PendingPaymentHashes(ctx, raw)
+	if err != nil {
+		return nil, err
+	}
+
+	result := make([]lntypes.Hash, 0, len(pending))
+	for _, p := range pending {
+		hash, err := lntypes.MakeHash(p)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, hash)
+	}
+
+	return result, nil
 }
 
 // createAdminServer creates the admin gRPC server and REST gateway following
