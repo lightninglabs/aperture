@@ -1336,6 +1336,138 @@ func TestServerAdmissionNeedsCoverage(t *testing.T) {
 	require.Contains(t, exhausted.Reason, "exhausted")
 }
 
+// TestServerCompletionLimit checks the completion limit an admitted request is
+// given: its own max_tokens, the configured default when it names none, and
+// each choice's share of the bundle when n choices would not fit.
+func TestServerCompletionLimit(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name      string
+		estimated int64
+		body      string
+		want      int64
+	}{{
+		name:      "own max_tokens",
+		estimated: DefaultEstimatedTokens,
+		body:      `{"model":"gpt-test","max_tokens":100}`,
+		want:      100,
+	}, {
+		name:      "larger of the two limits",
+		estimated: DefaultEstimatedTokens,
+		body: `{"model":"gpt-test","max_tokens":100,` +
+			`"max_completion_tokens":300}`,
+		want: 300,
+	}, {
+		name:      "default when none is named",
+		estimated: DefaultEstimatedTokens,
+		body:      `{"model":"gpt-test","messages":[]}`,
+		want:      DefaultEstimatedTokens,
+	}, {
+		name:      "limit past the bundle",
+		estimated: DefaultEstimatedTokens,
+		body:      `{"model":"gpt-test","max_tokens":5000000}`,
+		want:      1_000_000,
+	}, {
+		name:      "choices that fit",
+		estimated: DefaultEstimatedTokens,
+		body:      `{"model":"gpt-test","max_tokens":100,"n":4}`,
+		want:      100,
+	}, {
+		name:      "choices past the bundle",
+		estimated: DefaultEstimatedTokens,
+		body:      `{"model":"gpt-test","max_tokens":400000,"n":4}`,
+		want:      250_000,
+	}, {
+		name: "no default configured",
+		body: `{"model":"gpt-test","messages":[]}`,
+		want: 0,
+	}}
+
+	for i, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := testConfig("")
+			cfg.BundleTokens = 1_000_000
+			cfg.EstimatedTokens = tc.estimated
+			client := newTestClient(t, cfg)
+
+			tokenID := fmt.Sprintf("11%02x", i)
+			bookTestBundle(t, client, tokenID)
+
+			resp := authorizeText(
+				t, client, tokenID, chatRequestTextRaw(tc.body),
+			)
+			require.True(t, resp.Allowed)
+			require.Equal(t, tc.want, resp.CompletionLimit)
+		})
+	}
+}
+
+// TestServerConcurrentRequestsWithoutLimit checks that requests naming no
+// max_tokens, admitted together on the default reservation, cannot be served
+// more than the bundle between them when the backend is held to the
+// completion limit each was given.
+func TestServerConcurrentRequestsWithoutLimit(t *testing.T) {
+	t.Parallel()
+
+	const (
+		tokenID  = "c0c0"
+		requests = 400
+
+		// What a backend generates without a limit, a model's default
+		// output length.
+		unlimited = 32_000
+	)
+
+	cfg := testConfig("")
+	cfg.BundleTokens = 1_000_000
+	cfg.EstimatedTokens = DefaultEstimatedTokens
+	client := newTestClient(t, cfg)
+	bookTestBundle(t, client, tokenID)
+
+	body := `{"model":"gpt-test","messages":[{"role":"user",` +
+		`"content":"go"}]}`
+
+	var (
+		wg       sync.WaitGroup
+		mu       sync.Mutex
+		admitted []*pricesrpc.AuthorizeRequestResponse
+	)
+	for range requests {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+
+			resp := authorizeText(
+				t, client, tokenID, chatRequestTextRaw(body),
+			)
+			if !resp.Allowed {
+				return
+			}
+
+			mu.Lock()
+			admitted = append(admitted, resp)
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	require.NotEmpty(t, admitted)
+
+	// Each backend generates up to the limit it was forwarded.
+	var served int64
+	for _, resp := range admitted {
+		require.EqualValues(
+			t, DefaultEstimatedTokens, resp.CompletionLimit,
+		)
+
+		completion := min(int64(unlimited), resp.CompletionLimit)
+		served += completion + 20
+	}
+	require.LessOrEqual(t, served, cfg.BundleTokens)
+}
+
 // TestServerReservationCountsChoices checks that n choices reserve max_tokens
 // each.
 func TestServerReservationCountsChoices(t *testing.T) {
@@ -1368,8 +1500,13 @@ func TestReservationEstimateChoicesOverflow(t *testing.T) {
 	body := fmt.Sprintf(`{"model":"gpt-test","max_tokens":%d,"n":%d,`+
 		`"messages":[]}`, ceiling, ceiling)
 
-	got, _ := s.reservationEstimate(chatRequestTextRaw(body), ceiling)
+	got, _, limit := s.reservationEstimate(
+		chatRequestTextRaw(body), ceiling,
+	)
 	require.Equal(t, ceiling, got)
+
+	// Each choice may only use its share of the ceiling.
+	require.Equal(t, int64(1), limit)
 }
 
 // TestServerAbandonedStreamSettlesRealistically checks that a stream the

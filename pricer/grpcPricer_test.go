@@ -1,6 +1,7 @@
 package pricer
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -8,7 +9,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/lightninglabs/aperture/pricesrpc"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 )
 
 // TestConfigValidate exercises the dynamic pricer configuration checks,
@@ -71,7 +74,7 @@ func TestDumpRequestCapsBody(t *testing.T) {
 	// Build a body far larger than the pricer cap, with the model field at
 	// the head where the pricer needs it.
 	head := `{"model":"gpt-test","padding":"`
-	body := head + strings.Repeat("a", maxPricerBodyBytes*2) + `"}`
+	body := head + strings.Repeat("a", MaxPricerBodyBytes*2) + `"}`
 
 	r := httptest.NewRequest(
 		"POST", "/v1/chat/completions", strings.NewReader(body),
@@ -81,7 +84,7 @@ func TestDumpRequestCapsBody(t *testing.T) {
 	require.NoError(t, err)
 
 	// The serialized text must be bounded near the cap, not the full body.
-	require.Less(t, len(reqText), maxPricerBodyBytes+len(head)+1024)
+	require.Less(t, len(reqText), MaxPricerBodyBytes+len(head)+1024)
 
 	// The model at the head must still be present for the pricer.
 	require.Contains(t, reqText, `"model":"gpt-test"`)
@@ -144,7 +147,7 @@ func TestDumpRequestBoundsBodyRead(t *testing.T) {
 	t.Parallel()
 
 	const (
-		size  = maxPricerBodyBytes*8 + 123
+		size  = MaxPricerBodyBytes*8 + 123
 		slack = 4096
 	)
 
@@ -160,8 +163,8 @@ func TestDumpRequestBoundsBodyRead(t *testing.T) {
 
 	// Memory is bounded: nothing past the cap was pulled from the client's
 	// body before the backend started consuming it.
-	require.LessOrEqual(t, src.read, maxPricerBodyBytes+slack)
-	require.Less(t, len(reqText), maxPricerBodyBytes+1024)
+	require.LessOrEqual(t, src.read, MaxPricerBodyBytes+slack)
+	require.Less(t, len(reqText), MaxPricerBodyBytes+1024)
 	require.Equal(t, int64(size), r.ContentLength)
 
 	// The backend gets every byte, identical, and closing the restored body
@@ -208,7 +211,7 @@ func TestDumpRequestDeclaresBodySize(t *testing.T) {
 	t.Parallel()
 
 	body := `{"model":"gpt-test","messages":[{"role":"user",` +
-		`"content":"` + strings.Repeat("a", maxPricerBodyBytes*2) +
+		`"content":"` + strings.Repeat("a", MaxPricerBodyBytes*2) +
 		`"}]}`
 
 	var reqText string
@@ -230,5 +233,53 @@ func TestDumpRequestDeclaresBodySize(t *testing.T) {
 	require.Contains(
 		t, reqText, fmt.Sprintf("Content-Length: %d\r\n", len(body)),
 	)
-	require.Less(t, len(reqText), maxPricerBodyBytes+1024)
+	require.Less(t, len(reqText), MaxPricerBodyBytes+1024)
+}
+
+// authorizeClient is a price server client that answers AuthorizeRequest with
+// a fixed response.
+type authorizeClient struct {
+	pricesrpc.PricesClient
+
+	resp *pricesrpc.AuthorizeRequestResponse
+}
+
+func (c *authorizeClient) AuthorizeRequest(context.Context,
+	*pricesrpc.AuthorizeRequestRequest,
+	...grpc.CallOption) (*pricesrpc.AuthorizeRequestResponse, error) {
+
+	return c.resp, nil
+}
+
+// TestAuthorizeRequestResult checks that every field of the price server's
+// answer reaches the caller, the completion limit included.
+func TestAuthorizeRequestResult(t *testing.T) {
+	t.Parallel()
+
+	p := GRPCPricer{rpcClient: &authorizeClient{
+		resp: &pricesrpc.AuthorizeRequestResponse{
+			Allowed:          true,
+			PriceSats:        1,
+			Reason:           "reason",
+			ReservedEstimate: 2,
+			RetryLater:       true,
+			SettleEstimate:   3,
+			CompletionLimit:  4,
+		},
+	}}
+
+	req := httptest.NewRequest(
+		http.MethodPost, "/v1/chat/completions", strings.NewReader("{}"),
+	)
+	result, err := p.AuthorizeRequest(t.Context(), req, "token", "svc")
+	require.NoError(t, err)
+	require.Equal(t, &AuthorizeResult{
+		Allowed:          true,
+		PriceSats:        1,
+		Reason:           "reason",
+		ReservedEstimate: 2,
+		RetryLater:       true,
+		SettleEstimate:   3,
+		CompletionLimit:  4,
+	}, result)
 }

@@ -119,11 +119,28 @@ covers its whole reservation, or if nothing else is in flight and any balance
 is left, so the last few tokens are not stranded. That lone request may cost
 more than what is left; its debit retires the bundle.
 
-The reservation only bounds a request's cost when it has a `max_tokens` the
-price server can read. Aperture does not add one, so a request without one, or
-with one past the forwarded prefix, can use more than it reserved. What keeps
-such a request honest is the usage object, which aperture asks streams for
-(see Streaming below).
+The reservation is sized for a completion length, and aperture holds the
+backend to it. `AuthorizeRequest` returns `completion_limit`, the completion
+tokens per choice the reservation covers: the request's own `max_tokens` (or
+the larger of it and `max_completion_tokens`), or `estimatedtokens` when it
+names none, lowered so `n` choices fit the bundle. Aperture lowers a larger
+`max_tokens` or `max_completion_tokens` in the forwarded body to that limit and
+keeps a smaller one. A body that names neither gets `max_completion_tokens` on
+a path ending in `/chat/completions` (every current OpenAI chat model accepts
+it, where reasoning models refuse `max_tokens`) and `max_tokens` on one ending
+in `/completions`; other endpoints are left alone, since an API that does not
+know the field may refuse it. A backend that ignores the field it is given is
+not held to the limit. A limit of zero or below is replaced, since some
+backends read it as no limit. A body over 64 KiB whose priced fields sit past
+the prefix the price server is sent has those fields moved to its front, so
+the price server reads the limit the backend will; a body whose priced fields
+do not fit the prefix even then is answered 400. With `estimatedtokens` set to
+0, a request that names no limit is not limited.
+
+The limit only covers the completion part of the reservation. It is not
+lowered for the prompt, and it is never below 1 per choice, so a prompt close
+to the bundle size, or an `n` larger than the bundle, can still use more than
+was reserved. The difference is debited when the usage is reported.
 
 The price server reads `model`, `max_tokens`, `max_completion_tokens` and
 `n` from the top level of the body by exact key, the way most backends read
@@ -279,8 +296,9 @@ upstreams also report running totals on every chunk. OpenAI-style clients leave
 that option out by default, so on a metered service aperture adds it: a JSON
 request body with `"stream": true` that does not set `include_usage` gets
 `include_usage: true` spliced in, with the rest of the body byte for byte as
-sent and `Content-Length` updated to match. Aperture does this before asking
-the price server to authorize, so the price server sizes the body the backend
+sent (apart from the completion limit and the moved fields described above)
+and `Content-Length` updated to match. Aperture does this before asking the
+price server to authorize, so the price server sizes the body the backend
 receives. A client that sets `include_usage` explicitly, even to `false`, is
 left alone, and so are non-JSON, non-streaming, and unmetered
 requests. Any metered JSON body aperture reads in full
@@ -354,7 +372,8 @@ idle window described above) and the authenticator flags `enablempp` and
 
 On the meterd side: `bundletokens` (bundle size), `estimatedtokens` (the
 completion part of the reservation, and of the settle estimate for a stream
-without usage, when a request names no `max_tokens`),
+without usage, when a request names no `max_tokens`, and the completion limit
+aperture forwards for it),
 `promptbytespertoken` (body bytes per prompt token in the reservation,
 default 1; does not bound images), `reservationttl` (how long a reservation is
 held before it is presumed leaked),

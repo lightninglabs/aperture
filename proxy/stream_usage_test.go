@@ -220,7 +220,8 @@ func TestRequestStreamUsage(t *testing.T) {
 func prepareBody(t *testing.T, r *http.Request) {
 	t.Helper()
 
-	require.NoError(t, prepareMeteredBody(r))
+	_, err := prepareMeteredBody(r)
+	require.NoError(t, err)
 }
 
 // paddedBody returns a JSON request body of the given size. Its padding is

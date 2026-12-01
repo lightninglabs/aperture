@@ -69,8 +69,8 @@ type Authorization struct {
 // covers it, or when nothing else is in flight and any balance is left, so a
 // remainder is not stranded. Stores apply it under their own lock.
 //
-// The estimate only bounds a request's cost when it has a max_tokens the
-// price server could read.
+// The estimate only bounds a request's cost when the backend honours the
+// completion limit the request is forwarded with.
 func AdmitReservation(remaining, reserved, estimate int64) bool {
 	if remaining <= 0 {
 		return false

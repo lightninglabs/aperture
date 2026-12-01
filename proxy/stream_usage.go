@@ -3,8 +3,6 @@ package proxy
 import (
 	"bytes"
 	"encoding/json"
-	"mime"
-	"net/http"
 )
 
 // maxStreamUsageBodyBytes is the largest request body a metered or session
@@ -13,36 +11,15 @@ import (
 // backend could read a body that was not checked differently.
 const maxStreamUsageBodyBytes = 1 << 20
 
-// requestStreamUsage makes a metered streaming request ask the upstream for a
-// final usage chunk, by setting stream_options.include_usage to true in an
-// OpenAI-style JSON body with "stream": true that does not set it. Without that
-// chunk the stream carries no usage, and the pricer can only settle it at an
-// estimate, which overcharges a short generation and undercharges a long one.
-//
-// The edit is a byte splice, so the rest of the body, key order included, is
-// forwarded exactly as the client sent it. An include_usage the client set
-// explicitly, true or false, is left alone. A body that is not JSON, is not a
-// stream, or was not read in full is never modified.
-//
-// Every JSON body read in full is forwarded with a Content-Length that matches
-// it, whether or not it changed. That covers a body edited here, and it gives
-// the pricer the full size of a chunked body it would otherwise only see a
-// prefix of, so the request is not reserved and settled at the whole bundle.
-func requestStreamUsage(r *http.Request, body *meteredBody) {
-	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil || mediaType != "application/json" {
-		body.install(r, false)
-
-		return
-	}
-
-	body.data = withStreamUsage(body.data)
-	body.install(r, true)
-}
-
 // withStreamUsage returns the JSON body with stream_options.include_usage set
 // to true if the body is a stream request that does not set it, and the body
 // unchanged otherwise.
+//
+// Without that final usage chunk a stream has no usage, and the pricer can
+// only settle it at an estimate, which overcharges a short generation and
+// undercharges a long one. The edit is a byte splice, so the rest of the body,
+// key order included, is forwarded exactly as the client sent it. An
+// include_usage the client set explicitly, true or false, is left alone.
 func withStreamUsage(body []byte) []byte {
 	fields, ok := topLevelFields(body)
 	if !ok {
@@ -102,13 +79,21 @@ type fieldSpan struct {
 	end   int
 }
 
+// bodyMember is one top-level field of a JSON object body: its key, and the
+// byte range from the key's opening quote to the end of its value.
+type bodyMember struct {
+	key   string
+	start int
+	end   int
+}
+
 // bodyFields are the top-level fields of a JSON object body, keyed by name,
 // with the offset of the object's opening brace. A repeated key keeps its last
-// occurrence in spans, and every occurrence in keys, in order.
+// occurrence in spans, and every occurrence in members, in order.
 type bodyFields struct {
-	open  int
-	spans map[string]fieldSpan
-	keys  []string
+	open    int
+	spans   map[string]fieldSpan
+	members []bodyMember
 }
 
 // topLevelFields locates the value of every top-level field of a JSON object
@@ -129,6 +114,10 @@ func topLevelFields(body []byte) (bodyFields, bool) {
 		spans: make(map[string]fieldSpan),
 	}
 	for dec.More() {
+		// Only whitespace and a comma lie between the previous value
+		// and this key's opening quote.
+		keyStart := int(dec.InputOffset())
+
 		tok, err := dec.Token()
 		if err != nil {
 			return bodyFields{}, false
@@ -137,6 +126,7 @@ func topLevelFields(body []byte) (bodyFields, bool) {
 		if !ok {
 			return bodyFields{}, false
 		}
+		keyStart += bytes.IndexByte(body[keyStart:], '"')
 
 		var value json.RawMessage
 		if err := dec.Decode(&value); err != nil {
@@ -147,7 +137,11 @@ func topLevelFields(body []byte) (bodyFields, bool) {
 		// is the exact source bytes, so its span ends at the offset.
 		end := int(dec.InputOffset())
 		index.spans[key] = fieldSpan{start: end - len(value), end: end}
-		index.keys = append(index.keys, key)
+		index.members = append(index.members, bodyMember{
+			key:   key,
+			start: keyStart,
+			end:   end,
+		})
 	}
 
 	return index, true

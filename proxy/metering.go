@@ -335,7 +335,7 @@ func (p *Proxy) checkMeteredAccess(w http.ResponseWriter, r *http.Request,
 	// and ask the upstream to end a stream with its usage, so the pricer
 	// can debit what was served rather than an estimate. This runs before
 	// authorization so the pricer sizes the body the backend receives.
-	err = prepareMeteredBody(r)
+	body, err := prepareMeteredBody(r)
 	switch {
 	case errors.Is(err, errAmbiguousBody):
 		log.Debugf("Refusing metered request for token %s: %v",
@@ -421,6 +421,17 @@ func (p *Proxy) checkMeteredAccess(w http.ResponseWriter, r *http.Request,
 		p.handlePaymentRequired(w, r, target, resourceName, price)
 
 		return r, false
+	}
+
+	// Hold the backend to the completion length the reservation covers.
+	if body != nil && result.CompletionLimit > 0 {
+		data, limited := withCompletionLimit(
+			body.data, r.URL.Path, result.CompletionLimit,
+		)
+		if limited {
+			body.data = data
+			body.install(r, true)
+		}
 	}
 
 	// Strip the client's Accept-Encoding so the upstream response is
