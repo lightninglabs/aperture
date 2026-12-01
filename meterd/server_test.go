@@ -446,6 +446,83 @@ func TestServerModelSubstitution(t *testing.T) {
 	require.Greater(t, authResp.PriceSats, int64(1500))
 }
 
+// TestServerRefusesCaseVariantKeys checks that a body naming a priced field
+// under two keys that are equal when case is ignored, or under a case variant
+// alone, is refused on every RPC that reads it. A backend that matches keys
+// exactly would read such a body differently from Go's encoding/json.
+func TestServerRefusesCaseVariantKeys(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+
+	cfg := testConfig("")
+	cfg.Models["expensive"] = &ModelConfig{
+		InputMsatPerToken:  10_000,
+		OutputMsatPerToken: 20_000,
+	}
+	client := newTestClient(t, cfg)
+
+	const tokenID = "abce"
+	bookTestBundle(t, client, tokenID)
+
+	// The honest request for the other model is denied and re-quoted.
+	resp := authorizeText(t, client, tokenID, chatRequestTextRaw(
+		`{"model":"expensive","messages":[]}`,
+	))
+	require.False(t, resp.Allowed)
+
+	bodies := []string{
+		`{"model":"expensive","Model":"gpt-test","messages":[]}`,
+		`{"model":"expensive","MODEL":"","messages":[]}`,
+		`{"MODEL":"x","model":"expensive","mODEL":"gpt-test",` +
+			`"messages":[]}`,
+		`{"Model":"gpt-test","messages":[]}`,
+		`{"model":"gpt-test","stream":true,"Max_Tokens":1,"N":1,` +
+			`"n":8,"messages":[]}`,
+		`{"model":"gpt-test","stream":true,"MAX_TOKENS":1,` +
+			`"messages":[]}`,
+	}
+	for _, body := range bodies {
+		text := chatRequestTextRaw(body)
+
+		_, err := client.AuthorizeRequest(
+			ctx, &pricesrpc.AuthorizeRequestRequest{
+				Path:            "/v1/chat/completions",
+				HttpRequestText: text,
+				TokenId:         tokenID,
+				ServiceName:     "llm",
+			},
+		)
+		require.Equal(t, codes.InvalidArgument, status.Code(err), body)
+
+		_, err = client.GetPrice(ctx, &pricesrpc.GetPriceRequest{
+			Path:            "/v1/chat/completions",
+			HttpRequestText: text,
+		})
+		require.Equal(t, codes.InvalidArgument, status.Code(err), body)
+
+		_, err = client.ChallengeMinted(
+			ctx, &pricesrpc.ChallengeMintedRequest{
+				Path:            "/v1/chat/completions",
+				HttpRequestText: text,
+				TokenId:         "abcf",
+				PriceSats:       1,
+				ServiceName:     "llm",
+			},
+		)
+		require.Equal(t, codes.InvalidArgument, status.Code(err), body)
+
+		_, err = client.QuoteSession(
+			ctx, &pricesrpc.QuoteSessionRequest{
+				Path:            "/v1/chat/completions",
+				HttpRequestText: text,
+				ServiceName:     "llm",
+			},
+		)
+		require.Equal(t, codes.InvalidArgument, status.Code(err), body)
+	}
+}
+
 // TestServerConcurrentOverdraw verifies that the reservation accounting bounds
 // how many concurrent requests a near-empty bundle authorizes, rather than
 // letting N concurrent requests all authorize and run free.
@@ -1035,6 +1112,15 @@ func largePromptBody(promptBytes, maxTokens int) string {
 		strings.Repeat("a", promptBytes))
 }
 
+// largePromptBodyLimitLast returns a chat body with a prompt of promptBytes
+// bytes and max_tokens after it, where a prefix cut inside the prompt hides
+// it.
+func largePromptBodyLimitLast(promptBytes, maxTokens int) string {
+	return fmt.Sprintf(`{"model":"gpt-test","messages":[{"role":"user",`+
+		`"content":%q}],"max_tokens":%d}`,
+		strings.Repeat("a", promptBytes), maxTokens)
+}
+
 // TestServerPromptReservationBoundsOverdraw checks that many large-prompt,
 // tiny-max_tokens requests cannot all be admitted against one bundle.
 func TestServerPromptReservationBoundsOverdraw(t *testing.T) {
@@ -1108,7 +1194,7 @@ func TestServerTruncatedBodyReservation(t *testing.T) {
 	client := newTestClient(t, cfg)
 
 	// The body as the backend sees it, and the prefix aperture forwards.
-	body := largePromptBody(declared, 1)
+	body := largePromptBodyLimitLast(declared, 1)
 	prefix := body[:capBytes]
 
 	t.Run("declared length", func(t *testing.T) {
@@ -1166,6 +1252,28 @@ func TestServerTruncatedBodyReservation(t *testing.T) {
 			t, client, tokenID, chatRequestText("gpt-test"),
 		)
 		require.False(t, other.Allowed)
+	})
+
+	t.Run("limit ahead of the cut", func(t *testing.T) {
+		t.Parallel()
+
+		const tokenID = "7c03"
+		bookTestBundle(t, client, tokenID)
+
+		// A max_tokens ahead of the cut is read by exact key like a
+		// whole body's, so the completion part is the request's own.
+		limitFirst := largePromptBody(declared, 50)
+		reqText := "POST /v1/chat/completions HTTP/1.1\r\n" +
+			"Host: backend.example\r\n" +
+			"Content-Type: application/json\r\n" +
+			fmt.Sprintf("Content-Length: %d\r\n", len(limitFirst)) +
+			"\r\n" + limitFirst[:capBytes]
+
+		resp := authorizeText(t, client, tokenID, reqText)
+		require.True(t, resp.Allowed)
+		require.EqualValues(
+			t, int64(len(limitFirst))+50, resp.ReservedEstimate,
+		)
 	})
 }
 
@@ -1283,7 +1391,7 @@ func TestServerAbandonedStreamSettlesRealistically(t *testing.T) {
 	// Aperture forwards only a 64 KiB prefix of the body with its full
 	// Content-Length, so the cut JSON hides max_tokens and the completion
 	// part is the configured default.
-	body := largePromptBody(promptBytes, 1)
+	body := largePromptBodyLimitLast(promptBytes, 1)
 	full := chatRequestTextRaw(body)
 	reqText := full[:len(full)-len(body)+prefixBytes]
 	reserve := int64(len(body) + estimated)

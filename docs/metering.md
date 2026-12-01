@@ -125,6 +125,15 @@ with one past the forwarded prefix, can use more than it reserved. What keeps
 such a request honest is the usage object, which aperture asks streams for
 (see Streaming below).
 
+The price server reads `model`, `max_tokens`, `max_completion_tokens` and
+`n` from the top level of the body by exact key, the way most backends read
+them. A body it could read differently from the backend is refused with
+`InvalidArgument` (`SettleSession` settles it at the estimate instead): two
+top-level keys that are equal when case is ignored (`model` and `Model`, or a
+key repeated), a case variant of one of those fields on its own, a model that
+is not a string or a count that is not an integer, and JSON that does not
+parse as far as it goes.
+
 When a bundle is spent, `AuthorizeRequest` refuses the request with the price
 of the next bundle and aperture mints a fresh 402. If the bundle still has a
 balance but in-flight reservations leave too little for this request, it sets
