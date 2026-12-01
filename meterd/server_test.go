@@ -158,7 +158,7 @@ func TestServerRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 
 	// Step 5: a second identical report over-draws the remaining 400
-	// tokens, which clamps the balance at zero.
+	// tokens. The balance goes negative and is reported as zero sats.
 	usageResp, err = client.ReportUsage(ctx, &pricesrpc.ReportUsageRequest{
 		TokenId:      tokenID,
 		Path:         path,
@@ -1318,7 +1318,7 @@ func TestServerAdmissionNeedsCoverage(t *testing.T) {
 	lone := authorizeText(t, client, tokenID, big)
 	require.True(t, lone.Allowed)
 
-	// Its settlement clamps the balance at zero.
+	// Its settlement leaves the balance negative.
 	_, err = client.ReportUsage(t.Context(), &pricesrpc.ReportUsageRequest{
 		TokenId:          tokenID,
 		HttpStatus:       200,
@@ -1466,6 +1466,89 @@ func TestServerConcurrentRequestsWithoutLimit(t *testing.T) {
 		served += completion + 20
 	}
 	require.LessOrEqual(t, served, cfg.BundleTokens)
+}
+
+// TestServerOverrunLeavesDebt checks that requests admitted together, which
+// between them use more than the bundle had, leave the balance negative by
+// what they used past it, and that nothing more is admitted.
+func TestServerOverrunLeavesDebt(t *testing.T) {
+	t.Parallel()
+
+	const (
+		tokenID  = "deb7"
+		requests = 400
+		used     = 32_020
+	)
+
+	cfg := testConfig("")
+	cfg.BundleTokens = 1_000_000
+	cfg.EstimatedTokens = DefaultEstimatedTokens
+	server, err := NewServer(cfg)
+	require.NoError(t, err)
+
+	ctx := t.Context()
+	_, err = server.ChallengeMinted(ctx, &pricesrpc.ChallengeMintedRequest{
+		Path:            "/v1/chat/completions",
+		HttpRequestText: chatRequestText("gpt-test"),
+		TokenId:         tokenID,
+		PriceSats:       1,
+		ServiceName:     "llm",
+	})
+	require.NoError(t, err)
+
+	body := chatRequestTextRaw(`{"model":"gpt-test","messages":[]}`)
+	authorize := func() *pricesrpc.AuthorizeRequestResponse {
+		resp, err := server.AuthorizeRequest(
+			ctx, &pricesrpc.AuthorizeRequestRequest{
+				Path:            "/v1/chat/completions",
+				HttpRequestText: body,
+				TokenId:         tokenID,
+				ServiceName:     "llm",
+			},
+		)
+		require.NoError(t, err)
+
+		return resp
+	}
+
+	var admitted []*pricesrpc.AuthorizeRequestResponse
+	for range requests {
+		if resp := authorize(); resp.Allowed {
+			admitted = append(admitted, resp)
+		}
+	}
+	require.Greater(t, len(admitted), 1)
+
+	// Each backend runs past its limit, as one that ignores the limit
+	// it is forwarded would.
+	tail := fmt.Sprintf(`{"usage":{"total_tokens":%d}}`, used)
+	for _, resp := range admitted {
+		_, err := server.ReportUsage(ctx, &pricesrpc.ReportUsageRequest{
+			TokenId:          tokenID,
+			Path:             "/v1/chat/completions",
+			ServiceName:      "llm",
+			HttpStatus:       200,
+			ContentType:      "application/json",
+			Complete:         true,
+			ResponseTail:     []byte(tail),
+			ReservedEstimate: resp.ReservedEstimate,
+			SettleEstimate:   resp.SettleEstimate,
+		})
+		require.NoError(t, err)
+	}
+
+	bundle, ok := server.store.Get(tokenID)
+	require.True(t, ok)
+	require.Equal(
+		t, cfg.BundleTokens-int64(len(admitted))*used,
+		bundle.RemainingTokens,
+	)
+	require.Negative(t, bundle.RemainingTokens)
+
+	next := authorize()
+	require.False(t, next.Allowed)
+	require.False(t, next.RetryLater)
+	require.Contains(t, next.Reason, "exhausted")
 }
 
 // TestServerReservationCountsChoices checks that n choices reserve max_tokens

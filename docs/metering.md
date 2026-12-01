@@ -52,6 +52,10 @@ Three processes cooperate, joined by one gRPC surface:
   own lock. An embedder's store has to be updated to the new signature when it
   moves to this release; the build fails until it is.
 
+  `Store.Debit` no longer clamps the balance at zero: a debit larger than the
+  balance leaves it negative. A store that still clamps keeps working, but
+  drops the record of what was used past the balance.
+
 The `pricesrpc` calls, in the order a bundle meets them:
 
 | RPC | Who calls it, when | What it does |
@@ -117,7 +121,11 @@ disable).
 A request is admitted only if the balance left after in-flight reservations
 covers its whole reservation, or if nothing else is in flight and any balance
 is left, so the last few tokens are not stranded. That lone request may cost
-more than what is left; its debit retires the bundle.
+more than what is left; its debit retires the bundle. A debit larger than the
+balance, from that request or from requests admitted together that ran past
+their reservations, leaves the balance negative rather than at zero, so the
+overrun stays on record, and a bundle with a balance of zero or less admits
+nothing.
 
 The reservation is sized for a completion length, and aperture holds the
 backend to it. `AuthorizeRequest` returns `completion_limit`, the completion
