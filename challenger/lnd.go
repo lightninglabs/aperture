@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -66,6 +67,15 @@ type LndChallenger struct {
 	// settlementQueue is an unbounded concurrent queue used to serialize
 	// settlement callbacks without blocking the invoice stream reader.
 	settlementQueue *queue.ConcurrentQueue
+
+	// settlementRetry is the first wait before invoice tracking for
+	// settlements is tried again after lnd failed. Zero means
+	// settlementRetryMin.
+	settlementRetry time.Duration
+
+	// settlementsAheadLimit is the limit of the settlement cursor. Zero
+	// means maxSettlementsAhead.
+	settlementsAheadLimit int
 
 	errChan chan<- error
 
@@ -166,6 +176,10 @@ func NewLndChallenger(client InvoiceClient, batchSize int,
 // invoices and their states. For that the backing lnd node is queried for all
 // invoices on startup and a subscription to all subsequent invoice updates
 // is created.
+//
+// Without strict verification, invoices are tracked only if there is a
+// settlement callback, and then in the background: Start does not wait for
+// lnd and does not fail because of it.
 func (l *LndChallenger) Start() error {
 	// A client that cannot track invoices has no stream to read and no
 	// history to reconcile. All it needs is the worker that drains
@@ -186,6 +200,27 @@ func (l *LndChallenger) Start() error {
 		return nil
 	}
 
+	// Without strict verification, invoices are only tracked to record
+	// settlements. Nothing on the request path needs that, so it runs in
+	// the background and is retried when lnd fails, instead of holding up
+	// the start or stopping the proxy.
+	if !l.strictVerify {
+		l.startSettlementWorker(nil)
+
+		ctxc, cancel := context.WithCancel(l.clientCtx())
+		l.invoicesCancel = cancel
+
+		l.wg.Add(1)
+		go func() {
+			defer l.wg.Done()
+			defer cancel()
+
+			l.trackSettlements(ctxc)
+		}()
+
+		return nil
+	}
+
 	// These are the default values for the subscription. In case there are
 	// no invoices yet, this will instruct lnd to just send us all updates.
 	// If there are existing invoices, these indices will be updated to
@@ -196,77 +231,67 @@ func (l *LndChallenger) Start() error {
 
 	log.Debugf("Starting LND challenger")
 
-	// When strict verification or settlement reconciliation is enabled,
-	// paginate through all existing invoices on startup. This lets us
-	// seed the state cache and reconcile any invoices that were settled
-	// while we were offline.
-	if l.strictVerify || l.onSettled != nil {
-		ctx := l.clientCtx()
-		indexOffset := uint64(0)
-		for {
-			log.Debugf("Querying invoices from index %d",
-				indexOffset)
-			invoiceResp, err := l.client.ListInvoices(
-				ctx, &lnrpc.ListInvoiceRequest{
-					IndexOffset:    indexOffset,
-					NumMaxInvoices: uint64(l.batchSize),
-				},
-			)
-			if err != nil {
-				return err
-			}
-
-			// If there are no more invoices, stop pagination.
-			if len(invoiceResp.Invoices) == 0 {
-				break
-			}
-
-			for _, invoice := range invoiceResp.Invoices {
-				// Skip invoices that do not have a payment
-				// hash populated.
-				if invoice.RHash == nil {
-					continue
-				}
-
-				if invoice.AddIndex > addIndex {
-					addIndex = invoice.AddIndex
-				}
-				if invoice.SettleIndex > settleIndex {
-					settleIndex = invoice.SettleIndex
-				}
-				hash, err := lntypes.MakeHash(invoice.RHash)
-				if err != nil {
-					return fmt.Errorf("error parsing "+
-						"invoice hash: %v", err)
-				}
-
-				if invoice.State == lnrpc.Invoice_SETTLED &&
-					l.onSettled != nil {
-
-					startupSettled = append(
-						startupSettled, hash,
-					)
-				}
-
-				if !l.strictVerify {
-					continue
-				}
-
-				// Skip tracking the state of canceled or
-				// expired invoices.
-				if invoiceIrrelevant(invoice) {
-					continue
-				}
-				l.invoicesMtx.Lock()
-				l.invoiceStates[hash] = invoice.State
-				l.invoicesMtx.Unlock()
-			}
-
-			// Update the index offset for the next batch.
-			indexOffset = invoiceResp.LastIndexOffset
+	// With strict verification, paginate through all existing invoices on
+	// startup. This lets us seed the state cache and reconcile any
+	// invoices that were settled while we were offline.
+	ctx := l.clientCtx()
+	indexOffset := uint64(0)
+	for {
+		log.Debugf("Querying invoices from index %d", indexOffset)
+		invoiceResp, err := l.client.ListInvoices(
+			ctx, &lnrpc.ListInvoiceRequest{
+				IndexOffset:    indexOffset,
+				NumMaxInvoices: uint64(l.batchSize),
+			},
+		)
+		if err != nil {
+			return err
 		}
-		log.Debugf("Finished querying invoices")
+
+		// If there are no more invoices, stop pagination.
+		if len(invoiceResp.Invoices) == 0 {
+			break
+		}
+
+		for _, invoice := range invoiceResp.Invoices {
+			// Skip invoices that do not have a payment hash
+			// populated.
+			if invoice.RHash == nil {
+				continue
+			}
+
+			if invoice.AddIndex > addIndex {
+				addIndex = invoice.AddIndex
+			}
+			if invoice.SettleIndex > settleIndex {
+				settleIndex = invoice.SettleIndex
+			}
+			hash, err := lntypes.MakeHash(invoice.RHash)
+			if err != nil {
+				return fmt.Errorf("error parsing invoice "+
+					"hash: %v", err)
+			}
+
+			if invoice.State == lnrpc.Invoice_SETTLED &&
+				l.onSettled != nil {
+
+				startupSettled = append(startupSettled, hash)
+			}
+
+			// Skip tracking the state of canceled or expired
+			// invoices.
+			if invoiceIrrelevant(invoice) {
+				continue
+			}
+			l.invoicesMtx.Lock()
+			l.invoiceStates[hash] = invoice.State
+			l.invoicesMtx.Unlock()
+		}
+
+		// Update the index offset for the next batch.
+		indexOffset = invoiceResp.LastIndexOffset
 	}
+	log.Debugf("Finished querying invoices")
 
 	// We need to be able to cancel any subscription we make.
 	ctxc, cancel := context.WithCancel(l.clientCtx())
@@ -299,6 +324,397 @@ func (l *LndChallenger) Start() error {
 	}
 
 	return nil
+}
+
+const (
+	// settlementRetryMin is the first wait before invoice tracking for
+	// settlements is tried again after lnd failed.
+	settlementRetryMin = time.Second
+
+	// settlementRetryMax is the longest wait between two such attempts.
+	settlementRetryMax = 15 * time.Second
+)
+
+// maxSettlementsAhead is how many settlements read ahead of a missing one the
+// settlement cursor remembers before it stops remembering them for the
+// subscription at hand.
+const maxSettlementsAhead = 100_000
+
+// settlementCursor knows up to which settle index every settlement was seen,
+// which is the index a new invoice subscription can continue from.
+//
+// It never moves past a missing settle index, however long it is missing: it
+// may only be late, and a new subscription replays it. lnd replays every
+// settle index, those of AMP payments included, so one that stays missing is
+// not expected. If lnd ever fails to report one, each new subscription
+// replays the settlements after it again, which the callback tolerates.
+type settlementCursor struct {
+	// index is the settle index up to which every settlement was seen.
+	// It is zero as long as there is nothing to continue from.
+	index uint64
+
+	// ahead holds the settle indices above index that were read while a
+	// lower one was still missing.
+	ahead map[uint64]struct{}
+
+	// frozen is true if too many settlements were read ahead of a missing
+	// one. Until the next subscription, the cursor then only moves over
+	// the missing settle index itself.
+	frozen bool
+
+	// maxAhead is the most settle indices ahead remembers.
+	maxAhead int
+}
+
+// newSettlementCursor returns a cursor without an index. A zero limit means
+// the default.
+func newSettlementCursor(maxAhead int) *settlementCursor {
+	if maxAhead <= 0 {
+		maxAhead = maxSettlementsAhead
+	}
+
+	return &settlementCursor{
+		maxAhead: maxAhead,
+	}
+}
+
+// newSubscription forgets what was read ahead on the last subscription. The
+// new one replays everything after the index.
+func (c *settlementCursor) newSubscription() {
+	c.ahead = nil
+	c.frozen = false
+}
+
+// read notes that a settlement with the given settle index was read from a
+// subscription. The index only moves over a run of settle indices without a
+// gap: lnd does not always replay settlements in the order they were settled,
+// so if the subscription ends halfway, a lower index than the highest one
+// read can still be outstanding.
+func (c *settlementCursor) read(settleIndex uint64) {
+	switch {
+	case settleIndex <= c.index:
+		return
+
+	// Without an index lnd replays nothing, so this settlement just
+	// happened, and what was settled before it was listed.
+	case c.index == 0:
+		c.index = settleIndex
+		return
+	}
+
+	// A frozen cursor still moves over the missing settle index itself,
+	// so that a replay with more settlements ahead of it than the cursor
+	// remembers gets it a step further on each subscription.
+	if c.frozen {
+		if settleIndex == c.index+1 {
+			c.index++
+		}
+
+		return
+	}
+
+	if c.ahead == nil {
+		c.ahead = make(map[uint64]struct{})
+	}
+	c.ahead[settleIndex] = struct{}{}
+
+	for {
+		if _, ok := c.ahead[c.index+1]; !ok {
+			break
+		}
+		delete(c.ahead, c.index+1)
+		c.index++
+	}
+
+	if len(c.ahead) > c.maxAhead {
+		log.Debugf("Settle index %d was not reported by lnd, keeping "+
+			"settle index %d for now", c.index+1, c.index)
+
+		c.ahead = nil
+		c.frozen = true
+	}
+}
+
+// settleIndices returns the settle indices of the settlements the invoice
+// reports, lowest first: its own, and those of its settled AMP payments,
+// which take settle indices from the same sequence.
+func settleIndices(invoice *lnrpc.Invoice) []uint64 {
+	var indices []uint64
+	if invoice.State == lnrpc.Invoice_SETTLED && invoice.SettleIndex > 0 {
+		indices = append(indices, invoice.SettleIndex)
+	}
+
+	for _, amp := range invoice.AmpInvoiceState {
+		if amp.State == lnrpc.InvoiceHTLCState_SETTLED &&
+			amp.SettleIndex > 0 {
+
+			indices = append(indices, amp.SettleIndex)
+		}
+	}
+	slices.Sort(indices)
+
+	return indices
+}
+
+// trackSettlements reports settled invoices to the settlement callback until
+// the challenger is stopped. It is used when invoices are tracked for that
+// purpose only, so a failing lnd is logged and tried again later, and never
+// reported to the main error channel.
+func (l *LndChallenger) trackSettlements(ctx context.Context) {
+	cursor := newSettlementCursor(l.settlementsAheadLimit)
+
+	// The retry wait can be shortened by tests. In that case the longest
+	// wait must not be below the first one.
+	minWait := l.settlementRetry
+	if minWait <= 0 {
+		minWait = settlementRetryMin
+	}
+	maxWait := max(settlementRetryMax, minWait)
+
+	wait := minWait
+	for {
+		moved, subscribedFor, err := l.followSettlements(ctx, cursor)
+
+		// Stop cancels the context first, so a canceled context means
+		// the challenger is shutting down.
+		if ctx.Err() != nil {
+			return
+		}
+
+		// lnd reports most errors on the first read of a
+		// subscription, anyone can make lnd deliver an added invoice
+		// by asking for a challenge, and settlements replayed above a
+		// missing one show nothing new. So the next attempt only
+		// starts with the shortest wait again if the cursor moved, or
+		// if the subscription was up for longer than the wait.
+		if moved || subscribedFor >= wait {
+			wait = minWait
+		}
+
+		// Settlements are not recorded while this fails, so say it
+		// louder once it has failed for a while.
+		logFn := log.Warnf
+		if wait >= maxWait {
+			logFn = log.Errorf
+		}
+		logFn("Tracking invoices for settlements failed, trying "+
+			"again in %v: %v", wait, err)
+
+		select {
+		case <-time.After(wait):
+		case <-l.quit:
+			return
+		}
+
+		wait = min(wait*2, maxWait)
+	}
+}
+
+// followSettlements queues the settlement callback for every settled invoice
+// until lnd fails. It returns whether the cursor's index moved, and for how
+// long the subscription was up.
+//
+// A subscription with a settle index replays the invoices settled after that
+// index, so the cursor is all that is needed to continue after a failure.
+// Without one, all invoices are listed first, see listSettled.
+//
+// A settlement may be queued more than once, which the callback has to
+// tolerate.
+func (l *LndChallenger) followSettlements(ctx context.Context,
+	cursor *settlementCursor) (bool, time.Duration, error) {
+
+	// Close the subscription when this attempt is over, however it ends.
+	// lnd keeps queueing invoices for a subscription that stays open and
+	// is not read.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		subIndex  = cursor.index
+		resumed   = subIndex != 0
+		listAgain bool
+	)
+	if !resumed {
+		settled, firstPage, whole, err := l.listSettled(ctx)
+		if err != nil {
+			return false, 0, err
+		}
+
+		switch {
+		// The settled invoices are all found by this list.
+		case firstPage != 0:
+			if !l.enqueueSettlements(settled) {
+				return false, 0, context.Canceled
+			}
+			cursor.index = firstPage
+			subIndex = firstPage
+
+		// No invoice on the newest page is settled, for example after
+		// many challenges that were not paid. An invoice on a page
+		// that was read early can have been settled with an index
+		// below the highest one of the whole list, so that index is
+		// only safe once the invoices are listed again: what is
+		// settled at or below it was settled before that second list
+		// starts.
+		default:
+			subIndex = whole
+			listAgain = true
+		}
+	}
+
+	// The add index stays zero: invoices added while there was no
+	// subscription are of no interest, and lnd would replay them.
+	stream, err := l.client.SubscribeInvoices(
+		ctx, &lnrpc.InvoiceSubscription{
+			SettleIndex: subIndex,
+		},
+	)
+	if err != nil {
+		return false, 0, fmt.Errorf("unable to subscribe to "+
+			"invoices: %w", err)
+	}
+	cursor.newSubscription()
+
+	if resumed {
+		log.Infof("Tracking invoices for settlements again, after "+
+			"settle index %d", cursor.index)
+	}
+
+	// If no invoice was settled at all, the subscription has a settle
+	// index of zero, for which lnd replays nothing. lnd may serve this
+	// list before it has registered the subscription, so the first
+	// invoice ever settled can be missed if it is settled in just that
+	// moment. It then stays unrecorded until aperture restarts.
+	if listAgain {
+		settled, _, _, err := l.listSettled(ctx)
+		if err != nil {
+			return false, 0, err
+		}
+		if !l.enqueueSettlements(settled) {
+			return false, 0, context.Canceled
+		}
+		cursor.index = subIndex
+	}
+
+	start := cursor.index
+	subscribedAt := time.Now()
+	for {
+		invoice, err := stream.Recv()
+		if err != nil {
+			return cursor.index > start, time.Since(subscribedAt),
+				fmt.Errorf("invoice subscription ended: %w", err)
+		}
+
+		if hash, ok := settledHash(invoice); ok {
+			if !l.enqueueSettlements([]lntypes.Hash{hash}) {
+				return false, 0, context.Canceled
+			}
+		}
+
+		for _, settleIndex := range settleIndices(invoice) {
+			cursor.read(settleIndex)
+		}
+	}
+}
+
+// listSettled reads all invoices from lnd, newest first. It returns the
+// payment hashes of the settled ones, the highest settle index among the
+// invoices on the first page, and the highest one of the whole list.
+//
+// The index from the first page is safe to subscribe with: an invoice with a
+// lower or equal settle index was settled before the first page was read, so
+// the list finds it settled whichever page it is on, and one with a higher
+// settle index is replayed by the subscription. The highest settle index of
+// the whole list is not, since an invoice on a page that was already read can
+// be settled before one on a page that is read later.
+func (l *LndChallenger) listSettled(ctx context.Context) ([]lntypes.Hash,
+	uint64, uint64, error) {
+
+	var (
+		settled     []lntypes.Hash
+		firstPage   uint64
+		whole       uint64
+		numInvoices int
+		indexOffset uint64
+	)
+	for page := 0; ; page++ {
+		log.Debugf("Querying invoices before index %d", indexOffset)
+
+		resp, err := l.client.ListInvoices(
+			ctx, &lnrpc.ListInvoiceRequest{
+				IndexOffset:    indexOffset,
+				NumMaxInvoices: uint64(l.batchSize),
+				Reversed:       true,
+			},
+		)
+		if err != nil {
+			return nil, 0, 0, fmt.Errorf("unable to list "+
+				"invoices: %w", err)
+		}
+
+		if len(resp.Invoices) == 0 {
+			break
+		}
+		numInvoices += len(resp.Invoices)
+
+		for _, invoice := range resp.Invoices {
+			for _, settleIndex := range settleIndices(invoice) {
+				whole = max(whole, settleIndex)
+				if page == 0 {
+					firstPage = max(firstPage, settleIndex)
+				}
+			}
+
+			if hash, ok := settledHash(invoice); ok {
+				settled = append(settled, hash)
+			}
+		}
+
+		// The next page ends before the first invoice of this one.
+		indexOffset = resp.FirstIndexOffset
+		if indexOffset <= 1 {
+			break
+		}
+	}
+
+	log.Infof("Read %d invoices from lnd, %d of them settled",
+		numInvoices, len(settled))
+
+	return settled, firstPage, whole, nil
+}
+
+// enqueueSettlements queues the settlement callback for the given payment
+// hashes. It returns false if the challenger is shutting down.
+func (l *LndChallenger) enqueueSettlements(hashes []lntypes.Hash) bool {
+	for _, hash := range hashes {
+		select {
+		case l.settlementQueue.ChanIn() <- hash:
+		case <-l.quit:
+			return false
+		}
+	}
+
+	return true
+}
+
+// settledHash returns the payment hash of the invoice if it is settled and
+// has one.
+func settledHash(invoice *lnrpc.Invoice) (lntypes.Hash, bool) {
+	// Aperture creates no AMP invoices, and some invoices like AMP
+	// invoices may not have a payment hash populated.
+	if invoice.State != lnrpc.Invoice_SETTLED || invoice.IsAmp ||
+		invoice.RHash == nil {
+
+		return lntypes.Hash{}, false
+	}
+
+	hash, err := lntypes.MakeHash(invoice.RHash)
+	if err != nil {
+		log.Errorf("Error parsing invoice hash: %v", err)
+		return lntypes.Hash{}, false
+	}
+
+	return hash, true
 }
 
 // startSettlementWorker starts the goroutine that runs the settlement callback
