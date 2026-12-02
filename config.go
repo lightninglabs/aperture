@@ -42,6 +42,9 @@ const (
 	defaultReadTimeout  = time.Second * 15
 	defaultWriteTimeout = time.Second * 30
 
+	// defaultWriteStallTimeout is the default WriteStallTimeout.
+	defaultWriteStallTimeout = time.Minute
+
 	// defaultWsPingInterval is the default interval at which we send
 	// WebSocket-level pings to connected clients. This keeps the
 	// connection alive through intermediary proxies and load balancers
@@ -336,6 +339,10 @@ type Config struct {
 	// be fully written.
 	WriteTimeout time.Duration `long:"writetimeout" description:"The maximum amount of time to wait for a response to be fully written."`
 
+	// WriteStallTimeout is the maximum amount of time a single write to a
+	// client may block when WriteTimeout is zero.
+	WriteStallTimeout time.Duration `long:"writestalltimeout" description:"The maximum amount of time a single write to a client may block when writetimeout is 0. Over HTTP/2, a connection that takes none of the data waiting for it for this long is closed. Set to 0s to disable."`
+
 	// InvoiceBatchSize is the number of invoices to fetch in a single
 	// request.
 	InvoiceBatchSize int `long:"invoicebatchsize" description:"The number of invoices to fetch in a single request."`
@@ -394,6 +401,15 @@ func (c *Config) validate() error {
 		return fmt.Errorf("invoice batch size must be greater than 0")
 	}
 
+	if c.WriteTimeout < 0 {
+		return fmt.Errorf("writetimeout must not be negative, use 0s " +
+			"to disable it")
+	}
+	if c.WriteStallTimeout < 0 {
+		return fmt.Errorf("writestalltimeout must not be negative, " +
+			"use 0s to disable it")
+	}
+
 	if c.WsPingInterval < 0 {
 		return fmt.Errorf("wspinginterval must not be negative")
 	}
@@ -444,6 +460,7 @@ func NewConfig() *Config {
 		IdleTimeout:        defaultIdleTimeout,
 		ReadTimeout:        defaultReadTimeout,
 		WriteTimeout:       defaultWriteTimeout,
+		WriteStallTimeout:  defaultWriteStallTimeout,
 		WsPingInterval:     defaultWsPingInterval,
 		WsPongWait:         defaultWsPongWait,
 		InvoiceBatchSize:   defaultInvoiceBatchSize,

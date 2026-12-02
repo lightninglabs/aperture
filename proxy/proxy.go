@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -145,6 +146,10 @@ type Proxy struct {
 	// With it, the timeout means what an operator almost certainly
 	// intended: a stream dies when it stalls, not when it lasts.
 	writeDeadlineWindow time.Duration
+
+	// writeStallTimeout is the longest a write to a client may block
+	// while writeDeadlineWindow is not set. See stallDeadlineWriter.
+	writeStallTimeout time.Duration
 }
 
 // SetTrustedProxies installs the networks of the reverse proxies in front of
@@ -165,9 +170,16 @@ func (p *Proxy) clientIP(r *http.Request) net.IP {
 // SetWriteDeadlineWindow installs the rolling write deadline window applied
 // to proxied responses. Pass the server's configured write timeout; zero
 // disables the rolling extension and leaves whatever absolute deadline the
-// server armed.
+// server armed, unless a write stall timeout is set.
 func (p *Proxy) SetWriteDeadlineWindow(window time.Duration) {
 	p.writeDeadlineWindow = window
+}
+
+// SetWriteStallTimeout sets the longest a write to a client may block while
+// no write deadline window is set. Zero turns it off. It replaces the
+// server's WriteTimeout, so it is meant for a server without one.
+func (p *Proxy) SetWriteStallTimeout(timeout time.Duration) {
+	p.writeStallTimeout = timeout
 }
 
 // deadlineBumpingWriter wraps a ResponseWriter so every write pushes the
@@ -261,6 +273,127 @@ func (d *deadlineBumpingWriter) Unwrap() http.ResponseWriter {
 	return d.ResponseWriter
 }
 
+// stallDeadlineWriter sets a write deadline only while a write or flush is in
+// progress, so a client that stops reading is cut off while a long-lived
+// stream may stay quiet between writes. Over HTTP/2, a socket that is not
+// read at all also needs the server's WriteByteTimeout.
+type stallDeadlineWriter struct {
+	http.ResponseWriter
+
+	controller *http.ResponseController
+	timeout    time.Duration
+
+	// http1 is decided by the writer, not the request, since an HTTP/1
+	// request line can claim HTTP/2.0.
+	http1 bool
+
+	// unsupported is set once deadlines cannot be set, or the connection
+	// was hijacked.
+	unsupported bool
+
+	// wrote is set once body bytes were written.
+	wrote bool
+}
+
+// newStallDeadlineWriter wraps the server's own response writer.
+func newStallDeadlineWriter(w http.ResponseWriter,
+	timeout time.Duration) *stallDeadlineWriter {
+
+	// Only the HTTP/1 server's writer can be hijacked.
+	_, http1 := w.(http.Hijacker)
+
+	return &stallDeadlineWriter{
+		ResponseWriter: w,
+		controller:     http.NewResponseController(w),
+		http1:          http1,
+		timeout:        timeout,
+	}
+}
+
+// arm sets the write deadline to the timeout from now.
+func (s *stallDeadlineWriter) arm() {
+	if s.unsupported {
+		return
+	}
+
+	err := s.controller.SetWriteDeadline(time.Now().Add(s.timeout))
+	if err != nil {
+		s.unsupported = true
+	}
+}
+
+// disarm clears the write deadline.
+func (s *stallDeadlineWriter) disarm() {
+	if s.unsupported {
+		return
+	}
+
+	_ = s.controller.SetWriteDeadline(time.Time{})
+}
+
+// finish bounds the server's last write, after the handler returns normally.
+// Over HTTP/2 it flushes a remaining body under the deadline. A response
+// without a body is left alone, so the server sends its headers with the end
+// of the stream, as gRPC replies with only a status need. Over HTTP/1 the
+// deadline is left set; the server clears it after the response.
+func (s *stallDeadlineWriter) finish() {
+	if s.unsupported {
+		return
+	}
+
+	if !s.http1 {
+		if s.wrote {
+			_ = s.FlushError()
+		}
+
+		return
+	}
+
+	s.arm()
+}
+
+// Write writes to the wrapped writer under the deadline.
+func (s *stallDeadlineWriter) Write(b []byte) (int, error) {
+	s.arm()
+	defer s.disarm()
+
+	n, err := s.ResponseWriter.Write(b)
+	if n > 0 {
+		s.wrote = true
+	}
+
+	return n, err
+}
+
+// FlushError flushes the wrapped writer under the deadline.
+func (s *stallDeadlineWriter) FlushError() error {
+	s.arm()
+	defer s.disarm()
+
+	return s.controller.Flush()
+}
+
+// Flush is FlushError for callers that use http.Flusher, such as grpc-go.
+func (s *stallDeadlineWriter) Flush() {
+	_ = s.FlushError()
+}
+
+// Hijack hands the connection to the caller, for WebSocket servers that check
+// for http.Hijacker on the writer itself.
+func (s *stallDeadlineWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := s.controller.Hijack()
+	if err == nil {
+		s.unsupported = true
+	}
+
+	return conn, rw, err
+}
+
+// Unwrap exposes the wrapped writer to http.ResponseController.
+func (s *stallDeadlineWriter) Unwrap() http.ResponseWriter {
+	return s.ResponseWriter
+}
+
 // rewriteRequestPath rewrites the request path according to service config.
 // It prepends the configured prefix to the request path, preserving any
 // percent-encoded characters in the original request via url.URL.JoinPath.
@@ -322,9 +455,25 @@ func New(auth auth.Authenticator, services []*Service,
 
 // ServeHTTP checks a client's headers for appropriate authorization and either
 // returns a challenge or forwards their request to the target backend service.
+// With a stall timeout set, it must get the server's own response writer.
+func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if p.writeDeadlineWindow <= 0 && p.writeStallTimeout > 0 {
+		stallWriter := newStallDeadlineWriter(w, p.writeStallTimeout)
+		p.serveHTTP(stallWriter, r)
+
+		// Not deferred, so a panic still only resets the stream.
+		stallWriter.finish()
+
+		return
+	}
+
+	p.serveHTTP(w, r)
+}
+
+// serveHTTP does the work of ServeHTTP.
 //
 //nolint:gocyclo
-func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	// Note when the request arrived and how, for the error handler of the
 	// reverse proxy: see logProxyError.
 	proxied := proxiedRequest{

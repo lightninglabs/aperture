@@ -56,6 +56,14 @@ readtimeout: 15s
 # The maximum amount of time to wait for a response to be fully written.
 writetimeout: 30s
 
+# The maximum amount of time a single write to a client may block when
+# writetimeout is 0s. A client that stops reading has its response ended after
+# this long, while a response may stay quiet between writes for as long as it
+# likes. Over HTTP/2, a connection that takes none of the data waiting for it
+# for this long is closed with all its streams. Has no effect while
+# writetimeout is set. Set to 0s to disable.
+writestalltimeout: 1m
+
 # Interval at which WebSocket-level pings are sent to connected clients. This
 # keeps LNC connections alive through intermediary proxies and load balancers
 # that may drop idle WebSocket connections. Set to 0 to disable.
