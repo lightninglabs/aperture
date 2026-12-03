@@ -1146,13 +1146,9 @@ func (p *Proxy) UpdateServices(services []*Service) error {
 	if err != nil {
 		return err
 	}
-	transport := &http.Transport{
-		ForceAttemptHTTP2: true,
-		TLSClientConfig: &tls.Config{
-			RootCAs:            certPool,
-			InsecureSkipVerify: true,
-		},
-	}
+	transport := newBackendTransport(
+		certPool, backendDialTimeout, backendTLSHandshakeTimeout,
+	)
 
 	proxyBackend := &httputil.ReverseProxy{
 		Director:  director(services),
@@ -1261,6 +1257,69 @@ func (p *Proxy) injectReceiptContext(r *http.Request,
 
 	ctx := context.WithValue(r.Context(), receiptContextKey{}, receiptHdr)
 	return r.WithContext(ctx)
+}
+
+const (
+	// backendDialTimeout bounds connecting to a backend, so a backend that
+	// does not answer cannot hold a request until the system gives up.
+	backendDialTimeout = 10 * time.Second
+
+	// backendTLSHandshakeTimeout bounds the TLS handshake with a backend.
+	backendTLSHandshakeTimeout = 10 * time.Second
+
+	// backendPingInterval is how long an HTTP/2 connection to a backend
+	// may stay silent before aperture pings it, and backendPingTimeout how
+	// long the backend then has to answer before the connection is
+	// closed. Requests on a connection to a backend that stops answering
+	// would otherwise wait until their clients give up. A gRPC server by
+	// default allows one ping per five minutes and closes the connection
+	// after a few earlier ones, which would end every quiet stream on it,
+	// so the interval stays above that.
+	backendPingInterval = 5*time.Minute + 30*time.Second
+	backendPingTimeout  = 15 * time.Second
+
+	// backendWriteByteTimeout closes an HTTP/2 connection to a backend
+	// that stops reading it while aperture has data to write.
+	backendWriteByteTimeout = 30 * time.Second
+
+	// backendIdleConnTimeout closes a connection to a backend that has no
+	// requests. It stays below backendPingInterval, so an idle connection
+	// is closed before it is pinged: a gRPC backend would otherwise end it
+	// for too many pings, and fail a request sent at that moment.
+	backendIdleConnTimeout = 90 * time.Second
+)
+
+// newBackendDialer returns the dialer for connections to the backends.
+func newBackendDialer(timeout time.Duration) *net.Dialer {
+	return &net.Dialer{
+		Timeout:   timeout,
+		KeepAlive: 30 * time.Second,
+	}
+}
+
+// newBackendTransport returns the transport for requests to the backends. It
+// bounds connection setup, and closes an HTTP/2 connection to a backend that
+// stops answering pings or reading. It does not otherwise bound the wait for a
+// response: a backend may hold the response headers of a stream until it has
+// something to send.
+func newBackendTransport(certPool *x509.CertPool, dialTimeout,
+	tlsHandshakeTimeout time.Duration) *http.Transport {
+
+	return &http.Transport{
+		ForceAttemptHTTP2:   true,
+		DialContext:         newBackendDialer(dialTimeout).DialContext,
+		TLSHandshakeTimeout: tlsHandshakeTimeout,
+		IdleConnTimeout:     backendIdleConnTimeout,
+		TLSClientConfig: &tls.Config{
+			RootCAs:            certPool,
+			InsecureSkipVerify: true,
+		},
+		HTTP2: &http.HTTP2Config{
+			SendPingTimeout:  backendPingInterval,
+			PingTimeout:      backendPingTimeout,
+			WriteByteTimeout: backendWriteByteTimeout,
+		},
+	}
 }
 
 // director returns a function that rewrites an incoming request to be
