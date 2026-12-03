@@ -47,6 +47,7 @@ import (
 	"github.com/lightningnetwork/lnd/tor"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"golang.org/x/crypto/acme/autocert"
+	"golang.org/x/net/http/httpguts"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c" //nolint:staticcheck // Keep HTTP/1.1 Upgrade support.
 	"google.golang.org/grpc"
@@ -568,11 +569,7 @@ func (a *Aperture) Start(errChan chan error, shutdown <-chan struct{}) error {
 		// option is used. The default HTTP handler doesn't support it
 		// though so we need to add a special h2c handler here.
 		serveFn = a.httpsServer.ListenAndServe
-		// Go's native HTTP/2 server does not support HTTP/1.1 Upgrade.
-		//nolint:staticcheck
-		a.httpsServer.Handler = h2c.NewHandler(
-			handler, newH2CServer(a.cfg),
-		)
+		a.httpsServer.Handler = newH2CHandler(handler, a.cfg)
 	} else {
 		a.httpsServer.TLSConfig, err = getTLSConfig(
 			a.cfg.ServerName, a.cfg.BaseDir, a.cfg.AutoCert,
@@ -618,11 +615,8 @@ func (a *Aperture) Start(errChan chan error, shutdown <-chan struct{}) error {
 		}()
 
 		a.torHTTPServer = &http.Server{
-			Addr: fmt.Sprintf("localhost:%d", a.cfg.Tor.ListenPort),
-			// Retain HTTP/1.1 Upgrade support for onion clients.
-			Handler: h2c.NewHandler( //nolint:staticcheck
-				handler, newH2CServer(a.cfg),
-			),
+			Addr:    fmt.Sprintf("localhost:%d", a.cfg.Tor.ListenPort),
+			Handler: newH2CHandler(handler, a.cfg),
 		}
 		a.wg.Add(1)
 		go func() {
@@ -648,6 +642,35 @@ func http2WriteByteTimeout(cfg *Config) time.Duration {
 	}
 
 	return cfg.WriteStallTimeout
+}
+
+// newH2CHandler returns the handler for plaintext connections, which serves
+// HTTP/1 and h2c. Go's native HTTP/2 server does not support the HTTP/1.1
+// Upgrade to h2c, so the x/net h2c handler is kept for it.
+//
+// That handler reads the whole body of a request that asks to upgrade into
+// memory before aperture sees the request, bounded only by the read timeout,
+// and the Tor listener has none. Such a request is served over HTTP/1 instead,
+// with its body read as usual. A server may ignore an Upgrade header (RFC 9110
+// section 7.8). A request without a body still upgrades.
+func newH2CHandler(handler http.Handler, cfg *Config) http.Handler {
+	//nolint:staticcheck
+	h2cHandler := h2c.NewHandler(handler, newH2CServer(cfg))
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The server sets ContentLength to 0 only for a request without
+		// a body, and to -1 for a chunked one. The whole Upgrade header
+		// goes, so the reverse proxy does not pass the upgrade on
+		// either; other protocols do not upgrade a request with a body.
+		if r.ContentLength != 0 && httpguts.HeaderValuesContainsToken(
+			r.Header["Upgrade"], "h2c",
+		) {
+
+			r.Header.Del("Upgrade")
+		}
+
+		h2cHandler.ServeHTTP(w, r)
+	})
 }
 
 // newH2CServer returns the HTTP/2 server for plaintext connections.
