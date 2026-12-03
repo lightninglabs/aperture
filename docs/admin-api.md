@@ -14,6 +14,7 @@ admin:
   macaroonpath: "/path/to/admin.macaroon"  # optional, defaults to ~/.aperture/admin.macaroon
   corsorigin:                               # optional, for cross-origin browser access
     - "http://localhost:3000"
+  listenaddr: "127.0.0.1:11011"             # optional, see Security
 ```
 
 Requirements:
@@ -175,7 +176,8 @@ Response:
 ## gRPC
 
 The admin gRPC service is defined in `adminrpc/admin.proto`. Connect to the
-same listen address as the REST API. The gRPC endpoint prefix is
+same listen address as the REST API: the main listener, or `admin.listenaddr`
+when it is set. The gRPC endpoint prefix is
 `/adminrpc.Admin/`.
 
 ```bash
@@ -243,3 +245,17 @@ response body uses RFC 9457 Problem Details JSON.
   hijacking internal traffic.
 - **CORS**: Configurable via `admin.corsorigin` in the config file. If not
   set, cross-origin requests are blocked.
+- **Listener**: By default the admin API is served on the main listener, so
+  wherever that listener is public, so is the admin API, behind the macaroon.
+  With `admin.listenaddr`, the admin gRPC and REST API is served only on that
+  host:port. On the main listener the admin paths then answer 404, except
+  `GET /api/admin/health`, which stays for probes. Exposure follows the
+  network: `kubectl port-forward` and SSH tunnels reach a loopback address,
+  so bind one unless other hosts need access, and keep the port off any load
+  balancer. The listener uses the self-signed `<basedir>/tls.cert`, also when
+  the main listener uses autocert, or no TLS when `insecure` is set, in which
+  case the macaroon travels in plaintext to it. With aperturecli, pass
+  `--host` with the admin address and `--tls-cert <basedir>/tls.cert` (or
+  `--insecure`). With the embedded dashboard, `admin.dashboardlisten` must be
+  set too, or aperture refuses to start, since the dashboard's proxy to the
+  admin API would otherwise stay on the main listener.

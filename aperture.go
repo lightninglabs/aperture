@@ -469,7 +469,7 @@ func (a *Aperture) Start(errChan chan error, shutdown <-chan struct{}) error {
 		return fmt.Errorf("unable to load embedded dashboard: %w", err)
 	}
 
-	adminPriority, adminFallback, adminCleanup, err :=
+	adminPriority, adminFallback, adminStart, adminCleanup, err :=
 		createAdminServer(
 			a.cfg, txnStore, secretStore, svcStore,
 			svcHolder.get,
@@ -523,6 +523,9 @@ func (a *Aperture) Start(errChan chan error, shutdown <-chan struct{}) error {
 		txnRecorder, adminPriority, adminFallback,
 	)
 	if err != nil {
+		return err
+	}
+	if err := adminStart(); err != nil {
 		return err
 	}
 	// The write timeout is applied as a rolling idle window on proxied
@@ -1180,17 +1183,29 @@ func createAdminServer(cfg *Config,
 	svcStore *aperturedb.ServicesStore,
 	getServices func() []*proxy.Service,
 	updateServices func([]*proxy.Service) error, dashFS fs.FS) (
-	[]proxy.LocalService, []proxy.LocalService, func(), error) {
+	[]proxy.LocalService, []proxy.LocalService, func() error, func(),
+	error) {
 
 	if cfg.Admin == nil || !cfg.Admin.Enabled {
-		return nil, nil, func() {}, nil
+		return nil, nil, func() error { return nil }, func() {}, nil
 	}
 
 	if txnStore == nil {
 		log.Warnf("Admin API is enabled but the transaction store " +
 			"is not available (etcd backend does not support " +
 			"it). Admin API will not start.")
-		return nil, nil, func() {}, nil
+		return nil, nil, func() error { return nil }, func() {}, nil
+	}
+
+	// The embedded dashboard's proxy calls the admin API for its clients,
+	// and without its own listener it stays on the main one.
+	if dashFS != nil && cfg.Admin.ListenAddr != "" &&
+		cfg.Admin.DashboardListen == "" {
+
+		return nil, nil, nil, nil, fmt.Errorf("admin.listenaddr needs " +
+			"admin.dashboardlisten with the embedded dashboard, so " +
+			"that its proxy to the admin API is not served on the " +
+			"main listener")
 	}
 
 	// Determine the admin root key. The root key is stored on disk as a
@@ -1208,7 +1223,7 @@ func createAdminServer(cfg *Config,
 
 	rootKey, err := admin.ReadOrCreateRootKey(rootKeyPath)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("unable to initialize "+
+		return nil, nil, nil, nil, fmt.Errorf("unable to initialize "+
 			"admin root key: %v", err)
 	}
 
@@ -1218,12 +1233,12 @@ func createAdminServer(cfg *Config,
 	if _, statErr := os.Stat(macPath); os.IsNotExist(statErr) {
 		mac, err := admin.GenerateAdminMacaroon(rootKey)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("unable to generate "+
+			return nil, nil, nil, nil, fmt.Errorf("unable to generate "+
 				"admin macaroon: %v", err)
 		}
 
 		if err := admin.WriteAdminMacaroon(mac, macPath); err != nil {
-			return nil, nil, nil, fmt.Errorf("unable to write "+
+			return nil, nil, nil, nil, fmt.Errorf("unable to write "+
 				"admin macaroon: %v", err)
 		}
 
@@ -1263,13 +1278,29 @@ func createAdminServer(cfg *Config,
 		priorityServices []proxy.LocalService
 		fallbackServices []proxy.LocalService
 	)
-	priorityServices = append(priorityServices, proxy.NewLocalService(
-		adminGRPC, func(r *http.Request) bool {
-			return strings.HasPrefix(
-				r.URL.Path, adminGRPCPrefix,
-			)
-		},
-	))
+	// With admin.listenaddr, the admin API is served only on its own
+	// listener, and nothing of it on the main one, so which networks can
+	// reach it is decided by who can reach that address.
+	var adminLis net.Listener
+	if cfg.Admin.ListenAddr != "" {
+		adminLis, err = net.Listen("tcp", cfg.Admin.ListenAddr)
+		if err != nil {
+			adminGRPC.Stop()
+			return nil, nil, nil, nil, fmt.Errorf("unable to listen on "+
+				"admin.listenaddr %v: %w", cfg.Admin.ListenAddr,
+				err)
+		}
+	} else {
+		priorityServices = append(
+			priorityServices, proxy.NewLocalService(
+				adminGRPC, func(r *http.Request) bool {
+					return strings.HasPrefix(
+						r.URL.Path, adminGRPCPrefix,
+					)
+				},
+			),
+		)
+	}
 
 	// Create REST gateway.
 	customMarshalerOption := gateway.WithMarshalerOption(
@@ -1282,9 +1313,14 @@ func createAdminServer(cfg *Config,
 	)
 
 	ctxc, cancel := context.WithCancel(context.Background())
+	stopAdminListener := func() {}
 	cleanup := func() {
+		stopAdminListener()
 		adminGRPC.GracefulStop()
 		cancel()
+	}
+	if adminLis != nil {
+		stopAdminListener = func() { _ = adminLis.Close() }
 	}
 
 	restProxyTLSOpt := grpc.WithTransportCredentials(
@@ -1302,6 +1338,9 @@ func createAdminServer(cfg *Config,
 	// address uses 0.0.0.0 or an empty host, replace with localhost
 	// so the loopback connection is routable on all platforms.
 	dialAddr := normalizeDialAddr(cfg.ListenAddr)
+	if adminLis != nil {
+		dialAddr = normalizeDialAddr(adminLis.Addr().String())
+	}
 
 	// Use RegisterAdminHandlerFromEndpoint (loopback dial) so that
 	// REST requests go through the full gRPC interceptor chain,
@@ -1314,20 +1353,47 @@ func createAdminServer(cfg *Config,
 	)
 	if err != nil {
 		cleanup()
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 
 	restHandler := limitAdminRESTBody(mux)
 	corsHandler := allowCORS(restHandler, cfg.Admin.CORSOrigins)
-	priorityServices = append(priorityServices, proxy.NewLocalService(
-		corsHandler, func(r *http.Request) bool {
-			return strings.HasPrefix(
-				r.URL.Path, adminRESTPrefix,
-			)
-		},
-	))
+	start := func() error { return nil }
+	if adminLis != nil {
+		srv, err := newAdminListenerServer(
+			cfg, adminMux(adminGRPC, corsHandler),
+		)
+		if err != nil {
+			cleanup()
+			return nil, nil, nil, nil, err
+		}
 
-	log.Infof("Admin gRPC/REST API enabled")
+		// The admin API changes the proxy's services, so it is only
+		// served once the proxy exists.
+		start = func() error {
+			stopAdminListener = serveAdminListener(srv, adminLis)
+			return nil
+		}
+
+		priorityServices = append(
+			priorityServices, proxy.NewLocalService(
+				mainListenerAdminPaths(corsHandler),
+				isAdminPath,
+			),
+		)
+	} else {
+		priorityServices = append(
+			priorityServices, proxy.NewLocalService(
+				corsHandler, func(r *http.Request) bool {
+					return strings.HasPrefix(
+						r.URL.Path, adminRESTPrefix,
+					)
+				},
+			),
+		)
+
+		log.Infof("Admin gRPC/REST API enabled on the main listener")
+	}
 
 	// Wire the embedded dashboard if it was compiled in (build tag
 	// dashboard). When nil, the dashboard is not served.
@@ -1342,13 +1408,13 @@ func createAdminServer(cfg *Config,
 		mac, err := admin.GenerateAdminMacaroon(rootKey)
 		if err != nil {
 			cleanup()
-			return nil, nil, nil, fmt.Errorf("unable to generate "+
+			return nil, nil, nil, nil, fmt.Errorf("unable to generate "+
 				"dashboard macaroon: %w", err)
 		}
 		macBytes, err := mac.MarshalBinary()
 		if err != nil {
 			cleanup()
-			return nil, nil, nil, fmt.Errorf("unable to marshal "+
+			return nil, nil, nil, nil, fmt.Errorf("unable to marshal "+
 				"dashboard macaroon: %w", err)
 		}
 		macHex := hex.EncodeToString(macBytes)
@@ -1609,7 +1675,7 @@ func createAdminServer(cfg *Config,
 			stopDash, err := startDashboardServer(cfg, dedicated)
 			if err != nil {
 				cleanup()
-				return nil, nil, nil, err
+				return nil, nil, nil, nil, err
 			}
 
 			stopAdmin := cleanup
@@ -1623,7 +1689,7 @@ func createAdminServer(cfg *Config,
 		}
 	}
 
-	return priorityServices, fallbackServices, cleanup, nil
+	return priorityServices, fallbackServices, start, cleanup, nil
 }
 
 // initSQLStores creates all SQL-backed stores from a BaseDB instance. This
