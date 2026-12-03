@@ -14,6 +14,7 @@ admin:
   macaroonpath: "/path/to/admin.macaroon"  # optional, defaults to ~/.aperture/admin.macaroon
   corsorigin:                               # optional, for cross-origin browser access
     - "http://localhost:3000"
+  loopbackonly: true                        # optional, see Security
 ```
 
 Requirements:
@@ -243,3 +244,19 @@ response body uses RFC 9457 Problem Details JSON.
   hijacking internal traffic.
 - **CORS**: Configurable via `admin.corsorigin` in the config file. If not
   set, cross-origin requests are blocked.
+- **Loopback only**: The admin API is served on the main listener, so where
+  that listener is public, the admin macaroon works from anywhere. With
+  `admin.loopbackonly: true`, only connections from this machine are served,
+  such as `kubectl port-forward` or an SSH tunnel; the rest get 403. The health
+  check stays open for probes. Onion clients are refused although the tor
+  daemon relays them from loopback. Everything else that connects from
+  loopback counts as local: a reverse proxy on the same machine, and other
+  containers or sidecars in the same pod. aperture warns at startup when it
+  listens on a loopback address or trusts a reverse proxy, and refuses to start
+  with `admin.dashboardallownonloopback` or a single listen address that is not
+  loopback.
+- **Change log**: Calls to `CreateService`, `UpdateService`, `DeleteService`
+  and `RevokeToken` are logged at info level (warning when they fail), with
+  the caller's address and the fields the request set, for example
+  `Admin UpdateService from 127.0.0.1:54321: {"name":"loop","price":"1"}`.
+  Calls that fail the macaroon check are not logged.

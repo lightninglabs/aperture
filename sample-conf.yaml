@@ -151,6 +151,14 @@ authenticator:
 #   corsorigin:
 #     - "https://dashboard.example.com"
 #
+#   Serve the admin API only to connections from this machine, such as
+#   kubectl port-forward or an SSH tunnel, and refuse the rest. The health
+#   check stays open, and onion clients are refused. Anything else that
+#   connects from loopback counts as local: a reverse proxy on the same
+#   machine, and other containers or sidecars in the same pod. Calls that
+#   change services or revoke tokens are logged either way.
+#   loopbackonly: true
+#
 #   SECURITY: the embedded dashboard (dashboard build tag) injects the admin
 #   macaroon into its API calls, so it must never be reachable by the public.
 #   By default it is served on the main listener to direct loopback requests

@@ -246,6 +246,14 @@ type AdminConfig struct {
 	// API. If empty, CORS is disabled and browsers can only use same-origin.
 	CORSOrigins []string `long:"corsorigin" description:"Allowed CORS origins for the admin REST API." yaml:"corsorigin"`
 
+	// LoopbackOnly serves the admin API only to connections whose peer is
+	// on this machine, such as kubectl port-forward or an SSH tunnel, and
+	// refuses the rest with 403. Onion clients, which the tor daemon relays
+	// from loopback, are refused too. The health check stays open. Anything
+	// else that connects from loopback counts as local: a reverse proxy on
+	// the same machine, and other containers or sidecars in the same pod.
+	LoopbackOnly bool `long:"loopbackonly" description:"Serve the admin API only to connections from this machine, such as kubectl port-forward or an SSH tunnel. A reverse proxy on the same machine, and other containers in the same pod, also connect from this machine." yaml:"loopbackonly"`
+
 	// DashboardListen, when set, serves the embedded dashboard and its
 	// credential-injecting /api/proxy/ path only on a separate listener
 	// at this host:port, and not on the main listener. It must be a
@@ -432,7 +440,54 @@ func (c *Config) validate() error {
 		}
 	}
 
+	if c.Admin != nil && c.Admin.LoopbackOnly {
+		if err := c.validateAdminLoopbackOnly(); err != nil {
+			return err
+		}
+	}
+
 	return nil
+}
+
+// validateAdminLoopbackOnly refuses settings that admin.loopbackonly cannot
+// honour.
+func (c *Config) validateAdminLoopbackOnly() error {
+	if c.Admin.DashboardAllowNonLoopback {
+		return fmt.Errorf("admin.loopbackonly and " +
+			"admin.dashboardallownonloopback cannot both be set: " +
+			"the dashboard calls the admin API for its clients")
+	}
+
+	// On a single address that is not loopback, no connection comes from
+	// this machine, so the admin API would refuse everyone.
+	host, _, err := net.SplitHostPort(c.ListenAddr)
+	if err != nil {
+		host = c.ListenAddr
+	}
+	ip := net.ParseIP(host)
+	if ip != nil && !ip.IsUnspecified() && !ip.IsLoopback() {
+		return fmt.Errorf("admin.loopbackonly needs listenaddr to "+
+			"accept connections from this machine, but %q is a "+
+			"single other address", c.ListenAddr)
+	}
+
+	return nil
+}
+
+// loopbackListenAddr reports whether the listen address only accepts
+// connections from this machine, which then come through a reverse proxy.
+func loopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	if host == "localhost" {
+		return true
+	}
+
+	ip := net.ParseIP(host)
+
+	return ip != nil && ip.IsLoopback()
 }
 
 // DefaultSqliteConfig returns the default configuration for a sqlite backend.
@@ -587,15 +642,5 @@ func (c *Config) sharesChallengeBucket() bool {
 		return false
 	}
 
-	host, _, err := net.SplitHostPort(c.ListenAddr)
-	if err != nil {
-		host = c.ListenAddr
-	}
-	if host == "localhost" {
-		return true
-	}
-
-	ip := net.ParseIP(host)
-
-	return ip != nil && ip.IsLoopback()
+	return loopbackListenAddr(c.ListenAddr)
 }

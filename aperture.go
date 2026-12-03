@@ -623,6 +623,8 @@ func (a *Aperture) Start(errChan chan error, shutdown <-chan struct{}) error {
 			Handler: h2c.NewHandler( //nolint:staticcheck
 				handler, newH2CServer(a.cfg),
 			),
+			// Onion clients reach this server from loopback.
+			ConnContext: markTorConn,
 		}
 		a.wg.Add(1)
 		go func() {
@@ -1209,10 +1211,12 @@ func createAdminServer(cfg *Config,
 		log.Infof("Admin macaroon already exists at %s", macPath)
 	}
 
-	// Create the gRPC server with macaroon authentication.
+	// Create the gRPC server with macaroon authentication, and log the
+	// authenticated calls that change state.
 	serverOpts := []grpc.ServerOption{
 		grpc.ChainUnaryInterceptor(
 			admin.MacaroonInterceptor(rootKey),
+			admin.ChangeLogInterceptor(),
 		),
 		grpc.ChainStreamInterceptor(
 			admin.MacaroonStreamInterceptor(rootKey),
@@ -1236,12 +1240,43 @@ func createAdminServer(cfg *Config,
 	adminGRPC := grpc.NewServer(serverOpts...)
 	adminrpc.RegisterAdminServer(adminGRPC, adminServer)
 
+	// guard refuses requests from other machines when the admin API is
+	// limited to loopback. Both routes need it: the REST gateway always
+	// reaches the gRPC route over loopback, so a public REST request has
+	// to be refused before it gets there. The health check stays open, as
+	// it is without a macaroon, for load balancer and kubelet probes.
+	guard := func(h http.Handler) http.Handler {
+		if !cfg.Admin.LoopbackOnly {
+			return h
+		}
+
+		local := requireLoopbackPeer(h)
+
+		return http.HandlerFunc(func(w http.ResponseWriter,
+			r *http.Request) {
+
+			if adminHealthCheck(r) {
+				h.ServeHTTP(w, r)
+				return
+			}
+			local.ServeHTTP(w, r)
+		})
+	}
+	if cfg.Admin.LoopbackOnly && (loopbackListenAddr(cfg.ListenAddr) ||
+		len(cfg.TrustedProxies) > 0) {
+
+		log.Warnf("admin.loopbackonly is set, but aperture listens on " +
+			"a loopback address or trusts a reverse proxy, so " +
+			"requests relayed by a proxy on this machine come from " +
+			"loopback and are not refused")
+	}
+
 	var (
 		priorityServices []proxy.LocalService
 		fallbackServices []proxy.LocalService
 	)
 	priorityServices = append(priorityServices, proxy.NewLocalService(
-		adminGRPC, func(r *http.Request) bool {
+		guard(adminGRPC), func(r *http.Request) bool {
 			return strings.HasPrefix(
 				r.URL.Path, adminGRPCPrefix,
 			)
@@ -1297,14 +1332,19 @@ func createAdminServer(cfg *Config,
 	restHandler := limitAdminRESTBody(mux)
 	corsHandler := allowCORS(restHandler, cfg.Admin.CORSOrigins)
 	priorityServices = append(priorityServices, proxy.NewLocalService(
-		corsHandler, func(r *http.Request) bool {
+		guard(corsHandler), func(r *http.Request) bool {
 			return strings.HasPrefix(
 				r.URL.Path, adminRESTPrefix,
 			)
 		},
 	))
 
-	log.Infof("Admin gRPC/REST API enabled")
+	if cfg.Admin.LoopbackOnly {
+		log.Infof("Admin gRPC/REST API enabled for connections from " +
+			"this machine only")
+	} else {
+		log.Infof("Admin gRPC/REST API enabled")
+	}
 
 	// Wire the embedded dashboard if it was compiled in (build tag
 	// dashboard). When nil, the dashboard is not served.
@@ -2155,6 +2195,17 @@ func cleanup(server io.Closer, proxy io.Closer) {
 // decode and the request is refused before it reaches the gRPC server.
 func limitAdminRESTBody(gateway http.Handler) http.Handler {
 	return http.MaxBytesHandler(gateway, maxAdminRESTBodySize)
+}
+
+// adminHealthCheck reports whether the request is the admin health check, over
+// gRPC or REST. It needs no macaroon, so that probes can call it.
+func adminHealthCheck(r *http.Request) bool {
+	if r.URL.Path == adminGRPCPrefix+"GetHealth" {
+		return true
+	}
+
+	return r.Method == http.MethodGet &&
+		r.URL.Path == adminRESTPrefix+"health"
 }
 
 // allowCORS wraps the given http.Handler with a function that adds the

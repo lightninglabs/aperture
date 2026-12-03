@@ -1,6 +1,7 @@
 package aperture
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -34,13 +35,7 @@ var forwardingHeaders = []string{
 // including requests from the public internet, so the request must also carry
 // none of the headers such a proxy adds.
 func directLoopback(r *http.Request) bool {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return false
-	}
-
-	ip := net.ParseIP(host)
-	if ip == nil || !ip.IsLoopback() {
+	if !loopbackPeer(r) {
 		return false
 	}
 
@@ -51,6 +46,54 @@ func directLoopback(r *http.Request) bool {
 	}
 
 	return true
+}
+
+// torConnKey marks the context of connections accepted by the Tor listener.
+type torConnKey struct{}
+
+// markTorConn is the Tor server's ConnContext. The tor daemon connects from
+// loopback for every onion client, so these connections must not count as
+// local.
+func markTorConn(ctx context.Context, _ net.Conn) context.Context {
+	return context.WithValue(ctx, torConnKey{}, true)
+}
+
+// fromTor reports whether the request arrived through the Tor listener.
+func fromTor(r *http.Request) bool {
+	tor, _ := r.Context().Value(torConnKey{}).(bool)
+
+	return tor
+}
+
+// loopbackPeer reports whether the request's TCP peer is on this machine, and
+// not a client that the tor daemon relays from loopback.
+func loopbackPeer(r *http.Request) bool {
+	if fromTor(r) {
+		return false
+	}
+
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return false
+	}
+
+	ip := net.ParseIP(host)
+
+	return ip != nil && ip.IsLoopback()
+}
+
+// requireLoopbackPeer rejects requests whose TCP peer is not on this machine.
+// Unlike requireLoopback it lets forwarding headers through: the admin REST
+// gateway calls the admin gRPC server over loopback and passes the REST
+// client's address on in X-Forwarded-For.
+func requireLoopbackPeer(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !loopbackPeer(r) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // requireLoopback rejects requests that fail directLoopback. The dashboard
