@@ -151,6 +151,17 @@ authenticator:
 #   corsorigin:
 #     - "https://dashboard.example.com"
 #
+#   By default the admin API is served on the main listener, next to the
+#   proxied services, so wherever that listener is public the admin API is
+#   too, behind the macaroon. Set listenaddr to serve it only on its own
+#   host:port instead; the main listener then only keeps the health check.
+#   kubectl port-forward and SSH tunnels reach a loopback address, so that is
+#   enough unless other hosts need access. The listener uses the self-signed
+#   <basedir>/tls.cert, also with autocert, or no TLS at all if insecure is
+#   set. Point aperturecli at it with --host and --tls-cert (or --insecure).
+#   With the embedded dashboard, dashboardlisten must be set as well.
+#   listenaddr: "127.0.0.1:11011"
+#
 #   SECURITY: the embedded dashboard (dashboard build tag) injects the admin
 #   macaroon into its API calls, so it must never be reachable by the public.
 #   By default it is served on the main listener to direct loopback requests

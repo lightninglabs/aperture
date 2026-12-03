@@ -152,8 +152,8 @@ ssh -L 8090:127.0.0.1:8090 your-host
 # then browse to http://127.0.0.1:8090/
 ```
 
-The admin gRPC and REST APIs on the main listener are separately protected by
-macaroons and are not affected by these settings.
+The admin gRPC and REST APIs, on the main listener or on `admin.listenaddr`,
+are separately protected by macaroons and are not affected by these settings.
 
 ## Data Refresh
 
@@ -204,8 +204,8 @@ npm run dev    # Start Next.js dev server on :3000
 ```
 
 The dev server expects the aperture admin API to be running at
-`localhost:8081`. Edit `dashboard/next.config.ts` to adjust the proxy target
-if needed.
+`localhost:8081`: the main listener, or `admin.listenaddr` when it is set.
+Edit `dashboard/next.config.ts` to adjust the proxy target if needed.
 
 ### Tech Stack
 

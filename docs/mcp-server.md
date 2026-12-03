@@ -48,6 +48,9 @@ For production with TLS:
 }
 ```
 
+`--host` is the address the admin API is served on: the main listener, or
+`admin.listenaddr` when it is set.
+
 ## Available Tools
 
 | Tool | Description |
