@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/lightninglabs/aperture/netutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -37,7 +38,7 @@ func TestDirectLoopback(t *testing.T) {
 
 	// A forwarding header disqualifies a loopback peer, whatever its
 	// value is and whichever way it is cased on the wire.
-	for _, h := range forwardingHeaders {
+	for _, h := range netutil.ForwardingHeaders {
 		for _, v := range []string{"203.0.113.9", ""} {
 			r := newGuardRequest("/", "127.0.0.1:5000", nil)
 			r.Header[http.CanonicalHeaderKey(h)] = []string{v}
@@ -193,7 +194,7 @@ func TestDashboardFallsThroughToStatic(t *testing.T) {
 
 		// The same request relayed by a local reverse proxy, for
 		// each forwarding header, must not.
-		for _, hdr := range forwardingHeaders {
+		for _, hdr := range netutil.ForwardingHeaders {
 			hdrs := map[string]string{hdr: "203.0.113.9"}
 
 			for _, path := range []string{
