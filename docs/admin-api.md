@@ -22,6 +22,28 @@ Requirements:
 - **Authenticator**: An LND or LNC connection is required for invoice creation
   and payment tracking.
 
+With the admin API enabled, aperture reads lnd's invoices to mark L402
+transactions settled: it lists every invoice at each start, to catch payments
+made while it was down, and subscribes to invoice updates. On a node with many
+invoices the startup listing takes long and loads lnd. Set
+`admin.skipinvoicetracking: true` to skip both. A transaction is then marked
+settled when its credential is first presented with a valid preimage, which is
+recorded as its settled time. That changes what the admin API shows:
+
+- A token that is paid but not yet used stays `pending`: it is not listed by
+  `GET /api/admin/tokens`, and `DELETE /api/admin/tokens/{token_id}` cannot
+  revoke it until it is used.
+- Settled counts and revenue in `stats` only include used tokens, and
+  date-range stats count a token on the day it was first used, not paid.
+- "Settled" means a valid preimage was presented, not that lnd reported the
+  invoice paid. Anyone who can read invoices on the node directly can read the
+  preimage of an unpaid one.
+
+The option cannot be combined with `strictverify`. When it is turned off
+again, the next start marks the transactions that were paid in the meantime
+settled, as long as lnd still has their invoices, with that start as their
+settled time.
+
 On first startup, aperture generates a random 32-byte root key and an admin
 macaroon. The macaroon file is written to the configured `macaroonpath` (or
 `~/.aperture/admin.macaroon` by default). The root key is stored alongside it

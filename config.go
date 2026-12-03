@@ -246,6 +246,14 @@ type AdminConfig struct {
 	// API. If empty, CORS is disabled and browsers can only use same-origin.
 	CORSOrigins []string `long:"corsorigin" description:"Allowed CORS origins for the admin REST API." yaml:"corsorigin"`
 
+	// SkipInvoiceTracking keeps aperture from reading lnd's invoices to
+	// mark L402 transactions settled. With the admin API enabled it would
+	// otherwise list every invoice on lnd at each start and subscribe to
+	// invoice updates. A transaction is then marked settled when its paid
+	// credential is first used, so one that is paid but never used stays
+	// pending.
+	SkipInvoiceTracking bool `long:"skipinvoicetracking" description:"Do not read lnd's invoices to mark L402 transactions settled. They are marked settled when their credential is first used instead. Avoids listing every invoice on lnd at each start." yaml:"skipinvoicetracking"`
+
 	// DashboardListen, when set, serves the embedded dashboard and its
 	// credential-injecting /api/proxy/ path only on a separate listener
 	// at this host:port, and not on the main listener. It must be a
@@ -430,6 +438,15 @@ func (c *Config) validate() error {
 		if err != nil {
 			return err
 		}
+	}
+
+	// Strict verification honours a token only once it has seen the
+	// token's invoice settle, which needs the invoices tracked.
+	if c.Admin != nil && c.Admin.Enabled && c.Admin.SkipInvoiceTracking &&
+		c.StrictVerify {
+
+		return fmt.Errorf("admin.skipinvoicetracking cannot be set " +
+			"with strictverify, which needs invoice tracking")
 	}
 
 	return nil

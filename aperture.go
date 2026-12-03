@@ -343,13 +343,7 @@ func (a *Aperture) Start(errChan chan error, shutdown <-chan struct{}) error {
 
 	log.Infof("Using %v as database backend", a.cfg.DatabaseBackend)
 
-	// Only enable settlement tracking when the admin API is enabled.
-	// This avoids the startup cost of reconciling historical invoices
-	// for operators that don't use the admin dashboard.
-	var challengerOpts []challenger.LndChallengerOption
-	if a.cfg.Admin != nil && a.cfg.Admin.Enabled {
-		challengerOpts = buildChallengerOpts(txnStore)
-	}
+	challengerOpts := challengerOptions(a.cfg, txnStore)
 
 	if !a.cfg.Authenticator.Disable {
 		authCfg := a.cfg.Authenticator
@@ -1065,6 +1059,35 @@ func initTorListener(cfg *Config, store tor.OnionStore) (*tor.Controller,
 	}
 
 	return torController, nil
+}
+
+// challengerOptions returns the challenger options for the config. Settlement
+// tracking is only enabled when the admin API is, which avoids the startup
+// cost of reconciling historical invoices for operators that don't use it.
+// With admin.skipinvoicetracking, transactions are still settled, but only when
+// a paid credential is used, and lnd's invoices are not read.
+func challengerOptions(cfg *Config,
+	txnStore *aperturedb.L402TransactionsStore) []challenger.LndChallengerOption {
+
+	if cfg.Admin == nil {
+		return nil
+	}
+	if !cfg.Admin.Enabled {
+		if cfg.Admin.SkipInvoiceTracking {
+			log.Infof("admin.skipinvoicetracking has no effect: " +
+				"invoices are only tracked for the admin API, " +
+				"which is off")
+		}
+
+		return nil
+	}
+
+	opts := buildChallengerOpts(txnStore)
+	if cfg.Admin.SkipInvoiceTracking {
+		opts = append(opts, challenger.WithoutInvoiceTracking())
+	}
+
+	return opts
 }
 
 // buildChallengerOpts builds the LndChallengerOptions. If a transaction
