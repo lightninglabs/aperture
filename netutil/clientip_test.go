@@ -165,3 +165,15 @@ func TestParseTrustedProxies(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, nets)
 }
+
+// TestForwardingHeaders pins the forwarding headers, which both the proxy's
+// Connection check and the dashboard's loopback check rely on, so that a name
+// dropped from the list fails here rather than in neither of their tests.
+func TestForwardingHeaders(t *testing.T) {
+	t.Parallel()
+
+	require.ElementsMatch(t, []string{
+		"X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto",
+		"X-Real-IP", "Forwarded", "Via",
+	}, ForwardingHeaders)
+}

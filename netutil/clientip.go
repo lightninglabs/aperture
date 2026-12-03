@@ -112,3 +112,15 @@ func containsIP(nets []*net.IPNet, ip net.IP) bool {
 
 	return false
 }
+
+// ForwardingHeaders are the request headers a reverse proxy adds when it
+// relays a request on behalf of another client. A request that has any of
+// them did not come from a local user, even when the TCP peer is loopback.
+var ForwardingHeaders = []string{
+	"X-Forwarded-For",
+	"X-Forwarded-Host",
+	"X-Forwarded-Proto",
+	"X-Real-IP",
+	"Forwarded",
+	"Via",
+}
