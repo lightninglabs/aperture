@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -681,4 +682,180 @@ func TestUntrackedClientWithoutCallback(t *testing.T) {
 	require.NoError(t, c.VerifyInvoiceStatus(
 		lntypes.Hash{1}, lnrpc.Invoice_SETTLED, defaultTimeout,
 	))
+}
+
+// countingInvoiceClient counts the calls that read lnd's invoices.
+type countingInvoiceClient struct {
+	*mockInvoiceClient
+
+	mu         sync.Mutex
+	lists      int
+	subscribes int
+}
+
+func (c *countingInvoiceClient) ListInvoices(ctx context.Context,
+	r *lnrpc.ListInvoiceRequest,
+	opts ...grpc.CallOption) (*lnrpc.ListInvoiceResponse, error) {
+
+	c.mu.Lock()
+	c.lists++
+	c.mu.Unlock()
+
+	return c.mockInvoiceClient.ListInvoices(ctx, r, opts...)
+}
+
+func (c *countingInvoiceClient) SubscribeInvoices(ctx context.Context,
+	in *lnrpc.InvoiceSubscription, opts ...grpc.CallOption) (
+	lnrpc.Lightning_SubscribeInvoicesClient, error) {
+
+	c.mu.Lock()
+	c.subscribes++
+	c.mu.Unlock()
+
+	return c.mockInvoiceClient.SubscribeInvoices(ctx, in, opts...)
+}
+
+// TestWithoutInvoiceTracking checks that with WithoutInvoiceTracking a client
+// that can track invoices is never asked for them, that an invoice settled on
+// lnd is not reported from there, and that a paid credential still fires the
+// settlement callback. Without the option, the same client is listed and the
+// settled invoice reported.
+func TestWithoutInvoiceTracking(t *testing.T) {
+	t.Parallel()
+
+	hash := lntypes.Hash{9, 9, 9}
+	start := func(t *testing.T, opts ...LndChallengerOption) (
+		*LndChallenger, *countingInvoiceClient, func() []lntypes.Hash) {
+
+		client := &countingInvoiceClient{
+			mockInvoiceClient: &mockInvoiceClient{
+				invoices: []*lnrpc.Invoice{
+					newInvoice(hash, 1, lnrpc.Invoice_SETTLED),
+				},
+				updateChan: make(chan *lnrpc.Invoice),
+				errChan:    make(chan error, 1),
+				quit:       make(chan struct{}),
+			},
+		}
+
+		var (
+			mu      sync.Mutex
+			settled []lntypes.Hash
+		)
+		opts = append(opts, WithSettlementCallback(
+			func(hash lntypes.Hash) {
+				mu.Lock()
+				settled = append(settled, hash)
+				mu.Unlock()
+			},
+		))
+		c, err := NewLndChallenger(
+			client, 10, func(int64) (*lnrpc.Invoice, error) {
+				return &lnrpc.Invoice{Value: 99}, nil
+			}, context.Background, make(chan error), false,
+			opts...,
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			client.stop()
+			c.Stop()
+		})
+
+		return c, client, func() []lntypes.Hash {
+			mu.Lock()
+			defer mu.Unlock()
+
+			return append([]lntypes.Hash(nil), settled...)
+		}
+	}
+
+	t.Run("without tracking", func(t *testing.T) {
+		t.Parallel()
+
+		c, client, settled := start(t, WithoutInvoiceTracking())
+
+		// Tracking runs in the background, so give it the time it
+		// takes in the other subtest.
+		time.Sleep(200 * time.Millisecond)
+		require.Empty(t, settled())
+		client.mu.Lock()
+		require.Zero(t, client.lists)
+		require.Zero(t, client.subscribes)
+		client.mu.Unlock()
+
+		require.NoError(t, c.VerifyInvoiceStatus(
+			hash, lnrpc.Invoice_SETTLED, defaultTimeout,
+		))
+		require.Eventually(t, func() bool {
+			return len(settled()) == 1 && settled()[0] == hash
+		}, time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("with tracking", func(t *testing.T) {
+		t.Parallel()
+
+		_, client, settled := start(t)
+
+		require.Eventually(t, func() bool {
+			return len(settled()) == 1 && settled()[0] == hash
+		}, time.Second, 10*time.Millisecond)
+		client.mu.Lock()
+		require.NotZero(t, client.lists)
+		client.mu.Unlock()
+	})
+
+	t.Run("refuses strict verification", func(t *testing.T) {
+		t.Parallel()
+
+		_, err := NewLndChallenger(
+			&mockInvoiceClient{quit: make(chan struct{})}, 10,
+			func(int64) (*lnrpc.Invoice, error) {
+				return &lnrpc.Invoice{Value: 99}, nil
+			}, context.Background, make(chan error), true,
+			WithoutInvoiceTracking(),
+		)
+		require.ErrorContains(t, err, "strict verification")
+	})
+}
+
+// TestVerifiedCacheStaysFull checks that once the set of verified hashes is
+// full, a new hash replaces one, rather than emptying the set: with more
+// credentials in use than fit, an emptied set would queue a settlement write
+// for nearly every request.
+func TestVerifiedCacheStaysFull(t *testing.T) {
+	t.Parallel()
+
+	var writes atomic.Int32
+	c, err := NewLndChallenger(
+		&untrackedInvoiceClient{}, 10,
+		func(int64) (*lnrpc.Invoice, error) {
+			return &lnrpc.Invoice{Value: 99}, nil
+		}, context.Background, make(chan error), false,
+		WithSettlementCallback(func(lntypes.Hash) {
+			writes.Add(1)
+		}),
+	)
+	require.NoError(t, err)
+	defer c.Stop()
+
+	require.Equal(t, maxVerifiedCache, c.verifiedLimit)
+
+	const limit = 4
+	c.verifiedLimit = limit
+
+	for i := 0; i < 3*limit; i++ {
+		require.NoError(t, c.VerifyInvoiceStatus(
+			lntypes.Hash{byte(i + 1)}, lnrpc.Invoice_SETTLED,
+			defaultTimeout,
+		))
+
+		c.verifiedMtx.Lock()
+		size := len(c.verified)
+		c.verifiedMtx.Unlock()
+		require.Equal(t, min(i+1, limit), size)
+	}
+
+	require.Eventually(t, func() bool {
+		return writes.Load() == 3*limit
+	}, time.Second, 10*time.Millisecond)
 }
