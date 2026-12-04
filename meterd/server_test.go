@@ -2,6 +2,7 @@ package meterd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"path/filepath"
@@ -20,10 +21,12 @@ import (
 
 // newTestClient spins up the prices server on an in-memory connection and
 // returns a client speaking to it.
-func newTestClient(t *testing.T, cfg *Config) pricesrpc.PricesClient {
+func newTestClient(t *testing.T, cfg *Config,
+	opts ...ServerOption) pricesrpc.PricesClient {
+
 	t.Helper()
 
-	server, err := NewServer(cfg)
+	server, err := NewServer(cfg, opts...)
 	require.NoError(t, err)
 
 	listener := bufconn.Listen(1024 * 1024)
@@ -590,12 +593,15 @@ func TestServerModelResolution(t *testing.T) {
 	ctx := context.Background()
 	client := newTestClient(t, testConfig(""))
 
-	// An unknown model is rejected outright.
+	// An unknown model is rejected outright, as the client's mistake.
 	_, err := client.GetPrice(ctx, &pricesrpc.GetPriceRequest{
 		Path:            "/v1/chat/completions",
 		HttpRequestText: chatRequestText("no-such-model"),
 	})
-	require.ErrorContains(t, err, "unknown model")
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	require.Equal(
+		t, `unknown model "no-such-model"`, status.Convert(err).Message(),
+	)
 
 	// A request without any parseable body is priced as the default
 	// model.
@@ -1549,6 +1555,124 @@ func TestServerSettlesCompleteResponseWithoutUsage(t *testing.T) {
 			require.EqualValues(
 				t, tc.remaining, resp.RemainingSats,
 			)
+		})
+	}
+}
+
+// TestServerNoDefaultModel verifies that, without a default model, a request
+// that names no model is the client's mistake, not a server failure.
+func TestServerNoDefaultModel(t *testing.T) {
+	t.Parallel()
+
+	cfg := testConfig("")
+	cfg.DefaultModel = ""
+	client := newTestClient(t, cfg)
+	ctx := context.Background()
+	reqText := chatRequestTextRaw(
+		`{"messages":[{"role":"user","content":"hi"}]}`,
+	)
+
+	_, err := client.GetPrice(ctx, &pricesrpc.GetPriceRequest{
+		HttpRequestText: reqText,
+	})
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	require.Equal(
+		t, "the request names no model", status.Convert(err).Message(),
+	)
+
+	_, err = client.QuoteSession(ctx, &pricesrpc.QuoteSessionRequest{
+		HttpRequestText: reqText,
+	})
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+
+	// A request naming a priced model is still priced.
+	_, err = client.GetPrice(ctx, &pricesrpc.GetPriceRequest{
+		HttpRequestText: chatRequestText("gpt-test"),
+	})
+	require.NoError(t, err)
+}
+
+// failingRates is a RateSource whose every lookup fails with err.
+type failingRates struct {
+	err error
+}
+
+func (f *failingRates) ResolveModel(string) (string, *ModelConfig, error) {
+	return "", nil, f.err
+}
+
+func (f *failingRates) BundleTokens(string) int64 {
+	return 1000
+}
+
+// TestServerRateSourceErrors verifies that only an unknown model reaches the
+// client as InvalidArgument, naming the model the client sent, and that any
+// other rate source failure is an Internal error whose text stays in the log.
+func TestServerRateSourceErrors(t *testing.T) {
+	t.Parallel()
+
+	const internal = "refresh price list from http://10.0.3.7:8080/?key=sk"
+
+	tests := []struct {
+		name     string
+		err      error
+		wantCode codes.Code
+		wantMsg  string
+	}{{
+		name: "unknown model",
+		err: fmt.Errorf("%s: %w", internal,
+			ErrUnknownModel),
+		wantCode: codes.InvalidArgument,
+		wantMsg:  `unknown model "some-model"`,
+	}, {
+		name:     "rate source failure",
+		err:      errors.New(internal),
+		wantCode: codes.Internal,
+		wantMsg:  "unable to resolve model rates",
+	}}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			client := newTestClient(
+				t, testConfig(""),
+				WithRateSource(&failingRates{err: tc.err}),
+			)
+			ctx := context.Background()
+			reqText := chatRequestText("some-model")
+
+			check := func(err error) {
+				t.Helper()
+
+				require.Equal(t, tc.wantCode, status.Code(err))
+				msg := status.Convert(err).Message()
+				require.Equal(t, tc.wantMsg, msg)
+				require.NotContains(t, msg, "10.0.3.7")
+			}
+
+			_, err := client.GetPrice(
+				ctx, &pricesrpc.GetPriceRequest{
+					HttpRequestText: reqText,
+				},
+			)
+			check(err)
+
+			_, err = client.ChallengeMinted(
+				ctx, &pricesrpc.ChallengeMintedRequest{
+					HttpRequestText: reqText,
+					TokenId:         "token",
+					PriceSats:       1,
+				},
+			)
+			check(err)
+
+			_, err = client.QuoteSession(
+				ctx, &pricesrpc.QuoteSessionRequest{
+					HttpRequestText: reqText,
+				},
+			)
+			check(err)
 		})
 	}
 }
