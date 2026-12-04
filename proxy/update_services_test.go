@@ -80,6 +80,27 @@ func TestUpdateServicesDuringRequest(t *testing.T) {
 	require.NoError(t, <-updateErrs)
 }
 
+// TestUpdateServicesReportsAuthScheme checks that the caller's services get
+// the normalized payment scheme back, as they do the auth level, so the admin
+// API lists the scheme the proxy enforces.
+func TestUpdateServicesReportsAuthScheme(t *testing.T) {
+	t.Parallel()
+
+	services := []*proxy.Service{{
+		Name:       "paid",
+		Address:    "localhost:8080",
+		HostRegexp: ".*",
+		Auth:       "ON",
+		AuthScheme: "L402+MPP",
+	}}
+	p, err := proxy.New(auth.NewMockAuthenticator(), services, nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, p.Close()) })
+
+	require.Equal(t, auth.Level("on"), services[0].Auth)
+	require.Equal(t, auth.AuthSchemeL402MPP, services[0].AuthScheme)
+}
+
 // TestUpdateServicesWithOpenRequest checks that UpdateServices does not wait
 // for in-flight requests to finish. A long-lived request such as a gRPC stream
 // may stay open indefinitely, and an update that waits for it also stalls

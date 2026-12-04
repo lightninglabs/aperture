@@ -126,10 +126,26 @@ func (m *MultiAuthenticator) FreshChallengeHeaderWithPrices(
 	ctx context.Context, serviceName string,
 	prices ChallengePrices) (http.Header, error) {
 
+	return m.FreshChallengeHeaderForScheme(ctx, serviceName, prices, "")
+}
+
+// FreshChallengeHeaderForScheme returns merged challenge headers from the
+// wrapped authenticators that match the given auth scheme, the same ones
+// AcceptForScheme tries, so a client is only offered a scheme the service
+// accepts. An empty scheme uses all authenticators.
+func (m *MultiAuthenticator) FreshChallengeHeaderForScheme(
+	ctx context.Context, serviceName string, prices ChallengePrices,
+	scheme string) (http.Header, error) {
+
 	merged := make(http.Header)
-	var numErrors int
+	var numErrors, numAuthenticators int
 
 	for _, auth := range m.authenticators {
+		if !schemeMatches(auth, scheme) {
+			continue
+		}
+		numAuthenticators++
+
 		var (
 			header http.Header
 			err    error
@@ -183,7 +199,7 @@ func (m *MultiAuthenticator) FreshChallengeHeaderWithPrices(
 		log.Warnf("MultiAuth: %d of %d authenticators failed "+
 			"to produce challenge headers — response will "+
 			"contain partial scheme set", numErrors,
-			len(m.authenticators))
+			numAuthenticators)
 	}
 
 	return merged, nil

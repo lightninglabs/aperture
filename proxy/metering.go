@@ -31,6 +31,10 @@ const meteredRetryAfter = 5 * time.Second
 // with its own draw-down accounting, like an MPP session.
 var errNoMeteredCredential = errors.New("no meterable credential on request")
 
+// errNoChallengeMacaroon is returned for a challenge header without an L402,
+// such as the one of a service that only takes Payment.
+var errNoChallengeMacaroon = errors.New("no macaroon found in challenge header")
+
 // meteringContextKey is the request context key under which the metering
 // information for an authorized request is stored, so the response modifier
 // can attach the usage observer to the response body.
@@ -289,7 +293,7 @@ func l402TokenIDFromChallengeHeader(header http.Header) (string, error) {
 		return identifier.TokenID.String(), nil
 	}
 
-	return "", fmt.Errorf("no macaroon found in challenge header")
+	return "", errNoChallengeMacaroon
 }
 
 // checkMeteredAccess consults the metered pricer for an authenticated request
@@ -437,15 +441,29 @@ func notifyChallengeMinted(ctx context.Context, r *http.Request,
 		return nil
 	}
 
+	// A service that only takes Payment offers no L402, so book the L402
+	// if there is one, and fail only if the challenge offers nothing to
+	// book.
+	chargeHashes := mppChargeHashesFromChallengeHeader(header)
 	tokenID, err := l402TokenIDFromChallengeHeader(header)
-	if err != nil {
-		return err
-	}
+	switch {
+	case errors.Is(err, errNoChallengeMacaroon) && len(chargeHashes) > 0:
+		// Only Payment is offered: its charges are booked below.
 
-	err = mp.ChallengeMinted(ctx, r, tokenID, target.Name, price)
-	if err != nil {
-		return fmt.Errorf("error notifying pricer of minted "+
-			"challenge for token %s: %w", tokenID, err)
+	case errors.Is(err, errNoChallengeMacaroon) && hasSessionOffer(header):
+		// Only a session is offered, which keeps its own balance, so
+		// there is nothing to book.
+		return nil
+
+	case err != nil:
+		return err
+
+	default:
+		err = mp.ChallengeMinted(ctx, r, tokenID, target.Name, price)
+		if err != nil {
+			return fmt.Errorf("error notifying pricer of minted "+
+				"challenge for token %s: %w", tokenID, err)
+		}
 	}
 
 	// The same 402 may also carry Payment (MPP) charge offers, each minted
@@ -454,7 +472,7 @@ func notifyChallengeMinted(ctx context.Context, r *http.Request,
 	// preimage at request time. Whichever offer the client pays is the
 	// bundle that gets drawn down; the sibling bookings are never
 	// activated and expire unused, which the pricer already handles.
-	for _, hash := range mppChargeHashesFromChallengeHeader(header) {
+	for _, hash := range chargeHashes {
 		err = mp.ChallengeMinted(ctx, r, hash, target.Name, price)
 		if err != nil {
 			return fmt.Errorf("error notifying pricer of minted "+
@@ -464,6 +482,23 @@ func notifyChallengeMinted(ctx context.Context, r *http.Request,
 	}
 
 	return nil
+}
+
+// hasSessionOffer reports whether a freshly minted WWW-Authenticate header
+// offers a Payment session.
+func hasSessionOffer(header http.Header) bool {
+	challenges, err := mpp.ParseChallengeHeaders(header)
+	if err != nil {
+		return false
+	}
+
+	for _, challenge := range challenges {
+		if challenge.Intent == mpp.IntentSession {
+			return true
+		}
+	}
+
+	return false
 }
 
 // mppChargeHashesFromChallengeHeader extracts the payment hashes of every

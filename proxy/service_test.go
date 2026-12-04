@@ -102,6 +102,35 @@ func TestPrepareServicesAuthLevel(t *testing.T) {
 	)
 }
 
+// TestPrepareServicesAuthScheme checks that a service's payment scheme is
+// normalized, and that a value that is not one of the known schemes is
+// rejected rather than matched by substring.
+func TestPrepareServicesAuthScheme(t *testing.T) {
+	t.Parallel()
+
+	for _, scheme := range []string{"", "l402", "mpp", "l402+mpp"} {
+		service := &Service{Name: "test", AuthScheme: scheme}
+		require.NoError(t, prepareServices([]*Service{service}))
+		require.Equal(t, scheme, service.AuthScheme)
+	}
+
+	service := &Service{Name: "test", AuthScheme: "L402"}
+	require.NoError(t, prepareServices([]*Service{service}))
+	require.Equal(t, auth.AuthSchemeL402, service.AuthScheme)
+
+	// The order and spacing are fixed too, so each scheme has one name.
+	for _, scheme := range []string{
+		"l402-only", "mppx", "lsat", "mpp+", "mpp+l402", " l402",
+		"l402 ", "l402,mpp",
+	} {
+		service := &Service{Name: "test", AuthScheme: scheme}
+		require.ErrorContains(
+			t, prepareServices([]*Service{service}),
+			"invalid authscheme", scheme,
+		)
+	}
+}
+
 // TestPrepareServicesName checks that a service name which could share token
 // names with another service's dynamic-price resources is rejected.
 func TestPrepareServicesName(t *testing.T) {

@@ -279,8 +279,11 @@ services:
     # options include: http, https.
     protocol: https
 
-    # Payment auth scheme for this service. Valid values: "l402" (default),
-    # "mpp" (Payment HTTP Auth only), or "l402+mpp" (both schemes).
+    # Payment auth scheme for this service. Valid values, in any letter case:
+    # "l402", "mpp" (Payment HTTP Auth only), or "l402+mpp" (both schemes).
+    # Challenges only offer the schemes listed. Unset offers and accepts both.
+    # Without authenticator.enablempp, every service offers and accepts L402
+    # only. Any other value is refused at startup, also without enablempp.
     # authscheme: "l402"
 
     # Header fields to always pass to the service. Replace the placeholder
