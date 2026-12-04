@@ -124,8 +124,8 @@ func (a *publicAuthRecorder) Accept(header *http.Header,
 	return err == nil && a.accepted[id.TokenID]
 }
 
-func (a *publicAuthRecorder) FreshChallengeHeader(_ string,
-	_ int64) (http.Header, error) {
+func (a *publicAuthRecorder) FreshChallengeHeader(_ context.Context,
+	_ string, _ int64) (http.Header, error) {
 
 	a.challenges++
 	return http.Header{

@@ -356,3 +356,155 @@ func (mt *mockTime) now() time.Time {
 func (mt *mockTime) setTime(timestamp int64) {
 	mt.time = time.Unix(timestamp, 0)
 }
+
+// hangingChallenger is a challenger that does not answer until the call's
+// context ends.
+type hangingChallenger struct {
+	mockChallenger
+
+	quit chan struct{}
+}
+
+func (h *hangingChallenger) NewChallenge(ctx context.Context,
+	_ int64) (string, lntypes.Hash, error) {
+
+	select {
+	case <-ctx.Done():
+		return "", lntypes.ZeroHash, ctx.Err()
+
+	// Only the test's cleanup gets here, so a call that was never given
+	// a deadline does not outlive the test.
+	case <-h.quit:
+		return "", lntypes.ZeroHash, errors.New("test done")
+	}
+}
+
+// TestMintL402ChallengeHasDeadline checks that the invoice for an L402 is
+// requested with the context the mint is given, so it ends with it.
+func TestMintL402ChallengeHasDeadline(t *testing.T) {
+	t.Parallel()
+
+	challenger := &hangingChallenger{quit: make(chan struct{})}
+	t.Cleanup(func() { close(challenger.quit) })
+
+	mint := New(&Config{
+		Secrets:        newMockSecretStore(),
+		Challenger:     challenger,
+		ServiceLimiter: newMockServiceLimiter(),
+		Now:            time.Now,
+	})
+
+	ctx, cancel := context.WithTimeout(
+		context.Background(), 100*time.Millisecond,
+	)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := mint.MintL402(ctx, testService)
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the mint waited for the invoice past its deadline")
+	}
+}
+
+// ctxSecretStore is a secret store that, like a database, fails a call whose
+// context is done.
+type ctxSecretStore struct {
+	*mockSecretStore
+}
+
+func (s *ctxSecretStore) RevokeSecret(ctx context.Context,
+	id [sha256.Size]byte) error {
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	return s.mockSecretStore.RevokeSecret(ctx, id)
+}
+
+// cancellingLimiter is a service limiter that ends the mint's context while
+// it looks up the capabilities, then returns err.
+type cancellingLimiter struct {
+	*mockServiceLimiter
+
+	cancel context.CancelFunc
+	err    error
+}
+
+func (l *cancellingLimiter) ServiceCapabilities(ctx context.Context,
+	services ...l402.Service) ([]l402.Caveat, error) {
+
+	l.cancel()
+
+	return nil, l.err
+}
+
+// ctxTransactionStore is a transaction store that, like a database, fails a
+// call whose context is done.
+type ctxTransactionStore struct {
+	recorded int
+}
+
+func (s *ctxTransactionStore) RecordTransaction(ctx context.Context, _,
+	_ []byte, _ string, _ int64, _ []byte) error {
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.recorded++
+
+	return nil
+}
+
+// TestMintL402CleanupAfterContextEnds checks that the writes a mint makes once
+// its context may have ended still happen: a failed mint revokes its secret,
+// and a minted L402 is recorded.
+func TestMintL402CleanupAfterContextEnds(t *testing.T) {
+	t.Parallel()
+
+	newMint := func(limiterErr error) (*Mint, *ctxSecretStore,
+		*ctxTransactionStore, context.Context) {
+
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+
+		secrets := &ctxSecretStore{newMockSecretStore()}
+		transactions := &ctxTransactionStore{}
+		mint := New(&Config{
+			Secrets:    secrets,
+			Challenger: newMockChallenger(),
+			ServiceLimiter: &cancellingLimiter{
+				mockServiceLimiter: newMockServiceLimiter(),
+				cancel:             cancel,
+				err:                limiterErr,
+			},
+			TransactionStore: transactions,
+			Now:              time.Now,
+		})
+
+		return mint, secrets, transactions, ctx
+	}
+
+	// The context ends and the caveat lookup fails, so the mint fails and
+	// revokes the secret it stored.
+	mint, secrets, transactions, ctx := newMint(context.Canceled)
+	_, _, err := mint.MintL402(ctx, testService)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, secrets.secrets)
+	require.Zero(t, transactions.recorded)
+
+	// The context ends but the lookup succeeds, so the L402 is minted and
+	// recorded.
+	mint, secrets, transactions, ctx = newMint(nil)
+	_, _, err = mint.MintL402(ctx, testService)
+	require.NoError(t, err)
+	require.Len(t, secrets.secrets, 1)
+	require.Equal(t, 1, transactions.recorded)
+}

@@ -446,7 +446,9 @@ func runGRPCTest(t *testing.T, tc *testCase) {
 
 		// We expect the WWW-Authenticate header field to be set to an L402
 		// auth response.
-		expectedHeaderContent, _ := mockAuth.FreshChallengeHeader("", 0)
+		expectedHeaderContent, _ := mockAuth.FreshChallengeHeader(
+			context.Background(), "", 0,
+		)
 		capturedHeader := captureMetadata.Get("WWW-Authenticate")
 		require.Len(t, capturedHeader, 2)
 		require.Equal(

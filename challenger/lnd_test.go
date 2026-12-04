@@ -13,6 +13,8 @@ import (
 	"github.com/lightningnetwork/lnd/queue"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 var (
@@ -159,7 +161,7 @@ func TestLndChallenger(t *testing.T) {
 	c, invoiceMock, mainErrChan := newChallenger()
 
 	// Creating a new challenge should add an invoice to the lnd backend.
-	req, hash, err := c.NewChallenge(1337)
+	req, hash, err := c.NewChallenge(context.Background(), 1337)
 	require.NoError(t, err)
 	require.Equal(t, "foo", req)
 	require.Equal(t, lntypes.ZeroHash, hash)
@@ -540,7 +542,7 @@ func TestUntrackedClientWithSettlementCallback(t *testing.T) {
 	require.Empty(t, settled)
 
 	// Minting still works, which is the one thing this backend is for.
-	_, _, err = c.NewChallenge(99)
+	_, _, err = c.NewChallenge(context.Background(), 99)
 	require.NoError(t, err)
 }
 
@@ -685,7 +687,8 @@ func TestUntrackedClientWithoutCallback(t *testing.T) {
 }
 
 // hangingInvoiceClient is an lnd that never answers AddInvoice, until the
-// call's context ends.
+// call's context ends. It then fails as a gRPC call does, with a status
+// error.
 type hangingInvoiceClient struct {
 	*mockInvoiceClient
 }
@@ -696,7 +699,7 @@ func (h *hangingInvoiceClient) AddInvoice(ctx context.Context,
 
 	<-ctx.Done()
 
-	return nil, ctx.Err()
+	return nil, status.FromContextError(ctx.Err()).Err()
 }
 
 // TestNewChallengeTimesOut checks that a challenge fails once lnd has not
@@ -718,7 +721,7 @@ func TestNewChallengeTimesOut(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, _, err := c.NewChallenge(99)
+		_, _, err := c.NewChallenge(context.Background(), 99)
 		done <- err
 	}()
 
@@ -778,7 +781,7 @@ func TestNewChallengeKeepsClientBound(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(c.Stop)
 
-		_, _, err = c.NewChallenge(99)
+		_, _, err = c.NewChallenge(context.Background(), 99)
 		require.Error(t, err)
 	}
 
@@ -803,4 +806,69 @@ func TestNewChallengeKeepsClientBound(t *testing.T) {
 	got = <-bounded.given
 	require.Greater(t, got, 25*time.Second)
 	require.LessOrEqual(t, got, 30*time.Second)
+}
+
+// cancelInvoiceClient is an lnd that does not answer AddInvoice until the
+// call's context ends, and reports the metadata the call was sent with.
+type cancelInvoiceClient struct {
+	*mockInvoiceClient
+
+	started chan metadata.MD
+}
+
+func (c *cancelInvoiceClient) AddInvoice(ctx context.Context,
+	_ *lnrpc.Invoice, _ ...grpc.CallOption) (*lnrpc.AddInvoiceResponse,
+	error) {
+
+	md, _ := metadata.FromOutgoingContext(ctx)
+	c.started <- md
+
+	<-ctx.Done()
+
+	return nil, ctx.Err()
+}
+
+// TestNewChallengeCancelledWithContext checks that cancelling the context
+// given to NewChallenge cancels the wait for lnd, and that the call still has
+// the client's metadata, such as the LNC macaroon.
+func TestNewChallengeCancelledWithContext(t *testing.T) {
+	t.Parallel()
+
+	client := &cancelInvoiceClient{
+		mockInvoiceClient: &mockInvoiceClient{
+			quit: make(chan struct{}),
+		},
+		started: make(chan metadata.MD, 1),
+	}
+	clientCtx := func() context.Context {
+		return metadata.AppendToOutgoingContext(
+			context.Background(), "macaroon", "abcd",
+		)
+	}
+	c, err := NewLndChallenger(
+		client, 10, func(int64) (*lnrpc.Invoice, error) {
+			return &lnrpc.Invoice{Value: 99}, nil
+		}, clientCtx, make(chan error), false,
+	)
+	require.NoError(t, err)
+	t.Cleanup(c.Stop)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := c.NewChallenge(ctx, 99)
+		done <- err
+	}()
+
+	md := <-client.started
+	require.Equal(t, []string{"abcd"}, md.Get("macaroon"))
+	cancel()
+
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the challenge kept waiting for lnd after its " +
+			"context was cancelled")
+	}
 }

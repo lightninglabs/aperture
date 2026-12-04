@@ -1,6 +1,7 @@
 package proxy_test
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -92,8 +93,8 @@ func (m *mppMockAuthenticator) Accept(header *http.Header,
 	return false
 }
 
-func (m *mppMockAuthenticator) FreshChallengeHeader(_ string,
-	_ int64) (http.Header, error) {
+func (m *mppMockAuthenticator) FreshChallengeHeader(_ context.Context,
+	_ string, _ int64) (http.Header, error) {
 
 	var preimage lntypes.Preimage
 	rand.Read(preimage[:]) //nolint:errcheck
@@ -173,11 +174,11 @@ type mppJoinedChallengeAuth struct {
 
 var _ auth.Authenticator = (*mppJoinedChallengeAuth)(nil)
 
-func (m *mppJoinedChallengeAuth) FreshChallengeHeader(service string,
-	price int64) (http.Header, error) {
+func (m *mppJoinedChallengeAuth) FreshChallengeHeader(ctx context.Context,
+	service string, price int64) (http.Header, error) {
 
 	base, err := m.mppMockAuthenticator.FreshChallengeHeader(
-		service, price,
+		ctx, service, price,
 	)
 	if err != nil {
 		return nil, err

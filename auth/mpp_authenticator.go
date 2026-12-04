@@ -16,6 +16,10 @@ import (
 	"github.com/lightningnetwork/lnd/lntypes"
 )
 
+// txnRecordTimeout bounds the write of a charge challenge's pending
+// transaction, which runs on a context detached from the challenge's.
+const txnRecordTimeout = 5 * time.Second
+
 const (
 	// consumeTimeout bounds the store call that decides a request. It is
 	// short on purpose: the client is waiting on it.
@@ -457,12 +461,12 @@ func (a *MPPAuthenticator) Accept(header *http.Header,
 // charge challenge with a fresh BOLT11 invoice.
 //
 // NOTE: This is part of the Authenticator interface.
-func (a *MPPAuthenticator) FreshChallengeHeader(serviceName string,
-	servicePrice int64) (http.Header, error) {
+func (a *MPPAuthenticator) FreshChallengeHeader(ctx context.Context,
+	serviceName string, servicePrice int64) (http.Header, error) {
 
 	// Create a new Lightning invoice.
 	paymentRequest, paymentHash, err := a.challenger.NewChallenge(
-		servicePrice,
+		ctx, servicePrice,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("MPP: failed to create invoice: %w",
@@ -517,13 +521,19 @@ func (a *MPPAuthenticator) FreshChallengeHeader(serviceName string,
 	log.Debugf("MPP: Created charge challenge with payment hash %x",
 		paymentHash[:])
 
-	// Record the pending transaction for admin dashboard tracking.
+	// Record the pending transaction for admin dashboard tracking. The
+	// invoice exists, so record it even if the challenge context ended
+	// meanwhile, as the mint does for an L402.
 	if a.txnRecorder != nil {
-		ctx := context.Background()
-		if err := a.txnRecorder.RecordMPPTransaction(
-			ctx, paymentHash[:], serviceName, servicePrice,
+		recordCtx, cancel := context.WithTimeout(
+			context.WithoutCancel(ctx), txnRecordTimeout,
+		)
+		err := a.txnRecorder.RecordMPPTransaction(
+			recordCtx, paymentHash[:], serviceName, servicePrice,
 			"mpp_charge",
-		); err != nil {
+		)
+		cancel()
+		if err != nil {
 			log.Warnf("MPP: Failed to record transaction: %v",
 				err)
 		}

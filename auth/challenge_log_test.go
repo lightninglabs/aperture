@@ -89,7 +89,9 @@ func TestChallengeNotLogged(t *testing.T) {
 	require.NoError(t, err)
 
 	a := NewL402Authenticator(&fixedMint{mac: mac}, nil)
-	header, err := a.FreshChallengeHeader("svc", 1)
+	header, err := a.FreshChallengeHeader(
+		context.Background(), "svc", 1,
+	)
 	require.NoError(t, err)
 	require.NotEmpty(t, header.Get("WWW-Authenticate"))
 

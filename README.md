@@ -397,8 +397,17 @@ Aperture also bounds how many challenges it mints at the same time, across all
 networks, with `maxconcurrentchallenges` (default 32, 0 removes the bound). A
 request over it gets `429` with `Retry-After` and mints nothing, without using
 up its network's challenges. This bounds the work in flight on the invoice
-backend, not the number of unpaid invoices. Each invoice request also has a
-deadline: 10 seconds for lnd, and the wallet's own 30 seconds for Wavelength.
+backend, not the number of unpaid invoices. Each challenge also has a 25 second
+deadline, which covers its invoices, its secret and transaction writes and the
+pricer calls. Within it, each invoice request waits at most 10 seconds for lnd,
+or 25 seconds for a Wavelength wallet, whose own bound is 30 seconds. Once one
+times out, the challenge mints no further scheme, since every scheme uses the
+same invoice backend. Revoking the secret of a failed mint, or recording a
+minted one, can take up to 5 seconds more. A client that leaves cancels the
+calls still in flight. Over HTTP/1.x, a client that closes only its sending side
+after its request cancels it too, and gets no response instead of a 402, so keep
+the connection open until the response has been read. HTTP/2 and gRPC requests
+are not affected.
 
 #### Behind a reverse proxy
 
