@@ -71,9 +71,9 @@ type Service struct {
 	Auth auth.Level `long:"auth" description:"required authentication"`
 
 	// AuthScheme specifies which payment authentication scheme(s) to use
-	// for this service. Valid values are "l402" (default), "mpp", or
-	// "l402+mpp". An empty value defaults to "l402" for backwards
-	// compatibility with existing deployments.
+	// for this service. Valid values are "l402", "mpp", or "l402+mpp". An
+	// empty value offers and accepts every enabled scheme, which is only
+	// L402 unless MPP is enabled.
 	AuthScheme string `long:"authscheme" description:"Payment auth scheme: l402, mpp, or l402+mpp"`
 
 	// HostRegexp is a regular expression that is tested against the 'Host'

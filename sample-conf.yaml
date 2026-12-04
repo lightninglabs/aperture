@@ -174,6 +174,12 @@ challengeratelimit:
   # Defaults to requests if not set.
   burst: 10
 
+# The most 402 challenges minted at once, whatever network they come from. A
+# challenge waits for lnd to add its invoice, so this bounds the work many
+# networks together can put on lnd. A request over the bound gets 429 with
+# Retry-After and mints nothing. Set to 0 to remove the bound.
+maxconcurrentchallenges: 32
+
 # Reverse proxies in front of aperture, as IPs or CIDRs. The X-Forwarded-For
 # header of a request from one of them names the real client, and is read from
 # right to left because the proxy appends the address it saw last. The client
@@ -262,8 +268,11 @@ services:
     # options include: http, https.
     protocol: https
 
-    # Payment auth scheme for this service. Valid values: "l402" (default),
-    # "mpp" (Payment HTTP Auth only), or "l402+mpp" (both schemes).
+    # Payment auth scheme for this service, used when authenticator.enablempp
+    # is set. Valid values: "l402", "mpp" (Payment HTTP Auth only), or
+    # "l402+mpp" (both schemes). Challenges only offer the schemes listed.
+    # Unset offers and accepts both. Without enablempp, every service offers
+    # and accepts L402 only.
     # authscheme: "l402"
 
     # Header fields to always pass to the service. Replace the placeholder

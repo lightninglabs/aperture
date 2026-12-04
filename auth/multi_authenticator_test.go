@@ -4,8 +4,11 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"sync"
+	"sync/atomic"
 	"testing"
 
+	"github.com/lightningnetwork/lnd/lntypes"
 	"github.com/stretchr/testify/require"
 )
 
@@ -22,8 +25,8 @@ func (m *mockAuthenticator) Accept(_ *http.Header, _ string) bool {
 	return m.acceptResult
 }
 
-func (m *mockAuthenticator) FreshChallengeHeader(_ string,
-	_ int64) (http.Header, error) {
+func (m *mockAuthenticator) FreshChallengeHeader(_ context.Context,
+	_ string, _ int64) (http.Header, error) {
 
 	return m.challengeHeader, m.challengeErr
 }
@@ -90,7 +93,9 @@ func TestMultiAuthenticatorChallengeHeaderMerge(t *testing.T) {
 
 	multi := NewMultiAuthenticator(auth1, auth2)
 
-	header, err := multi.FreshChallengeHeader("test-service", 100)
+	header, err := multi.FreshChallengeHeader(
+		context.Background(), "test-service", 100,
+	)
 	require.NoError(t, err)
 
 	// Should have all 3 WWW-Authenticate values.
@@ -167,8 +172,8 @@ type mockPricedAuth struct {
 
 var _ PricedChallenger = (*mockPricedAuth)(nil)
 
-func (m *mockPricedAuth) FreshChallengeHeaderWithPrices(_ string,
-	prices ChallengePrices) (http.Header, error) {
+func (m *mockPricedAuth) FreshChallengeHeaderWithPrices(_ context.Context,
+	_ string, prices ChallengePrices) (http.Header, error) {
 
 	m.gotPrices = prices
 
@@ -235,14 +240,16 @@ func TestMultiAuthenticatorPriceFanOut(t *testing.T) {
 		SessionDeposit: 400,
 	}
 
-	merged, err := multi.FreshChallengeHeaderWithPrices("svc", prices)
+	merged, err := multi.FreshChallengeHeaderWithPrices(
+		context.Background(), "svc", prices,
+	)
 	require.NoError(t, err)
 	require.Len(t, merged.Values("WWW-Authenticate"), 2)
 	require.Equal(t, prices, priced.gotPrices)
 
 	// The single-price entry point still reaches the priced authenticator,
 	// carrying only the charge price.
-	_, err = multi.FreshChallengeHeader("svc", 900)
+	_, err = multi.FreshChallengeHeader(context.Background(), "svc", 900)
 	require.NoError(t, err)
 	require.Equal(t, ChallengePrices{Charge: 900}, priced.gotPrices)
 }
@@ -294,4 +301,139 @@ func TestMultiAuthenticatorNoSettlers(t *testing.T) {
 	require.Error(t, multi.SettleSessionRequest(
 		context.Background(), "session-abc", 7, 19,
 	))
+}
+
+// challengeCtxKey marks the context a challenge is minted with.
+type challengeCtxKey struct{}
+
+// ctxChallenger records the context value each invoice is requested with.
+type ctxChallenger struct {
+	mockChallenger
+
+	mu   sync.Mutex
+	seen []any
+}
+
+func (c *ctxChallenger) NewChallenge(ctx context.Context,
+	price int64) (string, lntypes.Hash, error) {
+
+	c.mu.Lock()
+	c.seen = append(c.seen, ctx.Value(challengeCtxKey{}))
+	c.mu.Unlock()
+
+	return c.mockChallenger.NewChallenge(ctx, price)
+}
+
+// TestChallengeContextReachesInvoice checks that the context a challenge is
+// minted with reaches the invoice request of the charge and session
+// authenticators, directly and through a MultiAuthenticator.
+func TestChallengeContextReachesInvoice(t *testing.T) {
+	t.Parallel()
+
+	challenger := &ctxChallenger{}
+	charge, _ := newTestChargeAuth(t, challenger, newMockInvoiceChecker())
+	session, _, _, _ := newTestSessionAuth(t)
+	session.challenger = challenger
+
+	ctx := context.WithValue(
+		context.Background(), challengeCtxKey{}, "challenge",
+	)
+
+	_, err := session.FreshChallengeHeader(ctx, "svc", 10)
+	require.NoError(t, err)
+
+	multi := NewMultiAuthenticator(charge, session)
+	_, err = multi.FreshChallengeHeader(ctx, "svc", 10)
+	require.NoError(t, err)
+
+	challenger.mu.Lock()
+	defer challenger.mu.Unlock()
+	require.Equal(
+		t, []any{"challenge", "challenge", "challenge"},
+		challenger.seen,
+	)
+}
+
+// cancellingChallenger is a challenger whose invoice request ends the
+// challenge context, as a client that leaves mid-mint does.
+type cancellingChallenger struct {
+	mockChallenger
+
+	cancel context.CancelFunc
+	calls  atomic.Int32
+}
+
+func (c *cancellingChallenger) NewChallenge(ctx context.Context,
+	_ int64) (string, lntypes.Hash, error) {
+
+	c.calls.Add(1)
+	c.cancel()
+
+	return "", lntypes.ZeroHash, ctx.Err()
+}
+
+// TestMultiAuthenticatorStopsWhenCancelled checks that a MultiAuthenticator
+// mints no further scheme's challenge once its context is cancelled.
+func TestMultiAuthenticatorStopsWhenCancelled(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	challenger := &cancellingChallenger{cancel: cancel}
+	charge, _ := newTestChargeAuth(t, challenger, newMockInvoiceChecker())
+	session, _, _, _ := newTestSessionAuth(t)
+	session.challenger = challenger
+
+	multi := NewMultiAuthenticator(charge, session)
+	_, err := multi.FreshChallengeHeader(ctx, "svc", 10)
+	require.ErrorIs(t, err, context.Canceled)
+	require.EqualValues(t, 1, challenger.calls.Load())
+}
+
+// taggedAuthenticator is a mock authenticator that declares a scheme.
+type taggedAuthenticator struct {
+	mockAuthenticator
+
+	scheme string
+}
+
+func (a *taggedAuthenticator) Scheme() string {
+	return a.scheme
+}
+
+// TestMultiAuthenticatorChallengeForScheme checks that a challenge for a
+// scheme only has the offers of the authenticators AcceptForScheme tries for
+// it.
+func TestMultiAuthenticatorChallengeForScheme(t *testing.T) {
+	t.Parallel()
+
+	newAuth := func(scheme string) *taggedAuthenticator {
+		return &taggedAuthenticator{
+			mockAuthenticator: mockAuthenticator{
+				challengeHeader: http.Header{
+					"X-Offer": {scheme},
+				},
+			},
+			scheme: scheme,
+		}
+	}
+	multi := NewMultiAuthenticator(
+		newAuth(AuthSchemeL402), newAuth(AuthSchemeMPP),
+	)
+
+	for scheme, offers := range map[string][]string{
+		AuthSchemeL402:    {AuthSchemeL402},
+		AuthSchemeMPP:     {AuthSchemeMPP},
+		AuthSchemeL402MPP: {AuthSchemeL402, AuthSchemeMPP},
+		"":                {AuthSchemeL402, AuthSchemeMPP},
+	} {
+		header, err := multi.FreshChallengeHeaderForScheme(
+			context.Background(), "svc", ChallengePrices{
+				Charge: 10,
+			}, scheme,
+		)
+		require.NoError(t, err, scheme)
+		require.Equal(t, offers, header.Values("X-Offer"), scheme)
+	}
 }

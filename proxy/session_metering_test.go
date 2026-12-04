@@ -110,8 +110,8 @@ func (f *fakeSessionSettler) Scheme() string {
 	return auth.AuthSchemeMPP
 }
 
-func (f *fakeSessionSettler) FreshChallengeHeader(_ string,
-	_ int64) (http.Header, error) {
+func (f *fakeSessionSettler) FreshChallengeHeader(_ context.Context,
+	_ string, _ int64) (http.Header, error) {
 
 	return make(http.Header), nil
 }
@@ -153,8 +153,8 @@ func (acceptingL402Authenticator) Accept(_ *http.Header, _ string) bool {
 	return true
 }
 
-func (acceptingL402Authenticator) FreshChallengeHeader(_ string,
-	_ int64) (http.Header, error) {
+func (acceptingL402Authenticator) FreshChallengeHeader(_ context.Context,
+	_ string, _ int64) (http.Header, error) {
 
 	return make(http.Header), nil
 }
@@ -184,12 +184,28 @@ func TestQuoteSessionPricesFoldsInTheQuote(t *testing.T) {
 	target := newSessionService(fake)
 	r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 
-	prices := quoteSessionPrices(r, target, 11_500)
+	prices := quoteSessionPrices(context.Background(), r, target, 11_500)
 	require.Equal(t, auth.ChallengePrices{
 		Charge:         11_500,
 		SessionUnit:    7,
 		SessionDeposit: 400,
 	}, prices)
+}
+
+// TestQuoteSessionPricesSkipsL402Service checks that a service that does not
+// take Payment is not quoted a session, as it mints no session challenge.
+func TestQuoteSessionPricesSkipsL402Service(t *testing.T) {
+	t.Parallel()
+
+	fake := newFakeSessionPricer()
+	fake.quote = &pricer.SessionQuote{UnitPriceSats: 7, DepositSats: 400}
+
+	target := newSessionService(fake)
+	target.AuthScheme = auth.AuthSchemeL402
+	r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+
+	prices := quoteSessionPrices(context.Background(), r, target, 11_500)
+	require.Equal(t, auth.ChallengePrices{Charge: 11_500}, prices)
 }
 
 // TestQuoteSessionPricesFallsBack asserts a pricer that cannot answer the
@@ -235,7 +251,9 @@ func TestQuoteSessionPricesFallsBack(t *testing.T) {
 				http.MethodPost, "/v1/chat/completions", nil,
 			)
 
-			prices := quoteSessionPrices(r, target, 11_500)
+			prices := quoteSessionPrices(
+				context.Background(), r, target, 11_500,
+			)
 			require.Equal(t, auth.ChallengePrices{
 				Charge: 11_500,
 			}, prices)
@@ -373,8 +391,8 @@ func (n *noSessionAuthenticator) Accept(_ *http.Header, _ string) bool {
 	return true
 }
 
-func (n *noSessionAuthenticator) FreshChallengeHeader(_ string,
-	_ int64) (http.Header, error) {
+func (n *noSessionAuthenticator) FreshChallengeHeader(_ context.Context,
+	_ string, _ int64) (http.Header, error) {
 
 	return make(http.Header), nil
 }
