@@ -43,7 +43,7 @@ aperturecli --insecure --dry-run services delete --name myapi
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--host` | `localhost:8081` | Aperture admin gRPC host:port |
+| `--host` | `localhost:8081` | Aperture admin gRPC host:port: the main listener, or `admin.listenaddr` when set |
 | `--macaroon` | `~/.aperture/admin.macaroon` | Path to admin macaroon file |
 | `--tls-cert` | | Path to TLS certificate for server verification |
 | `--insecure` | `false` | Skip TLS (plaintext gRPC) |

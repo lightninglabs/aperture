@@ -246,6 +246,12 @@ type AdminConfig struct {
 	// API. If empty, CORS is disabled and browsers can only use same-origin.
 	CORSOrigins []string `long:"corsorigin" description:"Allowed CORS origins for the admin REST API." yaml:"corsorigin"`
 
+	// ListenAddr, when set, serves the admin gRPC and REST API only on a
+	// separate listener at this host:port, and not on the main listener.
+	// Who can reach the admin API is then decided by who can reach this
+	// address, for example by keeping the port off a load balancer.
+	ListenAddr string `long:"listenaddr" description:"Serve the admin API only on this host:port instead of the main listener. Expose the port only where admin access is wanted." yaml:"listenaddr"`
+
 	// DashboardListen, when set, serves the embedded dashboard and its
 	// credential-injecting /api/proxy/ path only on a separate listener
 	// at this host:port, and not on the main listener. It must be a
@@ -420,6 +426,13 @@ func (c *Config) validate() error {
 		return fmt.Errorf("wspongwait (%v) must be less than "+
 			"wspinginterval (%v)", c.WsPongWait,
 			c.WsPingInterval)
+	}
+
+	if c.Admin != nil && c.Admin.ListenAddr != "" {
+		err := validateAdminListen(c.Admin.ListenAddr, c.ListenAddr)
+		if err != nil {
+			return err
+		}
 	}
 
 	if c.Admin != nil && c.Admin.DashboardListen != "" {
