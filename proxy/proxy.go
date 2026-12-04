@@ -117,6 +117,10 @@ type Proxy struct {
 	// is nil when no limit is configured.
 	challengeLimiter *RateLimiter
 
+	// challengeSlots bounds how many challenges are minted at once. It is
+	// nil when there is no bound.
+	challengeSlots chan struct{}
+
 	// priorityLocalServices are checked before proxy service matching.
 	// Use this for local endpoints that must not be intercepted by
 	// broad proxy path patterns.
@@ -1476,14 +1480,47 @@ func (p *Proxy) freshChallengeHeader(serviceName string,
 func (p *Proxy) handlePaymentRequired(w http.ResponseWriter, r *http.Request,
 	target *Service, serviceName string, servicePrice int64) {
 
+	// A request whose context is already done gets no challenge, so no
+	// invoice is minted for a client that is gone. This is checked once:
+	// a client that leaves during the mint still has its invoices minted.
+	// Aborting, instead of returning, keeps a client that only closed its
+	// sending side from getting an empty 200.
+	if r.Context().Err() != nil {
+		log.Debugf("Request context done, minting no challenge")
+		panic(http.ErrAbortHandler)
+	}
+
+	remoteIP := p.clientIP(r)
+	prefixLog := NewIPPrefixLog(log, remoteIP)
+
+	// Bound how many challenges are minted at once, so challenges from
+	// many networks cannot pile up work on the invoice backend. This comes
+	// before the per-network limit, so a refused request does not use up
+	// its network's challenges, and it writes nothing.
+	if slots := p.challengeSlots; slots != nil {
+		select {
+		case slots <- struct{}{}:
+			defer func() { <-slots }()
+
+		default:
+			prefixLog.Debugf("Too many challenges in progress, " +
+				"refusing a new one")
+			addCorsHeaders(w.Header())
+			sendRetryAfterResponse(
+				w, r, time.Second,
+				"too many challenges in progress",
+			)
+
+			return
+		}
+	}
+
 	// Every challenge mints invoices before anyone has paid, so bound how
 	// many one client network can request before touching the invoice
 	// backend. Some backends cap their unpaid invoices, and a flood of
 	// challenges would then fail for every client until the invoices
 	// expire.
 	if p.challengeLimiter != nil {
-		remoteIP := p.clientIP(r)
-		prefixLog := NewIPPrefixLog(log, remoteIP)
 		key := ExtractRateLimitKey(r, remoteIP, false)
 		allowed, retryAfter := p.challengeLimiter.Allow(r, key)
 		if !allowed {
