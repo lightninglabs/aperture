@@ -351,9 +351,8 @@ func (p *Proxy) checkMeteredAccess(w http.ResponseWriter, r *http.Request,
 	if err != nil {
 		log.Errorf("Error authorizing metered request for token "+
 			"%s: %v", tokenID, err)
-		sendDirectResponse(
-			w, r, http.StatusInternalServerError,
-			"failure authorizing metered request",
+		sendPricerError(
+			w, r, err, "failure authorizing metered request",
 		)
 
 		return r, false
@@ -386,9 +385,8 @@ func (p *Proxy) checkMeteredAccess(w http.ResponseWriter, r *http.Request,
 			if err != nil {
 				log.Errorf("Error getting resource price: %v",
 					err)
-				sendDirectResponse(
-					w, r,
-					http.StatusInternalServerError,
+				sendPricerError(
+					w, r, err,
 					"failure fetching resource price",
 				)
 

@@ -62,6 +62,14 @@ The `pricesrpc` calls, in the order a bundle meets them:
 | `ReportUsage` | Aperture, when the response finishes | Debits actual usage; releases the reservation |
 | `QuoteSession` / `SettleSession` | Aperture, for MPP sessions only | Session accounting; described in its own section below |
 
+A price server rejects a request it cannot price, such as one naming a model
+it does not sell, with `InvalidArgument`. Aperture answers the client with
+`400 invalid request: <message>`, so that message is shown to buyers and must
+name only what the client sent. Any other error is a `500` with a generic
+message. meterd follows this: a `RateSource` reports a model it does not price
+by wrapping `meterd.ErrUnknownModel`, and any other rate source error is logged
+and answered as an internal failure.
+
 ## The life of a bundle
 
 A bundle is born when a 402 is minted, not when it is paid. `GetPrice` reads
