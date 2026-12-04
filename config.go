@@ -28,6 +28,10 @@ var (
 	defaultInvoiceBatchSize = 100000
 	defaultStrictVerify     = false
 
+	// defaultMaxConcurrentChallenges is how many challenges are minted at
+	// once by default.
+	defaultMaxConcurrentChallenges = 32
+
 	defaultSqliteDatabaseFileName = "aperture.db"
 
 	// defaultSqliteDatabasePath is the default path under which we store
@@ -377,6 +381,11 @@ type Config struct {
 	// network, since each one mints invoices before anything is paid.
 	ChallengeRateLimit *proxy.ChallengeRateLimitConfig `group:"challengeratelimit" namespace:"challengeratelimit" description:"Limit on 402 challenges issued per client network."`
 
+	// MaxConcurrentChallenges bounds how many 402 challenges are minted at
+	// once, whatever network they come from. A request over the bound
+	// gets 429 with Retry-After and mints nothing. Zero removes the bound.
+	MaxConcurrentChallenges int `long:"maxconcurrentchallenges" description:"Most 402 challenges minted at once; more get 429 with Retry-After. 0 removes the bound." yaml:"maxconcurrentchallenges"`
+
 	// Blocklist is a list of IPs to deny access to.
 	Blocklist []string `long:"blocklist" description:"List of IP addresses to block from accessing the proxy."`
 
@@ -416,6 +425,10 @@ func (c *Config) validate() error {
 			"use 0s to disable it")
 	}
 
+	if c.MaxConcurrentChallenges < 0 {
+		return fmt.Errorf("maxconcurrentchallenges must not be " +
+			"negative")
+	}
 	if c.WsPingInterval < 0 {
 		return fmt.Errorf("wspinginterval must not be negative")
 	}
@@ -466,21 +479,22 @@ func NewConfig() *Config {
 		Authenticator: &AuthConfig{
 			MPPChallengeExpiry: auth.DefaultChallengeExpiry,
 		},
-		Tor:                &TorConfig{},
-		HashMail:           &HashMailConfig{},
-		Prometheus:         &PrometheusConfig{},
-		Admin:              &AdminConfig{},
-		IdleTimeout:        defaultIdleTimeout,
-		ReadTimeout:        defaultReadTimeout,
-		WriteTimeout:       defaultWriteTimeout,
-		WriteStallTimeout:  defaultWriteStallTimeout,
-		WsPingInterval:     defaultWsPingInterval,
-		WsPongWait:         defaultWsPongWait,
-		InvoiceBatchSize:   defaultInvoiceBatchSize,
-		Logging:            build.DefaultLogConfig(),
-		Blocklist:          []string{},
-		StrictVerify:       defaultStrictVerify,
-		ChallengeRateLimit: proxy.DefaultChallengeRateLimitConfig(),
+		Tor:                     &TorConfig{},
+		HashMail:                &HashMailConfig{},
+		Prometheus:              &PrometheusConfig{},
+		Admin:                   &AdminConfig{},
+		IdleTimeout:             defaultIdleTimeout,
+		ReadTimeout:             defaultReadTimeout,
+		WriteTimeout:            defaultWriteTimeout,
+		WriteStallTimeout:       defaultWriteStallTimeout,
+		WsPingInterval:          defaultWsPingInterval,
+		WsPongWait:              defaultWsPongWait,
+		InvoiceBatchSize:        defaultInvoiceBatchSize,
+		Logging:                 build.DefaultLogConfig(),
+		Blocklist:               []string{},
+		StrictVerify:            defaultStrictVerify,
+		ChallengeRateLimit:      proxy.DefaultChallengeRateLimitConfig(),
+		MaxConcurrentChallenges: defaultMaxConcurrentChallenges,
 	}
 }
 

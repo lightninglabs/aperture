@@ -2,6 +2,7 @@ package challenger
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -681,4 +682,125 @@ func TestUntrackedClientWithoutCallback(t *testing.T) {
 	require.NoError(t, c.VerifyInvoiceStatus(
 		lntypes.Hash{1}, lnrpc.Invoice_SETTLED, defaultTimeout,
 	))
+}
+
+// hangingInvoiceClient is an lnd that never answers AddInvoice, until the
+// call's context ends.
+type hangingInvoiceClient struct {
+	*mockInvoiceClient
+}
+
+func (h *hangingInvoiceClient) AddInvoice(ctx context.Context,
+	_ *lnrpc.Invoice, _ ...grpc.CallOption) (*lnrpc.AddInvoiceResponse,
+	error) {
+
+	<-ctx.Done()
+
+	return nil, ctx.Err()
+}
+
+// TestNewChallengeTimesOut checks that a challenge fails once lnd has not
+// added the invoice within the timeout, instead of waiting for lnd.
+func TestNewChallengeTimesOut(t *testing.T) {
+	t.Parallel()
+
+	client := &hangingInvoiceClient{&mockInvoiceClient{
+		quit: make(chan struct{}),
+	}}
+	c, err := NewLndChallenger(
+		client, 10, func(int64) (*lnrpc.Invoice, error) {
+			return &lnrpc.Invoice{Value: 99}, nil
+		}, context.Background, make(chan error), false,
+	)
+	require.NoError(t, err)
+	t.Cleanup(c.Stop)
+	c.invoiceTimeout = 100 * time.Millisecond
+
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := c.NewChallenge(99)
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the challenge waited for lnd past its timeout")
+	}
+}
+
+// deadlineInvoiceClient records how long the challenger gave AddInvoice.
+type deadlineInvoiceClient struct {
+	*mockInvoiceClient
+
+	bound time.Duration
+	given chan time.Duration
+}
+
+func (d *deadlineInvoiceClient) AddInvoice(ctx context.Context,
+	_ *lnrpc.Invoice, _ ...grpc.CallOption) (*lnrpc.AddInvoiceResponse,
+	error) {
+
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		d.given <- 0
+	} else {
+		d.given <- time.Until(deadline)
+	}
+
+	return nil, errors.New("no invoice")
+}
+
+// boundedDeadlineClient is a deadlineInvoiceClient that bounds its own invoice
+// requests, as the Wavelength client does.
+type boundedDeadlineClient struct {
+	*deadlineInvoiceClient
+}
+
+func (b *boundedDeadlineClient) AddInvoiceTimeout() time.Duration {
+	return b.bound
+}
+
+// TestNewChallengeKeepsClientBound checks that AddInvoice gets the default
+// deadline, unless the invoice client has its own bound, which is then kept.
+func TestNewChallengeKeepsClientBound(t *testing.T) {
+	t.Parallel()
+
+	var _ boundedInvoiceClient = (*WavelengthInvoiceClient)(nil)
+
+	challenge := func(client InvoiceClient) {
+		c, err := NewLndChallenger(
+			client, 10, func(int64) (*lnrpc.Invoice, error) {
+				return &lnrpc.Invoice{Value: 99}, nil
+			}, context.Background, make(chan error), false,
+		)
+		require.NoError(t, err)
+		t.Cleanup(c.Stop)
+
+		_, _, err = c.NewChallenge(99)
+		require.Error(t, err)
+	}
+
+	newClient := func() *deadlineInvoiceClient {
+		return &deadlineInvoiceClient{
+			mockInvoiceClient: &mockInvoiceClient{
+				quit: make(chan struct{}),
+			},
+			bound: 30 * time.Second,
+			given: make(chan time.Duration, 1),
+		}
+	}
+
+	plain := newClient()
+	challenge(plain)
+	got := <-plain.given
+	require.Greater(t, got, defaultAddInvoiceTimeout-5*time.Second)
+	require.LessOrEqual(t, got, defaultAddInvoiceTimeout)
+
+	bounded := newClient()
+	challenge(&boundedDeadlineClient{bounded})
+	got = <-bounded.given
+	require.Greater(t, got, 25*time.Second)
+	require.LessOrEqual(t, got, 30*time.Second)
 }

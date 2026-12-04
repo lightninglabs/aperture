@@ -76,3 +76,14 @@ func (p *Proxy) SetChallengeRateLimit(cfg *ChallengeRateLimitConfig) error {
 
 	return nil
 }
+
+// SetMaxConcurrentChallenges bounds how many challenges are minted at once.
+// Zero removes the bound. It must be called before the proxy serves requests.
+func (p *Proxy) SetMaxConcurrentChallenges(n int) {
+	if n <= 0 {
+		p.challengeSlots = nil
+		return
+	}
+
+	p.challengeSlots = make(chan struct{}, n)
+}

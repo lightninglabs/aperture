@@ -175,6 +175,12 @@ type gatewayError struct {
 	Message string `json:"message"`
 }
 
+// AddInvoiceTimeout returns how long the client waits for the wallet to mint
+// an invoice. The challenger uses it in place of its own deadline.
+func (w *WavelengthInvoiceClient) AddInvoiceTimeout() time.Duration {
+	return w.client.Timeout
+}
+
 // AddInvoice mints a challenge invoice, translating lnd's request and response
 // shapes onto the wallet's receive call.
 func (w *WavelengthInvoiceClient) AddInvoice(ctx context.Context,
