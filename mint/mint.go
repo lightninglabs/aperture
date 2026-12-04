@@ -310,7 +310,9 @@ func (m *Mint) VerifyL402(ctx context.Context,
 		return err
 	}
 	if params.Preimage.Hash() != id.PaymentHash {
-		return fmt.Errorf("invalid preimage %v for %v", params.Preimage,
+		// The preimage is part of the credential, so it is not
+		// repeated in the error, which is logged.
+		return fmt.Errorf("invalid preimage for payment hash %v",
 			id.PaymentHash)
 	}
 

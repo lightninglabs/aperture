@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"fmt"
@@ -124,9 +125,15 @@ func (l *L402Authenticator) FreshChallengeHeader(serviceName string,
 	lsatValue := lsatAuthScheme + " " + str
 	l402Value := l402AuthScheme + " " + str
 	header.Set("WWW-Authenticate", lsatValue)
-	log.Debugf("Created new challenge header: [%s]", lsatValue)
 	header.Add("WWW-Authenticate", l402Value)
-	log.Debugf("Created new challenge header: [%s]", l402Value)
+
+	// The macaroon is half of the credential the client will send back,
+	// so only its token ID and payment hash are logged.
+	id, err := l402.DecodeIdentifier(bytes.NewReader(mac.Id()))
+	if err == nil {
+		log.Debugf("Created new challenge for token ID %v, payment "+
+			"hash %v", id.TokenID, id.PaymentHash)
+	}
 
 	return header, nil
 }

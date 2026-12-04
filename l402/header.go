@@ -131,12 +131,13 @@ func FromHeader(header *http.Header) (*macaroon.Macaroon, lntypes.Preimage, erro
 	case HeaderAuthorization:
 		seenSchemes := make(map[string]struct{}, 2)
 		for _, authHeader := range authHeaders {
-			log.Debugf("Trying to authorize with header value "+
-				"[%s].", authHeader)
+			// The value is the credential, so neither the log nor
+			// the error repeats it.
 			matches := authRegex.FindStringSubmatch(authHeader)
 			if len(matches) != 4 {
-				return nil, lntypes.Preimage{}, fmt.Errorf("invalid "+
-					"auth header format: %s", authHeader)
+				return nil, lntypes.Preimage{}, errors.New(
+					"invalid auth header format",
+				)
 			}
 
 			currentScheme := strings.ToUpper(matches[1])
@@ -223,6 +224,14 @@ func FromHeader(header *http.Header) (*macaroon.Macaroon, lntypes.Preimage, erro
 	if err != nil {
 		return nil, lntypes.Preimage{}, fmt.Errorf("hex decode of "+
 			"preimage failed: %v", err)
+	}
+
+	// Log the token ID only: the macaroon and the preimage are the
+	// credential.
+	id, err := DecodeIdentifier(bytes.NewReader(mac.Id()))
+	if err == nil {
+		log.Debugf("Parsed unverified L402 credential for token ID %v",
+			id.TokenID)
 	}
 
 	return mac, preimage, nil
