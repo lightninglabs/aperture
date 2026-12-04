@@ -9,9 +9,9 @@ Aperture creates its invoices from a
 [Wavelength](https://github.com/lightninglabs/wavelength) wallet instead of
 lnd. The Wavelength swap server provides the inbound liquidity, so the seller
 needs no node, no channels and no inbound capacity. Payments land in the
-seller's Wavelength wallet, as Ark coins or, for small amounts, as credit (see
-step 8). Ark lets many users share on-chain transactions while each keeps
-control of their own coins.
+seller's Wavelength wallet, as virtual transaction outputs (VTXOs) in Ark or,
+for small amounts, as credit (see step 8). Ark lets many users share on-chain
+transactions while each keeps control of their own VTXOs.
 
 Everything runs on signet, a Bitcoin test network whose coins have no value,
 against Wavelength's public signet services. The only thing you need from
@@ -316,14 +316,16 @@ Check the seller's side:
 seller balance
 ```
 
-The 100 sats show up as `credit_available_sat`. The signet operator's smallest
-Ark coin is 1,000 sats, so smaller payments are not turned into a coin: the
-Wavelength swap server keeps them as credit, a balance in its own ledger, until
-they are spent or add up to enough for a coin. Unlike Ark coins, credit is held
-by the server, so you trust it with those sats; see
+The 100 sats show up as `credit_available_sat`. The signet operator's minimum
+VTXO is 1,000 sats, and the seller has no credit yet, so the payment cannot
+become a VTXO: the Wavelength swap server keeps it as credit, a balance in its
+own ledger. A later payment that reaches the minimum together with the credit
+already held arrives as a VTXO, with that credit added to it. Payments of at
+least the minimum arrive as VTXOs. Unlike VTXOs, credit is held by the server,
+so you trust it with those sats; see
 [Credit System](https://github.com/lightninglabs/wavelength/blob/main/docs/credit_system.md).
-Larger payments arrive as Ark coins. A buyer paying from any other Lightning
-wallet works the same way from Aperture's point of view.
+A buyer paying from any other Lightning wallet works the same way from
+Aperture's point of view.
 
 ## How it works
 
@@ -361,6 +363,13 @@ The setup is the same on mainnet, with a few differences:
   traffic. Behind a reverse proxy, set `trustedproxies` to the proxy address,
   or every client shares one bucket. See "Challenge Rate Limiting" in the
   README.
-- The seller's balance lives in Ark, and payments below the operator's
-  minimum coin size are held as credit by the swap server. See the Wavelength
-  docs for how to move funds on-chain.
+- When you pay a Lightning invoice from VTXOs, Wavelength returns any excess
+  from the selected VTXOs as a new VTXO. A VTXO can later appear on-chain,
+  so the operator sets a minimum that accounts for Bitcoin's dust relay policy.
+  For example, suppose the minimum is 1,000 sats and your only spendable VTXO
+  is worth 5,000 sats. If the payment needs 4,500 sats from it, Wavelength
+  refuses the payment because the 500-sat change VTXO would be too small.
+  An exact spend creates no change and passes this check.
+- To withdraw all spendable VTXOs to a Bitcoin address, run
+  `seller send <address> --onchain --sweep-all`. The address receives their
+  value minus fees. Any credit held by the swap server stays there.
