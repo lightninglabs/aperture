@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lightninglabs/aperture/netutil"
 	"github.com/lightninglabs/aperture/proxy"
 )
 
@@ -15,18 +16,6 @@ import (
 // REST API. The Go server strips this prefix and forwards internally to
 // adminRESTPrefix with the admin macaroon attached.
 const dashboardProxyPrefix = "/api/proxy/"
-
-// forwardingHeaders are the request headers a reverse proxy adds when it
-// relays a request on behalf of another client. A request that carries any of
-// them did not come from a local user, even when the TCP peer is loopback.
-var forwardingHeaders = []string{
-	"X-Forwarded-For",
-	"X-Forwarded-Host",
-	"X-Forwarded-Proto",
-	"X-Real-IP",
-	"Forwarded",
-	"Via",
-}
 
 // directLoopback reports whether the request was sent straight to aperture
 // by a process on this machine. A loopback peer address alone is not enough:
@@ -44,7 +33,7 @@ func directLoopback(r *http.Request) bool {
 		return false
 	}
 
-	for _, h := range forwardingHeaders {
+	for _, h := range netutil.ForwardingHeaders {
 		if _, ok := r.Header[http.CanonicalHeaderKey(h)]; ok {
 			return false
 		}
