@@ -634,7 +634,9 @@ func TestSessionFreshChallengeHeader(t *testing.T) {
 		IdleTimeout:       5 * time.Minute,
 	})
 
-	header, err := auth.FreshChallengeHeader("test-service", 10)
+	header, err := auth.FreshChallengeHeader(
+		context.Background(), "test-service", 10,
+	)
 	require.NoError(t, err)
 
 	values := header.Values("WWW-Authenticate")

@@ -736,12 +736,12 @@ func (a *MPPSessionAuthenticator) handleClose(ctx context.Context,
 // session challenge with a fresh deposit invoice.
 //
 // NOTE: This is part of the Authenticator interface.
-func (a *MPPSessionAuthenticator) FreshChallengeHeader(serviceName string,
-	servicePrice int64) (http.Header, error) {
+func (a *MPPSessionAuthenticator) FreshChallengeHeader(ctx context.Context,
+	serviceName string, servicePrice int64) (http.Header, error) {
 
-	return a.FreshChallengeHeaderWithPrices(serviceName, ChallengePrices{
-		Charge: servicePrice,
-	})
+	return a.FreshChallengeHeaderWithPrices(
+		ctx, serviceName, ChallengePrices{Charge: servicePrice},
+	)
 }
 
 // FreshChallengeHeaderWithPrices returns a WWW-Authenticate: Payment header
@@ -756,7 +756,8 @@ func (a *MPPSessionAuthenticator) FreshChallengeHeader(serviceName string,
 //
 // NOTE: This is part of the PricedChallenger interface.
 func (a *MPPSessionAuthenticator) FreshChallengeHeaderWithPrices(
-	serviceName string, prices ChallengePrices) (http.Header, error) {
+	ctx context.Context, serviceName string,
+	prices ChallengePrices) (http.Header, error) {
 
 	servicePrice := prices.SessionUnit
 	if servicePrice <= 0 {
@@ -780,7 +781,7 @@ func (a *MPPSessionAuthenticator) FreshChallengeHeaderWithPrices(
 
 	// Create a deposit invoice.
 	paymentRequest, paymentHash, err := a.challenger.NewChallenge(
-		depositSats,
+		ctx, depositSats,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("MPP Session: failed to create "+

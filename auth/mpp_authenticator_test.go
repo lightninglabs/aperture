@@ -33,8 +33,8 @@ type mockChallenger struct {
 	err            error
 }
 
-func (m *mockChallenger) NewChallenge(price int64) (string, lntypes.Hash,
-	error) {
+func (m *mockChallenger) NewChallenge(_ context.Context,
+	price int64) (string, lntypes.Hash, error) {
 
 	return m.paymentRequest, m.paymentHash, m.err
 }
@@ -258,7 +258,9 @@ func TestMPPAuthenticatorBindsChargeToService(t *testing.T) {
 	checker.settledHashes[paymentHash] = true
 	auth, store := newTestChargeAuth(t, challenger, checker)
 
-	header, err := auth.FreshChallengeHeader("premium", 1)
+	header, err := auth.FreshChallengeHeader(
+		context.Background(), "premium", 1,
+	)
 	require.NoError(t, err)
 	params, err := mpp.ParseChallengeHeader(
 		header.Get("WWW-Authenticate"),
@@ -491,7 +493,9 @@ func TestMPPAuthenticatorFreshChallengeHeader(t *testing.T) {
 		newMockInvoiceChecker(),
 	)
 
-	header, err := auth.FreshChallengeHeader("test-service", 100)
+	header, err := auth.FreshChallengeHeader(
+		context.Background(), "test-service", 100,
+	)
 	require.NoError(t, err)
 
 	// Should have a WWW-Authenticate: Payment header.
@@ -613,7 +617,9 @@ func TestMPPAuthenticatorEndToEnd(t *testing.T) {
 	)
 
 	// Step 1: Generate a challenge.
-	challengeHeader, err := auth.FreshChallengeHeader("test-service", 100)
+	challengeHeader, err := auth.FreshChallengeHeader(
+		context.Background(), "test-service", 100,
+	)
 	require.NoError(t, err)
 
 	// Step 2: Parse the challenge.
@@ -1044,7 +1050,9 @@ func TestMPPAuthenticatorChallengeExpiryMintsAndBounds(t *testing.T) {
 	})
 
 	// Mint a real challenge and answer it with the preimage.
-	header, err := auth.FreshChallengeHeader("test-service", 100)
+	header, err := auth.FreshChallengeHeader(
+		context.Background(), "test-service", 100,
+	)
 	require.NoError(t, err)
 	params, err := mpp.ParseChallengeHeader(
 		header.Values("WWW-Authenticate")[0],
@@ -1108,7 +1116,9 @@ func TestMPPAuthenticatorLongExpiryStaysSingleUse(t *testing.T) {
 		return name == "metered-service"
 	})
 
-	header, err := auth.FreshChallengeHeader("test-service", 100)
+	header, err := auth.FreshChallengeHeader(
+		context.Background(), "test-service", 100,
+	)
 	require.NoError(t, err)
 	params, err := mpp.ParseChallengeHeader(
 		header.Values("WWW-Authenticate")[0],
@@ -1145,4 +1155,62 @@ func TestMPPAuthenticatorLongExpiryStaysSingleUse(t *testing.T) {
 	require.True(t, store.isConsumed(paymentHash))
 	h = cred.Clone()
 	require.False(t, auth.Accept(&h, "test-service"))
+}
+
+// ctxTxnRecorder is a transaction recorder that, like a database, fails a
+// write whose context is done, and keeps the deadline of each write.
+type ctxTxnRecorder struct {
+	deadlines chan time.Time
+}
+
+func (c *ctxTxnRecorder) RecordMPPTransaction(ctx context.Context,
+	_ []byte, _ string, _ int64, _ string) error {
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	deadline, _ := ctx.Deadline()
+	c.deadlines <- deadline
+
+	return nil
+}
+
+// TestMPPChallengeTransactionWrite checks that the pending transaction of a
+// charge challenge is recorded even if the challenge context ended after the
+// invoice was added, and that the write still has a deadline of its own.
+func TestMPPChallengeTransactionWrite(t *testing.T) {
+	t.Parallel()
+
+	_, paymentHash := testPreimageAndHash(t)
+	recorder := &ctxTxnRecorder{deadlines: make(chan time.Time, 1)}
+
+	auth, err := NewMPPAuthenticator(
+		&mockChallenger{
+			paymentRequest: "lnbcrt1000n1ptest...",
+			paymentHash:    paymentHash,
+		},
+		newMockInvoiceChecker(), testRealm, testHMACSecret, "regtest",
+		recorder, newMockChargeStore(),
+	)
+	require.NoError(t, err)
+
+	// The mock challenger answers whatever the context, so this stands
+	// for a context that ends once the invoice is added.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	start := time.Now()
+	_, err = auth.FreshChallengeHeader(ctx, "test-service", 100)
+	require.NoError(t, err)
+
+	select {
+	case deadline := <-recorder.deadlines:
+		require.WithinDuration(
+			t, start.Add(txnRecordTimeout), deadline, time.Second,
+		)
+
+	default:
+		t.Fatal("the pending transaction was not recorded")
+	}
 }
