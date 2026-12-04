@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/lightningnetwork/lnd/lntypes"
+	"gopkg.in/macaroon.v2"
 )
 
 // UsageSource says how the tokens of a debit were determined.
@@ -24,8 +25,14 @@ const (
 	UsageTotal
 
 	// UsageEstimate means no usage object was found and the response
-	// settled at the authorization's estimate.
+	// settled at the authorization's estimate: a stream the client
+	// abandoned, for example.
 	UsageEstimate
+
+	// UsageNone means no usage object was found and nothing was debited:
+	// a model listing, an upstream error, or a body without usage that
+	// does not settle at the estimate.
+	UsageNone
 )
 
 // String returns the source's name as stored by ledgers.
@@ -39,6 +46,9 @@ func (s UsageSource) String() string {
 
 	case UsageEstimate:
 		return "estimate"
+
+	case UsageNone:
+		return "none"
 
 	default:
 		return "unknown"
@@ -64,6 +74,13 @@ type UsageRecord struct {
 	// TotalTokens is the reported total when Source is UsageTotal.
 	TotalTokens int64
 
+	// ReservedEstimate and SettleEstimate are the estimates the
+	// authorization returned when Source is UsageEstimate. Tokens is the
+	// smaller of the two, or ReservedEstimate when SettleEstimate is zero,
+	// so a buyer holding the record can check a settled debit too.
+	ReservedEstimate int64
+	SettleEstimate   int64
+
 	// Weighted reports whether Tokens is the split weighted by the rates
 	// below, rather than the plain token count. A split is weighted
 	// whenever the booked model's rates resolve.
@@ -82,7 +99,7 @@ type UsageRecord struct {
 // per-request ledger, for example to issue usage receipts to buyers. When the
 // store implements it, the server binds every token to the payment hash of
 // the credential that authorized it, and debits through DebitUsage so the
-// ledger learns the usage behind each debit.
+// ledger learns the usage behind each debit. Store.Debit is then never called.
 type UsageLedger interface {
 	// RecordPayment binds a token to the payment hash of the credential
 	// an admitted request presented. It is called for every admitted
@@ -90,28 +107,47 @@ type UsageLedger interface {
 	RecordPayment(tokenID string, paymentHash lntypes.Hash) error
 
 	// DebitUsage behaves exactly like Store.Debit for usage.Tokens and
-	// additionally records the usage.
+	// additionally records the usage. The debit and the record must
+	// commit together: aperture retries a report that failed, so a debit
+	// without its record, or the reverse, would be counted again or lost.
+	// It must also debit a token RecordPayment never saw, for example one
+	// whose credential form carried no payment hash, so a ledger that
+	// requires the hash must not fail the report and lose the debit.
 	DebitUsage(tokenID string, releaseEstimate int64,
 		usage UsageRecord) (Bundle, bool, error)
 }
 
-// l402AuthRegex matches an L402 (or legacy LSAT) Authorization value: a
-// base64 macaroon and a hex preimage, as l402.FromHeader accepts them.
+// l402AuthRegex matches an L402 (or legacy LSAT) Authorization value the way
+// aperture's l402.FromHeader accepts it: the scheme, one or more spaces, a
+// base64 macaroon and a hex preimage.
 var l402AuthRegex = regexp.MustCompile(
-	`^(?i:LSAT|L402) ([a-zA-Z0-9+/=]+):([a-fA-F0-9]{64})$`,
+	`^(?i:LSAT|L402)[ ]+([a-zA-Z0-9+/=]+):([a-fA-F0-9]{64})$`,
+)
+
+const (
+	// headerMacaroonMD and headerMacaroon carry a hex macaroon on its
+	// own, with the preimage in a caveat, as l402.FromHeader accepts it.
+	headerMacaroonMD = "Grpc-Metadata-Macaroon"
+	headerMacaroon   = "Macaroon"
+
+	// preimageCondition is the condition of the caveat that carries the
+	// preimage, l402.PreimageKey.
+	preimageCondition = "preimage"
 )
 
 // paymentHashFromRequestText returns the payment hash of the credential the
-// serialized request authenticated with. For an L402 credential it is the
-// hash in the macaroon identifier, accepted only when the identifier names
-// the given token and the presented preimage matches it. For an MPP charge
-// credential the metered token ID is itself the payment hash. Aperture has
-// verified the credential before the request reaches the price server, so
-// the checks here only guard against a request text that does not belong to
-// the token.
+// serialized request authenticated with. It reads the same header aperture
+// does: Authorization if present, else Grpc-Metadata-Macaroon, else Macaroon.
+// For an L402 credential the hash is the one in the macaroon identifier,
+// accepted only when the identifier names the given token and the preimage
+// matches it. For an MPP charge credential the metered token ID is itself the
+// payment hash. Aperture has verified the credential before the request
+// reaches the price server, so the checks here only guard against a request
+// text that does not belong to the token.
 //
-// The identifier is decoded here rather than through the l402 package, which
-// would pull lnd's RPC client into every price server embedding meterd.
+// The macaroon is decoded with the macaroon package rather than through the
+// l402 package, which would pull lnd's RPC client into every price server
+// embedding meterd.
 func paymentHashFromRequestText(text, tokenID string) (lntypes.Hash, bool) {
 	req, err := http.ReadRequest(
 		bufio.NewReader(strings.NewReader(text)),
@@ -120,9 +156,40 @@ func paymentHashFromRequestText(text, tokenID string) (lntypes.Hash, bool) {
 		return lntypes.Hash{}, false
 	}
 
-	for _, value := range req.Header.Values("Authorization") {
+	switch {
+	case len(req.Header.Values("Authorization")) > 0:
+		return authorizationPaymentHash(
+			req.Header.Values("Authorization"), tokenID,
+		)
+
+	case len(req.Header.Values(headerMacaroonMD)) > 0:
+		return macaroonHeaderPaymentHash(
+			req.Header.Values(headerMacaroonMD), tokenID,
+		)
+
+	case len(req.Header.Values(headerMacaroon)) > 0:
+		return macaroonHeaderPaymentHash(
+			req.Header.Values(headerMacaroon), tokenID,
+		)
+
+	default:
+		return lntypes.Hash{}, false
+	}
+}
+
+// authorizationPaymentHash reads the payment hash from Authorization values:
+// an L402 or LSAT credential, or an MPP "Payment" credential.
+func authorizationPaymentHash(values []string, tokenID string) (lntypes.Hash,
+	bool) {
+
+	for _, value := range values {
 		if m := l402AuthRegex.FindStringSubmatch(value); m != nil {
-			return l402PaymentHash(m[1], m[2], tokenID)
+			mac, err := base64.StdEncoding.DecodeString(m[1])
+			if err != nil {
+				return lntypes.Hash{}, false
+			}
+
+			return l402PaymentHash(mac, m[2], tokenID)
 		}
 
 		scheme, _, _ := strings.Cut(value, " ")
@@ -141,23 +208,39 @@ func paymentHashFromRequestText(text, tokenID string) (lntypes.Hash, bool) {
 	return lntypes.Hash{}, false
 }
 
-// l402PaymentHash returns the payment hash of an L402 credential whose
-// macaroon identifier names the given token and whose preimage pays it.
-func l402PaymentHash(macBase64, preimageHex,
-	tokenID string) (lntypes.Hash, bool) {
+// macaroonHeaderPaymentHash reads the payment hash from a hex macaroon sent on
+// its own, whose preimage travels in a preimage caveat. Like aperture, it
+// accepts exactly one such header value.
+func macaroonHeaderPaymentHash(values []string, tokenID string) (lntypes.Hash,
+	bool) {
 
-	mac, err := base64.StdEncoding.DecodeString(macBase64)
+	if len(values) != 1 {
+		return lntypes.Hash{}, false
+	}
+
+	mac, err := hex.DecodeString(values[0])
 	if err != nil {
 		return lntypes.Hash{}, false
 	}
 
-	id, ok := macaroonV2Identifier(mac)
-	if !ok {
+	return l402PaymentHash(mac, "", tokenID)
+}
+
+// l402PaymentHash returns the payment hash of an L402 credential whose
+// macaroon identifier names the given token and whose preimage pays it. An
+// empty preimageHex means the preimage is read from the macaroon's preimage
+// caveat, the last one if there are several, as l402.HasCaveat does.
+func l402PaymentHash(macBytes []byte, preimageHex,
+	tokenID string) (lntypes.Hash, bool) {
+
+	mac := &macaroon.Macaroon{}
+	if err := mac.UnmarshalBinary(macBytes); err != nil {
 		return lntypes.Hash{}, false
 	}
 
 	// An L402 identifier of version 0 is the version, the payment hash
 	// and the token ID.
+	id := mac.Id()
 	const idLen = 2 + lntypes.HashSize + 32
 	if len(id) != idLen || binary.BigEndian.Uint16(id[:2]) != 0 {
 		return lntypes.Hash{}, false
@@ -169,50 +252,27 @@ func l402PaymentHash(macBase64, preimageHex,
 		return lntypes.Hash{}, false
 	}
 
+	if preimageHex == "" {
+		found := false
+		for _, caveat := range mac.Caveats() {
+			condition, value, ok := strings.Cut(
+				string(caveat.Id), "=",
+			)
+			if ok && condition == preimageCondition {
+				preimageHex, found = value, true
+			}
+		}
+		if !found {
+			return lntypes.Hash{}, false
+		}
+	}
+
 	preimage, err := lntypes.MakePreimageFromStr(strings.ToLower(preimageHex))
 	if err != nil || !preimage.Matches(hash) {
 		return lntypes.Hash{}, false
 	}
 
 	return hash, true
-}
-
-// macaroonV2Identifier returns the identifier of a macaroon in the v2 binary
-// format, the one aperture mints: a version byte, then type-length-value
-// fields, the identifier being field 2 of the first section.
-func macaroonV2Identifier(mac []byte) ([]byte, bool) {
-	const (
-		fieldEOS        = 0
-		fieldIdentifier = 2
-	)
-
-	if len(mac) == 0 || mac[0] != 2 {
-		return nil, false
-	}
-
-	rest := mac[1:]
-	for len(rest) > 0 {
-		fieldType, n := binary.Uvarint(rest)
-		if n <= 0 {
-			return nil, false
-		}
-		rest = rest[n:]
-		if fieldType == fieldEOS {
-			return nil, false
-		}
-
-		size, n := binary.Uvarint(rest)
-		if n <= 0 || size > uint64(len(rest)-n) {
-			return nil, false
-		}
-		rest = rest[n:]
-		if fieldType == fieldIdentifier {
-			return rest[:size], true
-		}
-		rest = rest[size:]
-	}
-
-	return nil, false
 }
 
 // recordPayment binds an admitted request's token to its payment hash when
@@ -224,9 +284,13 @@ func (s *Server) recordPayment(tokenID, requestText string) {
 		return
 	}
 
+	// Aperture verified the credential, so a miss means a credential form
+	// this parser does not read, and the token's receipts lose their
+	// binding. That is worth a warning.
 	hash, ok := paymentHashFromRequestText(requestText, tokenID)
 	if !ok {
-		log.Debugf("No payment hash found in the request for token %s",
+		log.Warnf("No payment hash found in the request for token %s, "+
+			"its usage is metered but not bound to a payment",
 			tokenID)
 
 		return
@@ -236,45 +300,4 @@ func (s *Server) recordPayment(tokenID, requestText string) {
 		log.Errorf("Unable to record the payment hash of token %s: %v",
 			tokenID, err)
 	}
-}
-
-// usageRecord describes a debit of the given tokens for the usage ledger.
-// counts and found are what the response's usage extraction returned, and
-// rates are the booked model's rates, nil when they did not resolve. It
-// mirrors the decisions ReportUsage takes, so the record explains the debit
-// exactly.
-func usageRecord(tokens int64, counts *usageCounts, found bool,
-	rates *ModelConfig) UsageRecord {
-
-	record := UsageRecord{Tokens: tokens}
-
-	switch {
-	case !found:
-		record.Source = UsageEstimate
-
-	case counts.hasSplit:
-		record.Source = UsageSplit
-		record.PromptTokens = counts.promptTokens
-		record.CachedTokens = counts.cachedTokens
-		record.CompletionTokens = counts.completionTokens
-
-		if rates == nil {
-			break
-		}
-		if _, weighted := weightedDebit(counts, rates); !weighted {
-			break
-		}
-
-		r := rates.rates()
-		record.Weighted = true
-		record.InputMsatPerThousandTokens = satInt64(r.input)
-		record.OutputMsatPerThousandTokens = satInt64(r.output)
-		record.CachedInputPermille = r.cachedPermille
-
-	default:
-		record.Source = UsageTotal
-		record.TotalTokens = counts.totalTokens
-	}
-
-	return record
 }

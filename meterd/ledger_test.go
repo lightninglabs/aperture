@@ -60,14 +60,65 @@ func testCredential(t *testing.T, seed byte) (string, lntypes.Hash, string) {
 // requestTextWithAuth is a serialized chat request carrying the given
 // Authorization header.
 func requestTextWithAuth(auth string) string {
+	return requestTextWithHeaders("Authorization: " + auth)
+}
+
+// requestTextWithHeaders serializes a chat request carrying the given header
+// lines, each in "Name: value" form.
+func requestTextWithHeaders(lines ...string) string {
 	body := `{"model":"gpt-test","messages":[{"role":"user","content":"hi"}]}`
+
+	headers := ""
+	for _, line := range lines {
+		headers += line + "\r\n"
+	}
 
 	return "POST /v1/chat/completions HTTP/1.1\r\n" +
 		"Host: backend.example\r\n" +
-		"Authorization: " + auth + "\r\n" +
+		headers +
 		"Content-Type: application/json\r\n" +
 		fmt.Sprintf("Content-Length: %d\r\n", len(body)) +
 		"\r\n" + body
+}
+
+// testMacaroon returns the serialized macaroon of testCredential's token,
+// with a preimage caveat when withPreimage is set, and the preimage in hex.
+func testMacaroon(t *testing.T, seed byte, withPreimage bool) ([]byte,
+	string) {
+
+	t.Helper()
+
+	var preimage lntypes.Preimage
+	for i := range preimage {
+		preimage[i] = seed
+	}
+
+	var tokenID l402.TokenID
+	for i := range tokenID {
+		tokenID[i] = seed + 1
+	}
+
+	var id bytes.Buffer
+	err := l402.EncodeIdentifier(&id, &l402.Identifier{
+		Version:     l402.LatestVersion,
+		PaymentHash: preimage.Hash(),
+		TokenID:     tokenID,
+	})
+	require.NoError(t, err)
+
+	mac, err := macaroon.New([]byte("root key"), id.Bytes(), "aperture",
+		macaroon.LatestVersion)
+	require.NoError(t, err)
+	if withPreimage {
+		require.NoError(t, mac.AddFirstPartyCaveat(
+			[]byte("preimage="+preimage.String()),
+		))
+	}
+
+	macBytes, err := mac.MarshalBinary()
+	require.NoError(t, err)
+
+	return macBytes, preimage.String()
 }
 
 // TestPaymentHashFromRequestText checks which credentials yield a payment
@@ -111,6 +162,14 @@ func TestPaymentHashFromRequestText(t *testing.T) {
 
 	mppHash := sha256.Sum256([]byte("mpp preimage"))
 	mppToken := hex.EncodeToString(mppHash[:])
+
+	// The other credential forms aperture's l402.FromHeader accepts: more
+	// than one space after the scheme, and a hex macaroon on its own with
+	// the preimage in a caveat.
+	twoSpaces := "L402  " + strings.TrimPrefix(auth, "L402 ")
+	caveatMac, _ := testMacaroon(t, 7, true)
+	bareMac, _ := testMacaroon(t, 7, false)
+	caveatHex := hex.EncodeToString(caveatMac)
 
 	tests := []struct {
 		name    string
@@ -160,6 +219,44 @@ func TestPaymentHashFromRequestText(t *testing.T) {
 		name:    "mpp credential with a token that is not a hash",
 		text:    requestTextWithAuth("Payment eyJjaGFsbGVuZ2UiOnt9fQ"),
 		tokenID: "beef",
+	}, {
+		name:    "more than one space after the scheme",
+		text:    requestTextWithAuth(twoSpaces),
+		tokenID: tokenID,
+		want:    hash,
+		ok:      true,
+	}, {
+		name:    "grpc metadata macaroon with a preimage caveat",
+		text:    requestTextWithHeaders("Grpc-Metadata-Macaroon: " + caveatHex),
+		tokenID: tokenID,
+		want:    hash,
+		ok:      true,
+	}, {
+		name:    "macaroon header with a preimage caveat",
+		text:    requestTextWithHeaders("Macaroon: " + caveatHex),
+		tokenID: tokenID,
+		want:    hash,
+		ok:      true,
+	}, {
+		name: "macaroon header without a preimage caveat",
+		text: requestTextWithHeaders(
+			"Macaroon: " + hex.EncodeToString(bareMac),
+		),
+		tokenID: tokenID,
+	}, {
+		name: "two macaroon headers",
+		text: requestTextWithHeaders(
+			"Macaroon: "+caveatHex, "Macaroon: "+caveatHex,
+		),
+		tokenID: tokenID,
+	}, {
+		// Aperture reads only the first header present, so a
+		// macaroon header is ignored next to an Authorization value.
+		name: "authorization takes precedence over a macaroon header",
+		text: requestTextWithHeaders(
+			"Authorization: Bearer nope", "Macaroon: "+caveatHex,
+		),
+		tokenID: tokenID,
 	}, {
 		name:    "no credential",
 		text:    chatRequestText("gpt-test"),
@@ -212,7 +309,7 @@ func (l *ledgerStore) DebitUsage(tokenID string, releaseEstimate int64,
 	l.records = append(l.records, usage)
 	l.mu.Unlock()
 
-	return l.Store.Debit(tokenID, usage.Tokens, releaseEstimate)
+	return l.Debit(tokenID, usage.Tokens, releaseEstimate)
 }
 
 // newLedgerServer returns a server metering against a ledger store.
@@ -336,10 +433,15 @@ func TestServerUsageLedger(t *testing.T) {
 		authorize())
 
 	// A stream the client abandoned settles at the estimate.
+	estimateAuth := authorize()
 	report("text/event-stream", "data: {\"choices\":[]}\n\n", false,
-		authorize())
+		estimateAuth)
 
-	require.Len(t, ledger.records, 3)
+	// A complete response without usage, a model listing for example,
+	// debits nothing.
+	report("application/json", `{"data":[]}`, true, authorize())
+
+	require.Len(t, ledger.records, 4)
 
 	split := ledger.records[0]
 	require.Equal(t, UsageSplit, split.Source)
@@ -367,6 +469,18 @@ func TestServerUsageLedger(t *testing.T) {
 	require.Equal(t, UsageEstimate, estimate.Source)
 	require.Positive(t, estimate.Tokens)
 	require.False(t, estimate.Weighted)
+	require.Equal(t, estimateAuth.ReservedEstimate, estimate.ReservedEstimate)
+	require.Equal(t, estimateAuth.SettleEstimate, estimate.SettleEstimate)
+	require.Equal(t,
+		min(estimate.SettleEstimate, estimate.ReservedEstimate),
+		estimate.Tokens,
+	)
+
+	none := ledger.records[3]
+	require.Equal(t, UsageNone, none.Source)
+	require.Zero(t, none.Tokens)
+	require.Zero(t, none.ReservedEstimate)
+	require.False(t, none.Weighted)
 
 	// The ledger's debits are the store's debits.
 	bundle, ok := ledger.Get(tokenID)
@@ -391,7 +505,7 @@ func TestServerUsageLedgerMatchesPlainStore(t *testing.T) {
 		`{"usage":{"total_tokens":7}}`,
 	}
 
-	remaining := func(store Store) int64 {
+	bundle := func(store Store) Bundle {
 		cfg := testConfig("")
 		cfg.BundleTokens = 100000
 		cfg.Models["gpt-test"].CachedInputPermille = 333
@@ -438,7 +552,7 @@ func TestServerUsageLedgerMatchesPlainStore(t *testing.T) {
 		b, ok := store.Get("ab")
 		require.True(t, ok)
 
-		return b.RemainingTokens
+		return b
 	}
 
 	plain, err := NewJSONStore(JSONStoreConfig{})
@@ -450,7 +564,13 @@ func TestServerUsageLedgerMatchesPlainStore(t *testing.T) {
 		payments: make(map[string]lntypes.Hash),
 	}
 
-	require.Equal(t, remaining(plain), remaining(ledger))
+	// Both stores must agree on the balance and on what is still
+	// reserved: a ledger debit that released a different estimate would
+	// leave a reservation behind.
+	plainBundle, ledgerBundle := bundle(plain), bundle(ledger)
+	require.Equal(t, plainBundle.RemainingTokens, ledgerBundle.RemainingTokens)
+	require.Equal(t, plainBundle.Reserved, ledgerBundle.Reserved)
+	require.Zero(t, ledgerBundle.Reserved)
 	require.Len(t, ledger.records, len(tails))
 	for _, r := range ledger.records[:3] {
 		require.Equal(t, recomputeDebit(r), r.Tokens)
@@ -488,5 +608,82 @@ func TestServerUsageLedgerPaymentFailure(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.True(t, resp.Allowed)
+	require.Empty(t, ledger.payments)
+}
+
+// TestServerUsageLedgerFullPriceCache checks that a model without a cached
+// price records the effective permille, 1000, so a buyer recomputing a debit
+// with cached tokens charges them in full.
+func TestServerUsageLedgerFullPriceCache(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	cfg := testConfig("")
+	cfg.BundleTokens = 100000
+	server, ledger := newLedgerServer(t, cfg)
+
+	tokenID, _, auth := testCredential(t, 11)
+	reqText := requestTextWithAuth(auth)
+
+	_, err := server.ChallengeMinted(ctx, &pricesrpc.ChallengeMintedRequest{
+		Path:            "/v1/chat/completions",
+		HttpRequestText: reqText,
+		TokenId:         tokenID,
+		PriceSats:       150000,
+		ServiceName:     "llm",
+	})
+	require.NoError(t, err)
+
+	resp, err := server.AuthorizeRequest(
+		ctx, &pricesrpc.AuthorizeRequestRequest{
+			Path:            "/v1/chat/completions",
+			HttpRequestText: reqText,
+			TokenId:         tokenID,
+			ServiceName:     "llm",
+		},
+	)
+	require.NoError(t, err)
+	require.True(t, resp.Allowed)
+
+	_, err = server.ReportUsage(ctx, &pricesrpc.ReportUsageRequest{
+		TokenId:     tokenID,
+		HttpStatus:  200,
+		ContentType: "application/json",
+		Complete:    true,
+		ResponseTail: []byte(`{"usage":{"prompt_tokens":1000,` +
+			`"completion_tokens":0,"prompt_tokens_details":` +
+			`{"cached_tokens":1000}}}`),
+		ReservedEstimate: resp.ReservedEstimate,
+		SettleEstimate:   resp.SettleEstimate,
+	})
+	require.NoError(t, err)
+
+	require.Len(t, ledger.records, 1)
+	r := ledger.records[0]
+	require.True(t, r.Weighted)
+	require.EqualValues(t, 1000, r.CachedInputPermille)
+	require.Equal(t, recomputeDebit(r), r.Tokens)
+}
+
+// TestServerUsageLedgerDeniedRequest checks that a request the server denies
+// does not bind its token to a payment.
+func TestServerUsageLedgerDeniedRequest(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	server, ledger := newLedgerServer(t, testConfig(""))
+
+	// No bundle was ever booked for this token, so it is denied.
+	tokenID, _, auth := testCredential(t, 13)
+	resp, err := server.AuthorizeRequest(
+		ctx, &pricesrpc.AuthorizeRequestRequest{
+			Path:            "/v1/chat/completions",
+			HttpRequestText: requestTextWithAuth(auth),
+			TokenId:         tokenID,
+			ServiceName:     "llm",
+		},
+	)
+	require.NoError(t, err)
+	require.False(t, resp.Allowed)
 	require.Empty(t, ledger.payments)
 }

@@ -648,14 +648,30 @@ func (s *Server) ReportUsage(_ context.Context,
 
 	// The number of tokens to debit is the prompt/completion sum, or the
 	// total count when the split is absent. A response without usage
-	// settles at the settle estimate instead.
-	var debitTokens int64
+	// settles at the settle estimate instead. The ledger record is built
+	// alongside each decision, so it always explains the debit exactly.
+	var (
+		debitTokens int64
+		record      UsageRecord
+	)
 	switch {
+	case found && counts.hasSplit:
+		debitTokens = counts.tokenCount()
+		record.Source = UsageSplit
+		record.PromptTokens = counts.promptTokens
+		record.CachedTokens = counts.cachedTokens
+		record.CompletionTokens = counts.completionTokens
+
 	case found:
 		debitTokens = counts.tokenCount()
+		record.Source = UsageTotal
+		record.TotalTokens = counts.totalTokens
 
 	case settleAtEstimate:
 		debitTokens = settle
+		record.Source = UsageEstimate
+		record.ReservedEstimate = release
+		record.SettleEstimate = req.SettleEstimate
 
 		// A completed stream is ordinary client behavior; only
 		// warn for an abandoned one.
@@ -667,6 +683,9 @@ func (s *Server) ReportUsage(_ context.Context,
 			"%d tail bytes but no usage object; settling at the "+
 			"estimate of %d tokens", req.HttpStatus, req.TokenId,
 			req.Path, req.Complete, len(req.ResponseTail), settle)
+
+	default:
+		record.Source = UsageNone
 	}
 
 	// The bundle was priced at the blended (input+output)/2 rate, but the
@@ -680,8 +699,15 @@ func (s *Server) ReportUsage(_ context.Context,
 	if found && counts.hasSplit && rates != nil {
 		if debit, ok := weightedDebit(&counts, rates); ok {
 			debitTokens = debit
+
+			r := rates.rates()
+			record.Weighted = true
+			record.InputMsatPerThousandTokens = satInt64(r.input)
+			record.OutputMsatPerThousandTokens = satInt64(r.output)
+			record.CachedInputPermille = r.cachedPermille
 		}
 	}
+	record.Tokens = debitTokens
 
 	var (
 		after Bundle
@@ -689,11 +715,7 @@ func (s *Server) ReportUsage(_ context.Context,
 		err   error
 	)
 	if ledger, isLedger := s.store.(UsageLedger); isLedger {
-		after, ok, err = ledger.DebitUsage(
-			req.TokenId, release, usageRecord(
-				debitTokens, &counts, found, rates,
-			),
-		)
+		after, ok, err = ledger.DebitUsage(req.TokenId, release, record)
 	} else {
 		after, ok, err = s.store.Debit(req.TokenId, debitTokens, release)
 	}
