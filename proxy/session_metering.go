@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 
 	"github.com/lightninglabs/aperture/auth"
@@ -90,6 +91,13 @@ func quoteSessionPrices(ctx context.Context, r *http.Request, target *Service,
 	charge int64) auth.ChallengePrices {
 
 	prices := auth.ChallengePrices{Charge: charge}
+
+	// A service that does not take Payment mints no session challenge, so
+	// its quote would go unused.
+	scheme := target.AuthScheme
+	if scheme != "" && !strings.Contains(scheme, auth.AuthSchemeMPP) {
+		return prices
+	}
 
 	sp, ok := target.sessionPricer()
 	if !ok {

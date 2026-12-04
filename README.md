@@ -28,7 +28,9 @@ services and APIs.
 ## Payment schemes
 
 Aperture speaks two payment protocols, and a single `402` response can carry an
-offer for each so the buyer takes whichever door it understands.
+offer for each so the buyer takes whichever door it understands. A service's
+`authscheme` (`l402`, `mpp` or `l402+mpp`) limits its offers to the schemes it
+accepts. Unset, it offers every enabled scheme.
 
 **L402** is the default and is described above: a macaroon plus the preimage of
 the invoice that paid for it.

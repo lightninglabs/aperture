@@ -390,3 +390,50 @@ func TestMultiAuthenticatorStopsWhenCancelled(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	require.EqualValues(t, 1, challenger.calls.Load())
 }
+
+// taggedAuthenticator is a mock authenticator that declares a scheme.
+type taggedAuthenticator struct {
+	mockAuthenticator
+
+	scheme string
+}
+
+func (a *taggedAuthenticator) Scheme() string {
+	return a.scheme
+}
+
+// TestMultiAuthenticatorChallengeForScheme checks that a challenge for a
+// scheme only has the offers of the authenticators AcceptForScheme tries for
+// it.
+func TestMultiAuthenticatorChallengeForScheme(t *testing.T) {
+	t.Parallel()
+
+	newAuth := func(scheme string) *taggedAuthenticator {
+		return &taggedAuthenticator{
+			mockAuthenticator: mockAuthenticator{
+				challengeHeader: http.Header{
+					"X-Offer": {scheme},
+				},
+			},
+			scheme: scheme,
+		}
+	}
+	multi := NewMultiAuthenticator(
+		newAuth(AuthSchemeL402), newAuth(AuthSchemeMPP),
+	)
+
+	for scheme, offers := range map[string][]string{
+		AuthSchemeL402:    {AuthSchemeL402},
+		AuthSchemeMPP:     {AuthSchemeMPP},
+		AuthSchemeL402MPP: {AuthSchemeL402, AuthSchemeMPP},
+		"":                {AuthSchemeL402, AuthSchemeMPP},
+	} {
+		header, err := multi.FreshChallengeHeaderForScheme(
+			context.Background(), "svc", ChallengePrices{
+				Charge: 10,
+			}, scheme,
+		)
+		require.NoError(t, err, scheme)
+		require.Equal(t, offers, header.Values("X-Offer"), scheme)
+	}
+}

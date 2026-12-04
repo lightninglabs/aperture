@@ -192,6 +192,22 @@ func TestQuoteSessionPricesFoldsInTheQuote(t *testing.T) {
 	}, prices)
 }
 
+// TestQuoteSessionPricesSkipsL402Service checks that a service that does not
+// take Payment is not quoted a session, as it mints no session challenge.
+func TestQuoteSessionPricesSkipsL402Service(t *testing.T) {
+	t.Parallel()
+
+	fake := newFakeSessionPricer()
+	fake.quote = &pricer.SessionQuote{UnitPriceSats: 7, DepositSats: 400}
+
+	target := newSessionService(fake)
+	target.AuthScheme = auth.AuthSchemeL402
+	r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+
+	prices := quoteSessionPrices(context.Background(), r, target, 11_500)
+	require.Equal(t, auth.ChallengePrices{Charge: 11_500}, prices)
+}
+
 // TestQuoteSessionPricesFallsBack asserts a pricer that cannot answer the
 // session question leaves the challenge quoting the charge price, which is what
 // it quoted before this seam existed. A price server that predates the session
