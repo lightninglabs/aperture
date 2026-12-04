@@ -28,7 +28,8 @@ type Challenger interface {
 	// payment request. The payment hash is also returned as a convenience
 	// to avoid having to decode the payment request in order to retrieve
 	// its payment hash.
-	NewChallenge(price int64) (string, lntypes.Hash, error)
+	NewChallenge(ctx context.Context, price int64) (string, lntypes.Hash,
+		error)
 
 	// Stop shuts down the challenger.
 	Stop()
@@ -130,7 +131,9 @@ func (m *Mint) MintL402(ctx context.Context,
 
 	// We'll start by retrieving a new challenge in the form of a Lightning
 	// payment request to present the requester of the L402 with.
-	paymentRequest, paymentHash, err := m.cfg.Challenger.NewChallenge(price)
+	paymentRequest, paymentHash, err := m.cfg.Challenger.NewChallenge(
+		ctx, price,
+	)
 	if err != nil {
 		return nil, "", err
 	}
@@ -153,7 +156,7 @@ func (m *Mint) MintL402(ctx context.Context,
 	)
 	if err != nil {
 		// Attempt to revoke the secret to save space.
-		_ = m.cfg.Secrets.RevokeSecret(ctx, idHash)
+		m.revokeSecret(ctx, idHash)
 		return nil, "", err
 	}
 
@@ -165,13 +168,13 @@ func (m *Mint) MintL402(ctx context.Context,
 		caveats, err = m.caveatsForServices(ctx, services...)
 		if err != nil {
 			// Attempt to revoke the secret to save space.
-			_ = m.cfg.Secrets.RevokeSecret(ctx, idHash)
+			m.revokeSecret(ctx, idHash)
 			return nil, "", err
 		}
 	}
 	if err := l402.AddFirstPartyCaveats(mac, caveats...); err != nil {
 		// Attempt to revoke the secret to save space.
-		_ = m.cfg.Secrets.RevokeSecret(ctx, idHash)
+		m.revokeSecret(ctx, idHash)
 		return nil, "", err
 	}
 
@@ -195,11 +198,15 @@ func (m *Mint) MintL402(ctx context.Context,
 			// transaction to the secrets table.
 			macIDHash := sha256.Sum256(mac.Id())
 
+			// The macaroon is minted, so record it even if the
+			// caller's context ended meanwhile.
+			recordCtx, cancel := detachedContext(ctx)
 			err := m.cfg.TransactionStore.RecordTransaction(
-				ctx, macID.TokenID[:],
+				recordCtx, macID.TokenID[:],
 				macID.PaymentHash[:], serviceName,
 				price, macIDHash[:],
 			)
+			cancel()
 			if err != nil {
 				log.Errorf("Unable to record L402 transaction: %v",
 					err)
@@ -208,6 +215,28 @@ func (m *Mint) MintL402(ctx context.Context,
 	}
 
 	return mac, paymentRequest, nil
+}
+
+// detachedTimeout bounds the writes MintL402 makes on a detached context.
+const detachedTimeout = 5 * time.Second
+
+// detachedContext returns a context that the caller's cancellation or deadline
+// does not end, bounded by detachedTimeout, for writes that must still happen
+// once the caller's context is done.
+func detachedContext(ctx context.Context) (context.Context,
+	context.CancelFunc) {
+
+	return context.WithTimeout(context.WithoutCancel(ctx), detachedTimeout)
+}
+
+// revokeSecret removes a secret whose mint failed, to save space. It runs on a
+// detached context, as the mint often fails because ctx ended, and the secret
+// would otherwise stay.
+func (m *Mint) revokeSecret(ctx context.Context, idHash [sha256.Size]byte) {
+	ctx, cancel := detachedContext(ctx)
+	defer cancel()
+
+	_ = m.cfg.Secrets.RevokeSecret(ctx, idHash)
 }
 
 // maximumPrice determines the necessary price to use for a collection

@@ -34,8 +34,8 @@ func (d *mockChallenger) Stop() {
 	// Nothing to do here.
 }
 
-func (d *mockChallenger) NewChallenge(price int64) (string, lntypes.Hash,
-	error) {
+func (d *mockChallenger) NewChallenge(_ context.Context,
+	price int64) (string, lntypes.Hash, error) {
 
 	return testPayReq, testHash, nil
 }

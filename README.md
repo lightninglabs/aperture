@@ -393,6 +393,17 @@ challengeratelimit:
 This bounds a single network, not a botnet spread over many networks. Raise
 `requests` for a seller with many honest buyers behind one NAT.
 
+Aperture also bounds how many challenges it mints at the same time, across all
+networks, with `maxconcurrentchallenges` (default 32, 0 removes the bound). A
+request over it gets `429` with `Retry-After` and mints nothing, without using
+up its network's challenges. This bounds the work in flight on the invoice
+backend, not the number of unpaid invoices. Each challenge also has a 25 second
+deadline, which covers its invoices, its secret and transaction writes and the
+pricer calls. Within it, each invoice request waits at most 10 seconds for lnd,
+or 25 seconds for a Wavelength wallet, whose own bound is 30 seconds. Revoking
+the secret of a failed mint, or recording a minted one, can take up to 5
+seconds more. A client that leaves cancels the calls still in flight.
+
 #### Behind a reverse proxy
 
 By default Aperture identifies a client by the TCP peer address. Behind a

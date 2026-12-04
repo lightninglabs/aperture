@@ -60,7 +60,7 @@ func TestSessionChallengeUsesSessionPrice(t *testing.T) {
 	auth, _, _, _ := newTestSessionAuth(t)
 
 	header, err := auth.FreshChallengeHeaderWithPrices(
-		"test-service", ChallengePrices{
+		context.Background(), "test-service", ChallengePrices{
 			Charge:      11_500,
 			SessionUnit: 7,
 		},
@@ -84,7 +84,8 @@ func TestSessionChallengeFallsBackToChargePrice(t *testing.T) {
 	auth, _, _, _ := newTestSessionAuth(t)
 
 	withPrices, err := auth.FreshChallengeHeaderWithPrices(
-		"test-service", ChallengePrices{Charge: 300},
+		context.Background(), "test-service",
+		ChallengePrices{Charge: 300},
 	)
 	require.NoError(t, err)
 
@@ -94,7 +95,9 @@ func TestSessionChallengeFallsBackToChargePrice(t *testing.T) {
 
 	// The single-price entry point has to agree with it, since that is what
 	// an authenticator stack with no session pricer keeps calling.
-	plain, err := auth.FreshChallengeHeader("test-service", 300)
+	plain, err := auth.FreshChallengeHeader(
+		context.Background(), "test-service", 300,
+	)
 	require.NoError(t, err)
 
 	plainAmount, plainDeposit := decodeSessionChallengeAmounts(t, plain)
@@ -111,7 +114,7 @@ func TestSessionChallengeDepositOverride(t *testing.T) {
 	auth, _, _, _ := newTestSessionAuth(t)
 
 	header, err := auth.FreshChallengeHeaderWithPrices(
-		"test-service", ChallengePrices{
+		context.Background(), "test-service", ChallengePrices{
 			Charge:         500,
 			SessionUnit:    9,
 			SessionDeposit: 4321,
