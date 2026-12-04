@@ -90,8 +90,6 @@ func tokenFromContext(ctx context.Context) (*TokenID, error) {
 	header := &http.Header{
 		HeaderAuthorization: md.Get(HeaderAuthorization),
 	}
-	log.Debugf("Auth header present in request: %s",
-		md.Get(HeaderAuthorization))
 	macaroon, _, err := FromHeader(header)
 	if err != nil {
 		return nil, fmt.Errorf("auth header extraction failed: %v", err)
