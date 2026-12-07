@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/lightninglabs/aperture/l402"
+	"github.com/lightningnetwork/lnd/lntypes"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/macaroon.v2"
 )
@@ -55,6 +56,14 @@ func TestBasicL402(t *testing.T) {
 	if !strings.Contains(err.Error(), "not authorized") {
 		t.Fatal("expected L402 to not be authorized")
 	}
+
+	// A wrong preimage is refused, and the error, which is logged, does
+	// not repeat it.
+	wrongParams := params
+	wrongParams.Preimage = lntypes.Preimage{9, 9, 9}
+	err = mint.VerifyL402(ctx, &wrongParams)
+	require.ErrorContains(t, err, "invalid preimage")
+	require.NotContains(t, err.Error(), wrongParams.Preimage.String())
 }
 
 // TestAdminL402 ensures that an admin L402 (one without a services caveat) is
