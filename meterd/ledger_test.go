@@ -82,9 +82,8 @@ func requestTextWithHeaders(lines ...string) string {
 }
 
 // testMacaroon returns the serialized macaroon of testCredential's token,
-// with a preimage caveat when withPreimage is set, and the preimage in hex.
-func testMacaroon(t *testing.T, seed byte, withPreimage bool) ([]byte,
-	string) {
+// with a preimage caveat when withPreimage is set.
+func testMacaroon(t *testing.T, seed byte, withPreimage bool) []byte {
 
 	t.Helper()
 
@@ -118,7 +117,7 @@ func testMacaroon(t *testing.T, seed byte, withPreimage bool) ([]byte,
 	macBytes, err := mac.MarshalBinary()
 	require.NoError(t, err)
 
-	return macBytes, preimage.String()
+	return macBytes
 }
 
 // TestPaymentHashFromRequestText checks which credentials yield a payment
@@ -167,8 +166,8 @@ func TestPaymentHashFromRequestText(t *testing.T) {
 	// than one space after the scheme, and a hex macaroon on its own with
 	// the preimage in a caveat.
 	twoSpaces := "L402  " + strings.TrimPrefix(auth, "L402 ")
-	caveatMac, _ := testMacaroon(t, 7, true)
-	bareMac, _ := testMacaroon(t, 7, false)
+	caveatMac := testMacaroon(t, 7, true)
+	bareMac := testMacaroon(t, 7, false)
 	caveatHex := hex.EncodeToString(caveatMac)
 
 	tests := []struct {
