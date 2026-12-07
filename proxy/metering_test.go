@@ -26,6 +26,10 @@ import (
 	"gopkg.in/macaroon.v2"
 )
 
+// testRemoteAddr is the client address of requests that tests send to the
+// proxy directly.
+const testRemoteAddr = "192.0.2.1:1234"
+
 // newTestMacaroon mints a macaroon with a valid L402 identifier and returns
 // it together with the hex-encoded token ID.
 func newTestMacaroon(t *testing.T) (*macaroon.Macaroon, string) {
@@ -1154,7 +1158,7 @@ func TestMeteredResponseEndsAfterUsageReport(t *testing.T) {
 		http.MethodPost, "http://proxy/v1/chat/completions",
 		strings.NewReader(`{"model":"m"}`),
 	)
-	req.RemoteAddr = "192.0.2.1:1234"
+	req.RemoteAddr = testRemoteAddr
 	req.Header = token.header.Clone()
 	recorder := httptest.NewRecorder()
 	p.ServeHTTP(recorder, req)
