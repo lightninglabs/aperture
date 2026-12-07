@@ -34,7 +34,7 @@ func (s *Server) QuoteSession(_ context.Context,
 
 	model, rates, err := s.rates.ResolveModel(requested)
 	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
+		return nil, resolveModelError(requested, err)
 	}
 
 	estimate := s.requestEstimate(req.HttpRequestText)

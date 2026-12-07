@@ -26,6 +26,7 @@ import (
 	"github.com/lightninglabs/aperture/mpp"
 	"github.com/lightninglabs/aperture/netutil"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // receiptContextKey is the context key used to pass Payment-Receipt headers
@@ -677,9 +678,8 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				prefixLog.Errorf("error getting "+
 					"resource price: %v", err)
-				sendDirectResponse(
-					w, r, http.StatusInternalServerError,
-					"failure fetching "+
+				sendPricerError(
+					w, r, err, "failure fetching "+
 						"resource price",
 				)
 				return
@@ -758,9 +758,8 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 				if err != nil {
 					prefixLog.Errorf("error getting "+
 						"resource price: %v", err)
-					sendDirectResponse(
-						w, r, http.StatusInternalServerError,
-						"failure fetching "+
+					sendPricerError(
+						w, r, err, "failure fetching "+
 							"resource price",
 					)
 					return
@@ -1670,10 +1669,7 @@ func (p *Proxy) handlePaymentRequired(w http.ResponseWriter, r *http.Request,
 	if err := notifyChallengeMinted(r, target, header, servicePrice); err != nil {
 		log.Errorf("Error notifying pricer of minted challenge: %v",
 			err)
-		sendDirectResponse(
-			w, r, http.StatusInternalServerError,
-			"challenge failure",
-		)
+		sendPricerError(w, r, err, "challenge failure")
 		return
 	}
 
@@ -1721,13 +1717,82 @@ func (p *Proxy) handlePaymentRequired(w http.ResponseWriter, r *http.Request,
 func sendDirectResponse(w http.ResponseWriter, r *http.Request,
 	statusCode int, errInfo string) {
 
+	sendDirectResponseCode(w, r, statusCode, codes.Internal, errInfo)
+}
+
+// sendPricerError answers a request the price server could not price. A price
+// server that rejects the request itself with InvalidArgument, for example
+// because it names a model the server does not price, gets a 400 with the
+// server's reason, so the client can tell a bad request from a broken server.
+// The reason is the price server's own message, cut to maxPricerMessage bytes,
+// even when err wraps the status. Any other failure stays a 500 with errInfo.
+func sendPricerError(w http.ResponseWriter, r *http.Request, err error,
+	errInfo string) {
+
+	var withStatus interface{ GRPCStatus() *status.Status }
+	if errors.As(err, &withStatus) {
+		st := withStatus.GRPCStatus()
+		if st.Code() == codes.InvalidArgument {
+			addCorsHeaders(w.Header())
+			sendDirectResponseCode(
+				w, r, http.StatusBadRequest,
+				codes.InvalidArgument, "invalid request: "+
+					truncateMessage(st.Message()),
+			)
+
+			return
+		}
+	}
+
+	sendDirectResponse(w, r, http.StatusInternalServerError, errInfo)
+}
+
+// maxPricerMessage bounds the price server's reason that is passed on to a
+// client. meterd's reason quotes the model the client sent, which can be as
+// long as the request body.
+const maxPricerMessage = 256
+
+// truncateMessage cuts msg to at most maxPricerMessage bytes, dropping a
+// character the cut splits, and marks a cut message with "...".
+func truncateMessage(msg string) string {
+	if len(msg) <= maxPricerMessage {
+		return msg
+	}
+
+	return strings.ToValidUTF8(msg[:maxPricerMessage], "") + "..."
+}
+
+// encodeGrpcMessage percent-encodes msg for the Grpc-Message header field, as
+// the gRPC spec requires: every byte outside printable ASCII, and the percent
+// sign itself, becomes %XX. The message can quote a model name the client
+// sent, which may hold any of those bytes.
+func encodeGrpcMessage(msg string) string {
+	var sb strings.Builder
+	for i := 0; i < len(msg); i++ {
+		c := msg[i]
+		if c >= ' ' && c <= '~' && c != '%' {
+			sb.WriteByte(c)
+			continue
+		}
+
+		fmt.Fprintf(&sb, "%%%02X", c)
+	}
+
+	return sb.String()
+}
+
+// sendDirectResponseCode sends an error to the client: statusCode to an HTTP
+// client, and grpcCode in the Grpc-Status header field to a gRPC client.
+func sendDirectResponseCode(w http.ResponseWriter, r *http.Request,
+	statusCode int, grpcCode codes.Code, errInfo string) {
+
 	// Find out if the client is a normal HTTP or a gRPC client. Every gRPC
 	// request should have the Content-Type header field set accordingly
 	// so we can use that.
 	switch {
 	case strings.HasPrefix(r.Header.Get(hdrContentType), hdrTypeGrpc):
-		w.Header().Set(hdrGrpcStatus, strconv.Itoa(int(codes.Internal)))
-		w.Header().Set(hdrGrpcMessage, errInfo)
+		w.Header().Set(hdrGrpcStatus, strconv.Itoa(int(grpcCode)))
+		w.Header().Set(hdrGrpcMessage, encodeGrpcMessage(errInfo))
 
 		// As per the gRPC spec, we need to send a 200 OK status code
 		// even if the request failed. The Grpc-Status and Grpc-Message

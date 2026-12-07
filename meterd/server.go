@@ -2,6 +2,7 @@ package meterd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -263,6 +264,29 @@ func (s *Server) unauthorizedBundleTTL() time.Duration {
 	return DefaultUnauthorizedBundleTTL
 }
 
+// resolveModelError turns a RateSource error into the gRPC status the server
+// answers with. An unknown model, or none when there is no default, is the
+// client's mistake: InvalidArgument, naming only the model the client sent,
+// since aperture shows the message to the client. Any other error is a failure of the rate source, such as a price
+// feed that cannot be reached: it is logged and answered with a generic
+// Internal error, so its text stays with the seller.
+func resolveModelError(requested string, err error) error {
+	switch {
+	case errors.Is(err, ErrUnknownModel) && requested == "":
+		return status.Error(codes.InvalidArgument, "the request names "+
+			"no model")
+
+	case errors.Is(err, ErrUnknownModel):
+		return status.Errorf(codes.InvalidArgument, "unknown model %q",
+			requested)
+	}
+
+	log.Errorf("Unable to resolve the rates of model %q: %v", requested,
+		err)
+
+	return status.Error(codes.Internal, "unable to resolve model rates")
+}
+
 // GetPrice quotes the price of a token bundle for the model named in the
 // JSON body of the serialized HTTP request. Requests naming no model are
 // priced as the default model; requests naming an unknown model are
@@ -279,7 +303,7 @@ func (s *Server) GetPrice(_ context.Context,
 
 	model, rates, err := s.rates.ResolveModel(requested)
 	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
+		return nil, resolveModelError(requested, err)
 	}
 
 	bundleTokens := s.rates.BundleTokens(model)
@@ -306,7 +330,7 @@ func (s *Server) ChallengeMinted(_ context.Context,
 
 	model, _, err := s.rates.ResolveModel(requested)
 	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
+		return nil, resolveModelError(requested, err)
 	}
 
 	bundleTokens := s.rates.BundleTokens(model)
@@ -332,8 +356,9 @@ func (s *Server) ChallengeMinted(_ context.Context,
 // with a quote for the next bundle, so aperture can mint a fresh challenge
 // without a round trip through GetPrice. A request whose model does not match
 // the bundle's booked model is also denied, so a cheap-model bundle cannot be
-// spent on an expensive model. Business logic denials are never errors; errors
-// are reserved for internal failures.
+// spent on an expensive model. Business logic denials are never errors. The
+// one client error is a request whose model cannot be read (InvalidArgument);
+// any other error is an internal failure.
 func (s *Server) AuthorizeRequest(_ context.Context,
 	req *pricesrpc.AuthorizeRequestRequest) (
 	*pricesrpc.AuthorizeRequestResponse, error) {
