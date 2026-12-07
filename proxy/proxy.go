@@ -11,8 +11,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/textproto"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -474,6 +476,24 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 //
 //nolint:gocyclo
 func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	// The reverse proxy removes the headers that Connection names, but
+	// only after the request was authenticated, priced and rate limited,
+	// so the backend could get the request without a header aperture
+	// decided on, such as the client's credential. Remove them first.
+	//
+	// A forwarding header is refused instead: removing it would hide that
+	// a reverse proxy relayed the request, from checks that look for it,
+	// and from the client IP taken behind a trusted proxy.
+	if connectionNamesForwardingHeader(r.Header) {
+		sendDirectResponse(
+			w, r, http.StatusBadRequest,
+			"forwarding headers cannot be hop-by-hop",
+		)
+
+		return
+	}
+	removeConnectionHeaders(r.Header)
+
 	// Note when the request arrived and how, for the error handler of the
 	// reverse proxy: see logProxyError.
 	proxied := proxiedRequest{
@@ -967,6 +987,75 @@ func (p *Proxy) acceptForService(header *http.Header, resourceName string,
 	)
 
 	return accepted, false
+}
+
+// connectionTokens are the Connection tokens that name no other header to
+// remove, and are kept.
+var connectionTokens = []string{"close", "keep-alive", "te", "upgrade"}
+
+// connectionNamesForwardingHeader reports whether the Connection header names
+// one of the headers a reverse proxy adds.
+func connectionNamesForwardingHeader(header http.Header) bool {
+	for _, value := range header["Connection"] {
+		for token := range strings.SplitSeq(value, ",") {
+			token = textproto.TrimString(token)
+			for _, name := range netutil.ForwardingHeaders {
+				if strings.EqualFold(token, name) {
+					return true
+				}
+			}
+		}
+	}
+
+	return false
+}
+
+// containsFold reports whether list holds s, ignoring case.
+func containsFold(list []string, s string) bool {
+	return slices.ContainsFunc(list, func(item string) bool {
+		return strings.EqualFold(item, s)
+	})
+}
+
+// removeConnectionHeaders removes the headers that the Connection header names
+// as hop-by-hop, as the reverse proxy would when it forwards the request, and
+// keeps only the tokens that name no other header. HTTP/2 forbids the
+// Connection header, so this only changes HTTP/1 requests.
+func removeConnectionHeaders(header http.Header) {
+	var kept []string
+	for _, value := range header["Connection"] {
+		for token := range strings.SplitSeq(value, ",") {
+			token = textproto.TrimString(token)
+			if token == "" {
+				continue
+			}
+
+			standard := false
+			for _, name := range connectionTokens {
+				if strings.EqualFold(token, name) {
+					standard = true
+					break
+				}
+			}
+			if standard {
+				// Keep each standard token once, so a header
+				// that repeats it can't grow the kept list.
+				if !containsFold(kept, token) {
+					kept = append(kept, token)
+				}
+
+				continue
+			}
+
+			header.Del(token)
+		}
+	}
+
+	if len(kept) == 0 {
+		header.Del("Connection")
+		return
+	}
+	header["Connection"] = []string{strings.Join(kept, ", ")}
 }
 
 // removeUnverifiedL402 deletes the L402 credentials that did not authenticate
