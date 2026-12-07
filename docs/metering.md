@@ -131,6 +131,21 @@ keeps the 402. A daemon that embeds meterd with its own `Store` keeps the 402
 unless that store implements `ReservationExpirer` and returns true from
 `ReservationsExpire`.
 
+A store can also keep a per-request ledger by implementing `UsageLedger`, for
+example to give buyers signed usage receipts. The server then does two more
+things. On every admitted request it calls `RecordPayment` with the token and
+the payment hash of the credential that authorized it, read from the same
+header aperture authenticated (any of the three L402 forms, or the MPP
+credential, whose token ID is the payment hash). A denied request binds
+nothing, and a credential form it cannot read is logged as a warning. On every
+usage report it calls `DebitUsage` instead of `Debit`, with a `UsageRecord`
+that says how the debit was determined: `split` (with the rates a weighted
+debit used, so the debit can be recomputed), `total`, `estimate` (with the
+reserved and settle estimates), or `none` for a response that debited nothing.
+`DebitUsage` must debit exactly what `Debit` would, commit the debit and the
+record together because aperture retries a failed report, and debit a token
+whose payment it never saw.
+
 One consequence deserves emphasis: the credential and the balance are separate
 things joined by a key. Everything below is about what that key is for each
 scheme, because the key is where the schemes differ.
