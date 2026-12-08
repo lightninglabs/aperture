@@ -37,18 +37,18 @@ type PricesClient interface {
 	ReportUsage(ctx context.Context, in *ReportUsageRequest, opts ...grpc.CallOption) (*ReportUsageResponse, error)
 	// QuoteSession prices a single request drawn against a prepaid MPP session
 	// balance. GetPrice quotes a whole one-shot purchase, which for a metered
-	// pricer is a token bundle; this quotes the estimated cost of the one
-	// request in hand. That estimate is what a session challenge advertises as
-	// its per-unit amount and what aperture deducts from the session balance
-	// before proxying.
+	// pricer is a token bundle; this quotes the most the one request in hand
+	// can cost. A session challenge advertises the quote as its per-unit
+	// amount, and aperture holds it against the session balance before
+	// proxying, charging more than the challenge it was paid with if needed.
 	QuoteSession(ctx context.Context, in *QuoteSessionRequest, opts ...grpc.CallOption) (*QuoteSessionResponse, error)
 	// SettleSession costs a response that was served against a session balance
 	// and returns what the request should actually have cost, derived from the
 	// captured response excerpt in the same way ReportUsage derives a debit.
-	// Aperture already deducted an estimate before proxying, so it reconciles
-	// the difference against the session's balance. Unlike ReportUsage, the
-	// balance itself lives in aperture rather than in the pricer: the pricer
-	// costs, aperture holds and moves the funds.
+	// Aperture already deducted at least the request's quote before proxying,
+	// so it reconciles the difference against the session's balance. Unlike
+	// ReportUsage, the balance itself lives in aperture rather than in the pricer:
+	// the pricer costs, aperture holds and moves the funds.
 	SettleSession(ctx context.Context, in *SettleSessionRequest, opts ...grpc.CallOption) (*SettleSessionResponse, error)
 }
 
@@ -137,18 +137,18 @@ type PricesServer interface {
 	ReportUsage(context.Context, *ReportUsageRequest) (*ReportUsageResponse, error)
 	// QuoteSession prices a single request drawn against a prepaid MPP session
 	// balance. GetPrice quotes a whole one-shot purchase, which for a metered
-	// pricer is a token bundle; this quotes the estimated cost of the one
-	// request in hand. That estimate is what a session challenge advertises as
-	// its per-unit amount and what aperture deducts from the session balance
-	// before proxying.
+	// pricer is a token bundle; this quotes the most the one request in hand
+	// can cost. A session challenge advertises the quote as its per-unit
+	// amount, and aperture holds it against the session balance before
+	// proxying, charging more than the challenge it was paid with if needed.
 	QuoteSession(context.Context, *QuoteSessionRequest) (*QuoteSessionResponse, error)
 	// SettleSession costs a response that was served against a session balance
 	// and returns what the request should actually have cost, derived from the
 	// captured response excerpt in the same way ReportUsage derives a debit.
-	// Aperture already deducted an estimate before proxying, so it reconciles
-	// the difference against the session's balance. Unlike ReportUsage, the
-	// balance itself lives in aperture rather than in the pricer: the pricer
-	// costs, aperture holds and moves the funds.
+	// Aperture already deducted at least the request's quote before proxying,
+	// so it reconciles the difference against the session's balance. Unlike
+	// ReportUsage, the balance itself lives in aperture rather than in the pricer:
+	// the pricer costs, aperture holds and moves the funds.
 	SettleSession(context.Context, *SettleSessionRequest) (*SettleSessionResponse, error)
 	mustEmbedUnimplementedPricesServer()
 }
