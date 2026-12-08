@@ -641,6 +641,16 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	// Explicit auth off bypasses validation. Whitelisted requests only
 	// validate L402 identity, without executing MPP payment actions.
 	authEnabled := target.Auth.IsOn() || target.Auth.IsFreebie()
+
+	// A session top-up or close is answered by aperture with a JSON body,
+	// which a gRPC call cannot receive, so it is refused before Accept runs
+	// it and nothing about the session changes.
+	if authEnabled && !authLevel.IsOff() &&
+		p.refuseGrpcSessionControl(w, r, target) {
+
+		return
+	}
+
 	var acceptAuth, l402Verified bool
 	if authEnabled {
 		acceptAuth, l402Verified = p.acceptForService(
@@ -709,6 +719,13 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		// backend, so it would produce no report and leak its
 		// reservation, shrinking the buyer's usable balance for nothing.
 		if !checkRateLimit(l402Verified) {
+			return
+		}
+
+		// A session top-up or close has paid for the change to the
+		// session and nothing else, so it is answered here rather than
+		// served.
+		if !l402Verified && p.answerSessionControl(w, r, resourceName) {
 			return
 		}
 
@@ -793,6 +810,12 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			r = p.injectReceiptContext(r, resourceName)
 
 			if !checkRateLimit(l402Verified) {
+				return
+			}
+
+			if !l402Verified &&
+				p.answerSessionControl(w, r, resourceName) {
+
 				return
 			}
 		}
@@ -1345,6 +1368,93 @@ func (p *Proxy) injectReceiptContext(r *http.Request,
 
 	ctx := context.WithValue(r.Context(), receiptContextKey{}, receiptHdr)
 	return r.WithContext(ctx)
+}
+
+// answerSessionControl answers a request whose credential tops up or closes an
+// MPP session, and reports whether it did. Such a credential pays for the
+// change to the session and nothing else, so the request is never forwarded to
+// the backend. The answer is the one the session spec gives: 200 with the
+// authenticator's status body and the Payment-Receipt.
+//
+// The caller must only ask for a request that a Payment credential
+// authenticated. A gRPC request never gets here, see refuseGrpcSessionControl.
+func (p *Proxy) answerSessionControl(w http.ResponseWriter, r *http.Request,
+	resourceName string) bool {
+
+	controller, ok := p.authenticator.(auth.SessionController)
+	if !ok {
+		return false
+	}
+
+	body, receiptHdr, ok := controller.SessionControlAnswer(
+		&r.Header, resourceName,
+	)
+	if !ok {
+		return false
+	}
+
+	header := w.Header()
+	addCorsHeaders(header)
+
+	// A response with a Payment-Receipt must not be stored by a shared
+	// cache, the same as on a proxied response.
+	for k, vals := range receiptHdr {
+		for _, v := range vals {
+			header.Add(k, v)
+		}
+	}
+	if receiptHdr != nil {
+		header.Set("Cache-Control", "private")
+	}
+
+	header.Set(hdrContentType, "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
+
+	return true
+}
+
+// refuseGrpcSessionControl refuses a gRPC request whose credential would top up
+// or close an MPP session, and reports whether it did. Aperture answers those
+// itself rather than forwarding them, and a gRPC call that ends without a
+// response message fails on the client, so the client would see an error for
+// an action that happened. Refusing it before the authenticator runs keeps the
+// session as it was.
+//
+// A service that never runs MPP never runs the action either, so its requests
+// go on as any other.
+func (p *Proxy) refuseGrpcSessionControl(w http.ResponseWriter,
+	r *http.Request, target *Service) bool {
+
+	if !strings.HasPrefix(r.Header.Get(hdrContentType), hdrTypeGrpc) {
+		return false
+	}
+
+	// acceptForService only asks a MultiAuthenticator for MPP when the
+	// service's scheme allows it.
+	_, multi := p.authenticator.(*auth.MultiAuthenticator)
+	if multi && target.AuthScheme != "" &&
+		!strings.Contains(target.AuthScheme, auth.AuthSchemeMPP) {
+
+		return false
+	}
+
+	controller, ok := p.authenticator.(auth.SessionController)
+	if !ok {
+		return false
+	}
+
+	if _, ok := controller.SessionControlAction(&r.Header); !ok {
+		return false
+	}
+
+	addCorsHeaders(w.Header())
+	sendDirectResponseCode(
+		w, r, http.StatusOK, codes.Unimplemented,
+		"MPP session top-up and close are only served over HTTP",
+	)
+
+	return true
 }
 
 const (

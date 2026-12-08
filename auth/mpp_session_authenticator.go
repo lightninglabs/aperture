@@ -29,6 +29,9 @@ const (
 
 	// sessionStatusOpen is the status string for an open session.
 	sessionStatusOpen = "open"
+
+	// sessionStatusClosed is the status string for a closed session.
+	sessionStatusClosed = "closed"
 )
 
 // MPPSessionAuthenticator is an authenticator that implements the Payment HTTP
@@ -99,6 +102,7 @@ var _ Authenticator = (*MPPSessionAuthenticator)(nil)
 var _ ReceiptProvider = (*MPPSessionAuthenticator)(nil)
 var _ PricedChallenger = (*MPPSessionAuthenticator)(nil)
 var _ SessionSettler = (*MPPSessionAuthenticator)(nil)
+var _ SessionController = (*MPPSessionAuthenticator)(nil)
 
 // MPPSessionConfig holds the configuration for the session authenticator.
 type MPPSessionConfig struct {
@@ -839,6 +843,27 @@ func (a *MPPSessionAuthenticator) FreshChallengeHeaderWithPrices(
 func (a *MPPSessionAuthenticator) ReceiptHeader(header *http.Header,
 	serviceName string) http.Header {
 
+	return a.receiptHeader(header, serviceName, a.cachedCloseResult)
+}
+
+// cachedCloseResult returns the close result cached for a session, or nil.
+func (a *MPPSessionAuthenticator) cachedCloseResult(
+	sessionID string) *closeResult {
+
+	cr, err := a.closeResults.Get(sessionID)
+	if err != nil {
+		return nil
+	}
+
+	return cr
+}
+
+// receiptHeader builds the receipt ReceiptHeader returns, reading a close's
+// refund through lookupClose.
+func (a *MPPSessionAuthenticator) receiptHeader(header *http.Header,
+	serviceName string,
+	lookupClose func(sessionID string) *closeResult) http.Header {
+
 	cred, err := mpp.ParseCredential(header)
 	if err != nil {
 		return nil
@@ -878,8 +903,7 @@ func (a *MPPSessionAuthenticator) ReceiptHeader(header *http.Header,
 		// Retrieve the cached close result for this session. The
 		// LRU cache naturally evicts old entries, so there is no
 		// need for explicit deletion.
-		cr, err := a.closeResults.Get(payload.SessionID)
-		if err == nil {
+		if cr := lookupClose(payload.SessionID); cr != nil {
 			sessReceipt.RefundSats = cr.refundSats
 			sessReceipt.RefundStatus = cr.refundStatus
 		}
@@ -1068,6 +1092,95 @@ func (a *MPPSessionAuthenticator) BearerSessionID(ctx context.Context,
 	}
 
 	return payload.SessionID, charged, true
+}
+
+// SessionControlAction returns the action of a session credential in the
+// header that tops up or closes a session, and false for any other header.
+//
+// NOTE: This is part of the SessionController interface.
+func (a *MPPSessionAuthenticator) SessionControlAction(
+	header *http.Header) (mpp.SessionAction, bool) {
+
+	cred, err := mpp.ParseCredential(header)
+	if err != nil {
+		return "", false
+	}
+
+	if cred.Challenge.Method != mpp.MethodLightning ||
+		cred.Challenge.Intent != mpp.IntentSession {
+
+		return "", false
+	}
+
+	var payload mpp.SessionPayload
+	if err := json.Unmarshal(cred.Payload, &payload); err != nil {
+		return "", false
+	}
+
+	switch payload.Action {
+	case mpp.SessionActionTopUp, mpp.SessionActionClose:
+		return payload.Action, true
+
+	default:
+		return "", false
+	}
+}
+
+// sessionControlBody is the body the session spec has the server answer a
+// top-up or close with. A close reports its refund, zero included.
+type sessionControlBody struct {
+	Status       string `json:"status"`
+	RefundSats   *int64 `json:"refundSats,omitempty"`
+	RefundStatus string `json:"refundStatus,omitempty"`
+}
+
+// SessionControlAnswer returns the JSON body and the receipt that answer a
+// top-up or close credential in the header: {"status":"ok"} for a top-up, and
+// for a close its status with the refund it started. The body and the receipt
+// of a close report the same refund, read once, since the refund runs on its
+// own and can finish in between. A close whose result is no longer cached
+// answers with its status alone.
+//
+// NOTE: This is part of the SessionController interface.
+func (a *MPPSessionAuthenticator) SessionControlAnswer(header *http.Header,
+	serviceName string) ([]byte, http.Header, bool) {
+
+	action, ok := a.SessionControlAction(header)
+	if !ok {
+		return nil, nil, false
+	}
+
+	body := sessionControlBody{Status: "ok"}
+	lookupClose := a.cachedCloseResult
+	if action == mpp.SessionActionClose {
+		body.Status = sessionStatusClosed
+
+		cred, err := mpp.ParseCredential(header)
+		if err != nil {
+			return nil, nil, false
+		}
+		var payload mpp.SessionPayload
+		if err := json.Unmarshal(cred.Payload, &payload); err != nil {
+			return nil, nil, false
+		}
+
+		cr := a.cachedCloseResult(payload.SessionID)
+		lookupClose = func(string) *closeResult {
+			return cr
+		}
+		if cr != nil {
+			refund := cr.refundSats
+			body.RefundSats = &refund
+			body.RefundStatus = cr.refundStatus
+		}
+	}
+
+	data, err := json.Marshal(body)
+	if err != nil {
+		return nil, nil, false
+	}
+
+	return data, a.receiptHeader(header, serviceName, lookupClose), true
 }
 
 // SettleSessionRequest reconciles a request that was charged chargedSats at

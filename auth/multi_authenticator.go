@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+
+	"github.com/lightninglabs/aperture/mpp"
 )
 
 const (
@@ -42,6 +44,7 @@ var _ Authenticator = (*MultiAuthenticator)(nil)
 var _ ReceiptProvider = (*MultiAuthenticator)(nil)
 var _ PricedChallenger = (*MultiAuthenticator)(nil)
 var _ SessionSettler = (*MultiAuthenticator)(nil)
+var _ SessionController = (*MultiAuthenticator)(nil)
 
 // NewMultiAuthenticator creates a new MultiAuthenticator that tries each
 // authenticator in order.
@@ -220,6 +223,51 @@ func (m *MultiAuthenticator) BearerSessionID(ctx context.Context,
 	}
 
 	return "", 0, false
+}
+
+// SessionControlAction asks each wrapped authenticator that manages sessions
+// whether the header tops up or closes one, and returns the first answer.
+//
+// NOTE: This is part of the SessionController interface.
+func (m *MultiAuthenticator) SessionControlAction(
+	header *http.Header) (mpp.SessionAction, bool) {
+
+	for _, auth := range m.authenticators {
+		controller, ok := auth.(SessionController)
+		if !ok {
+			continue
+		}
+
+		action, ok := controller.SessionControlAction(header)
+		if ok {
+			return action, true
+		}
+	}
+
+	return "", false
+}
+
+// SessionControlAnswer asks the wrapped authenticator that recognizes the
+// header as a session top-up or close for the body and receipt that answer it.
+//
+// NOTE: This is part of the SessionController interface.
+func (m *MultiAuthenticator) SessionControlAnswer(header *http.Header,
+	serviceName string) ([]byte, http.Header, bool) {
+
+	for _, auth := range m.authenticators {
+		controller, ok := auth.(SessionController)
+		if !ok {
+			continue
+		}
+
+		if _, ok := controller.SessionControlAction(header); ok {
+			return controller.SessionControlAnswer(
+				header, serviceName,
+			)
+		}
+	}
+
+	return nil, nil, false
 }
 
 // SettleSessionRequest hands the reconciliation to every wrapped authenticator

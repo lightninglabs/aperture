@@ -238,7 +238,10 @@ is consulted twice per request rather than asked to keep state:
 - `QuoteSession` prices one request up front, and aperture deducts that
   estimate from the session balance when it admits the bearer (a request
   riding the open session, presenting its ID and deposit preimage rather
-  than a fresh payment).
+  than a fresh payment). A top-up or a close pays for nothing beyond the
+  change to the session, so aperture answers it itself and never forwards
+  it. Both are served over HTTP only: a gRPC call with one is refused with
+  `Unimplemented` and changes nothing.
 - `SettleSession` runs when the response finishes, with the same captured
   tail the bundle flow uses. The price server recomputes the true cost from
   the reported usage, and aperture reconciles the estimate against it, so the
