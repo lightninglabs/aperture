@@ -24,6 +24,10 @@ import (
 	"google.golang.org/grpc/codes"
 )
 
+// sessionTestPrice is the service price, which a session challenge quotes as
+// its per-request amount.
+const sessionTestPrice = 10
+
 // sessionTestFreebie lets one request from an address through for free.
 const sessionTestFreebie auth.Level = "freebie 1"
 
@@ -108,7 +112,7 @@ func newSessionControlHarness(t *testing.T,
 	service := &Service{
 		Auth:       authLevel,
 		AuthScheme: auth.AuthSchemeMPP,
-		Price:      10,
+		Price:      sessionTestPrice,
 	}
 	// Aperture always serves sessions through a MultiAuthenticator, beside
 	// the L402 and charge authenticators.
@@ -312,9 +316,12 @@ func testSessionControlIsNotForwarded(t *testing.T, authLevel auth.Level) {
 	require.Equal(t, http.StatusNoContent, res.Code)
 	h.requireForwarded()
 
+	// The opening request is served, so it pays the challenge's amount,
+	// the service price, out of the deposit.
 	sessionID := depositPreimage.Hash().String()
 	session, err := h.store.GetSession(ctx, sessionID)
 	require.NoError(t, err)
+	require.EqualValues(t, sessionTestPrice, session.SpentSats)
 	depositSats := session.DepositSats
 
 	// A top-up paid with a new invoice credits the session and is answered
@@ -349,7 +356,7 @@ func testSessionControlIsNotForwarded(t *testing.T, authLevel auth.Level) {
 	session, err = h.store.GetSession(ctx, sessionID)
 	require.NoError(t, err)
 	require.Equal(t, toppedUp, session.DepositSats)
-	require.Zero(t, session.SpentSats)
+	require.EqualValues(t, sessionTestPrice, session.SpentSats)
 
 	// A bearer request pays for itself and is served.
 	res = h.send(deposit, &mpp.SessionPayload{

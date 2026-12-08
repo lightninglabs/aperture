@@ -13,19 +13,19 @@ import (
 )
 
 // sessionMeteringContextKey is the request context key under which the session
-// metering information for a bearer request is stored, so the response
+// metering information for a bearer or open request is stored, so the response
 // modifier can reconcile the request once its response has completed.
 type sessionMeteringContextKey struct{}
 
-// sessionMeteringInfo carries what the response modifier needs to settle a
-// bearer request against its session balance.
+// sessionMeteringInfo holds what the response modifier needs to settle a
+// bearer or open request against its session balance.
 type sessionMeteringInfo struct {
 	// sessionID is the session the request drew against.
 	sessionID string
 
 	// chargedSats is the amount the authenticator already deducted from the
-	// session balance when it accepted the bearer credential. It is the
-	// estimate the settlement reconciles against.
+	// session balance when it accepted the bearer or open credential. It is
+	// the estimate the settlement reconciles against.
 	chargedSats int64
 
 	// serviceName is the name of the aperture service.
@@ -120,8 +120,8 @@ func quoteSessionPrices(r *http.Request, target *Service,
 }
 
 // checkSessionMetering annotates a request authenticated by an MPP session
-// bearer credential so the response modifier can reconcile what it was charged
-// against what it turns out to cost.
+// bearer or open credential so the response modifier can reconcile what it was
+// charged against what it turns out to cost.
 //
 // It deliberately does not admit or refuse the request. The authenticator
 // already did both when it accepted the credential: it verified the preimage
@@ -181,9 +181,9 @@ func (p *Proxy) checkSessionMetering(r *http.Request,
 	return r.WithContext(ctx)
 }
 
-// attachSessionObserver wraps the response body of a bearer request so its true
-// cost is settled against the session balance once the body has been copied to
-// the client.
+// attachSessionObserver wraps the response body of a bearer or open request so
+// its true cost is settled against the session balance once the body has been
+// copied to the client.
 func attachSessionObserver(res *http.Response) {
 	if res.Request == nil {
 		return

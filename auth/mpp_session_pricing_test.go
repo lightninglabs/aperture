@@ -159,13 +159,27 @@ func TestBearerSessionID(t *testing.T) {
 
 	// The amount is the one the server minted into the challenge, which is
 	// what handleBearer deducted.
-	require.Equal(t, int64(2), charged)
+	require.EqualValues(t, testSessionAmount, charged)
 
-	// An open credential is not a draw-down and must not be settled.
-	_, _, ok = auth.BearerSessionID(ctx, &open)
+	// The request that opens the session paid the same amount out of the
+	// deposit, so it settles against the session it opened.
+	gotID, charged, ok = auth.BearerSessionID(ctx, &open)
+	require.True(t, ok)
+	require.Equal(t, sessionID, gotID)
+	require.EqualValues(t, testSessionAmount, charged)
+
+	// The same open without the deposit preimage settles nothing.
+	var wrongPreimage [32]byte
+	wrongPreimage[0] = 0xff
+	forgedOpen := buildSessionCredential(t, challenge, &mpp.SessionPayload{
+		Action:        mpp.SessionActionOpen,
+		Preimage:      hex.EncodeToString(wrongPreimage[:]),
+		ReturnInvoice: testReturnInvoice(t, paymentHash),
+	})
+	_, _, ok = auth.BearerSessionID(ctx, &forgedOpen)
 	require.False(t, ok)
 
-	// Neither is a close.
+	// A close is not a draw-down and must not be settled.
 	closeCred := buildSessionCredential(t, challenge, &mpp.SessionPayload{
 		Action:    mpp.SessionActionClose,
 		SessionID: sessionID,
@@ -358,8 +372,9 @@ func TestSettleSessionRequestUnknownSession(t *testing.T) {
 	))
 }
 
-// closeSessionForRefund opens a session, spends part of it, and closes it,
-// returning the receipt header the close produced.
+// closeSessionForRefund opens a session, spends spend sats of it in all, the
+// opening request's charge included, and closes it, returning the receipt
+// header the close produced.
 func closeSessionForRefund(t *testing.T, auth *MPPSessionAuthenticator,
 	hmacSecret []byte, spend int64) http.Header {
 
@@ -381,9 +396,11 @@ func closeSessionForRefund(t *testing.T, auth *MPPSessionAuthenticator,
 	})
 	require.True(t, auth.Accept(&open, "test-service"))
 
-	if spend > 0 {
+	// The opening request already paid the challenge's amount.
+	if spend > testSessionAmount {
 		require.NoError(t, auth.sessionStore.DeductSessionBalance(
-			context.Background(), sessionID, spend,
+			context.Background(), sessionID,
+			spend-testSessionAmount,
 		))
 	}
 

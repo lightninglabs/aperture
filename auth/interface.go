@@ -243,11 +243,12 @@ type PricedChallenger interface {
 // them: the proxy costs a completed request and hands the reconciliation back
 // to whoever owns the balance.
 type SessionSettler interface {
-	// BearerSessionID returns the session a bearer credential in the header
-	// draws against, along with the amount that credential's challenge
+	// BearerSessionID returns the session a credential in the header draws
+	// against when it paid for its request out of the session, as a bearer
+	// or an open does, along with the amount that credential's challenge
 	// quoted and that the authenticator has already deducted. It reports
-	// false for a header that is not a bearer credential the implementation
-	// itself would accept.
+	// false for any other header, and for a credential the implementation
+	// itself would not accept.
 	//
 	// The implementation must re-verify the credential rather than trust
 	// that authentication already passed. A request can carry credentials

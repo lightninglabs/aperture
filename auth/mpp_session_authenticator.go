@@ -320,16 +320,26 @@ func (a *MPPSessionAuthenticator) handleOpen(ctx context.Context,
 		}
 	}
 
+	// The request that opens the session is served like any bearer
+	// request, so it pays the same per-request price out of the deposit.
+	price, err := openRequestPrice(&sessReq, depositSats)
+	if err != nil {
+		log.Debugf("MPP Session: Refusing open: %v", err)
+		return false
+	}
+
 	// Create the session. The store claims the deposit payment hash as part
 	// of the same write, which is what keeps this deposit from being
 	// re-presented later as a top-up: the session ID colliding on a
 	// repeated open is not on its own enough, since the action a credential
-	// names lives in the payload the challenge HMAC does not cover.
+	// names lives in the payload the challenge HMAC does not cover. The
+	// opening request's price is spent in the same write.
 	sessionID := hex.EncodeToString(paymentHash[:])
 	session := &Session{
 		SessionID:     sessionID,
 		PaymentHash:   paymentHash,
 		DepositSats:   depositSats,
+		SpentSats:     price,
 		ReturnInvoice: payload.ReturnInvoice,
 		Status:        "open",
 	}
@@ -339,9 +349,30 @@ func (a *MPPSessionAuthenticator) handleOpen(ctx context.Context,
 		return false
 	}
 
-	log.Infof("MPP Session: Opened session %s with deposit %d sats",
-		sessionID, depositSats)
+	log.Infof("MPP Session: Opened session %s with deposit %d sats, "+
+		"charging the opening request %d sats", sessionID, depositSats,
+		price)
 	return true
+}
+
+// openRequestPrice returns what the request that opens a session pays out of
+// its deposit: the per-request amount the challenge quoted. A challenge with
+// no amount charges nothing. A deposit below the amount, which this server no
+// longer mints, pays what it has rather than leave the buyer with a paid
+// deposit and no session to refund it from.
+func openRequestPrice(sessReq *mpp.SessionRequest,
+	depositSats int64) (int64, error) {
+
+	if sessReq.Amount == "" {
+		return 0, nil
+	}
+
+	price, err := strconv.ParseInt(sessReq.Amount, 10, 64)
+	if err != nil || price < 0 {
+		return 0, fmt.Errorf("invalid amount %q", sessReq.Amount)
+	}
+
+	return min(price, depositSats), nil
 }
 
 // handleBearer verifies a bearer action credential against an existing
@@ -782,6 +813,12 @@ func (a *MPPSessionAuthenticator) FreshChallengeHeaderWithPrices(
 		depositSats = prices.SessionDeposit
 	}
 
+	// The deposit must cover at least one request, the one that opens the
+	// session included, as the session spec requires.
+	if depositSats < servicePrice {
+		depositSats = servicePrice
+	}
+
 	// Create a deposit invoice.
 	paymentRequest, paymentHash, err := a.challenger.NewChallenge(
 		depositSats,
@@ -1021,9 +1058,10 @@ func (a *MPPSessionAuthenticator) verifyReceiptCredential(cred *mpp.Credential,
 	}
 }
 
-// BearerSessionID returns the session a bearer credential in the header draws
-// against, along with the per-unit amount its challenge quoted, which is what
-// handleBearer has already deducted from the balance.
+// BearerSessionID returns the session a bearer or open credential in the
+// header draws against, along with what handleBearer or handleOpen has already
+// deducted from the balance for it: the per-unit amount its challenge quoted,
+// capped at the deposit for an open.
 //
 // The credential is verified here rather than assumed good, even though Accept
 // has already run. A request can carry credentials for several schemes at once
@@ -1061,14 +1099,30 @@ func (a *MPPSessionAuthenticator) BearerSessionID(ctx context.Context,
 		return "", 0, false
 	}
 
-	if payload.Action != mpp.SessionActionBearer ||
-		payload.SessionID == "" || payload.Preimage == "" {
-
+	var sessReq mpp.SessionRequest
+	err = mpp.DecodeRequest(cred.Challenge.Request, &sessReq)
+	if err != nil {
 		return "", 0, false
 	}
 
-	var sessReq mpp.SessionRequest
-	if err := mpp.DecodeRequest(cred.Challenge.Request, &sessReq); err != nil {
+	// A bearer names its session in the payload. An open names it by the
+	// deposit it pays, which is the hash in its challenge.
+	sessionID := payload.SessionID
+	switch payload.Action {
+	case mpp.SessionActionBearer:
+
+	case mpp.SessionActionOpen:
+		hash, err := lntypes.MakeHashFromStr(sessReq.PaymentHash)
+		if err != nil {
+			return "", 0, false
+		}
+		sessionID = hex.EncodeToString(hash[:])
+
+	default:
+		return "", 0, false
+	}
+
+	if sessionID == "" || payload.Preimage == "" {
 		return "", 0, false
 	}
 
@@ -1077,11 +1131,26 @@ func (a *MPPSessionAuthenticator) BearerSessionID(ctx context.Context,
 		return "", 0, false
 	}
 
-	// The session ID rides in the payload, which the challenge HMAC does
-	// not cover, so possession of the deposit preimage is what ties this
-	// credential to that session. It is the same proof handleBearer
-	// demands.
-	session, err := a.sessionStore.GetSession(ctx, payload.SessionID)
+	// An open paid what handleOpen charged it, which a deposit below the
+	// amount caps.
+	if payload.Action == mpp.SessionActionOpen {
+		depositSats, err := strconv.ParseInt(
+			sessReq.DepositAmount, 10, 64,
+		)
+		if err != nil {
+			return "", 0, false
+		}
+		charged, err = openRequestPrice(&sessReq, depositSats)
+		if err != nil {
+			return "", 0, false
+		}
+	}
+
+	// A bearer's session ID rides in the payload, which the challenge HMAC
+	// does not cover, so possession of the deposit preimage is what ties
+	// this credential to that session. It is the same proof handleBearer
+	// and handleOpen demand.
+	session, err := a.sessionStore.GetSession(ctx, sessionID)
 	if err != nil || session.Status != sessionStatusOpen {
 		return "", 0, false
 	}
@@ -1091,7 +1160,7 @@ func (a *MPPSessionAuthenticator) BearerSessionID(ctx context.Context,
 		return "", 0, false
 	}
 
-	return payload.SessionID, charged, true
+	return sessionID, charged, true
 }
 
 // SessionControlAction returns the action of a session credential in the

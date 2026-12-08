@@ -738,12 +738,12 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// An MPP session bearer request was already charged the
-		// challenge's per-unit estimate by the authenticator. Annotate
-		// it so the response modifier can reconcile that estimate
-		// against what the request turns out to cost. If L402 won
-		// authentication, the session authenticator did not make that
-		// initial charge, so there is nothing to reconcile.
+		// An MPP session bearer or open request was already charged
+		// the challenge's per-unit estimate by the authenticator.
+		// Annotate it so the response modifier can reconcile that
+		// estimate against what the request turns out to cost. If
+		// L402 won authentication, the session authenticator did not
+		// make that initial charge, so there is nothing to reconcile.
 		if !l402Verified {
 			r = p.checkSessionMetering(r, target)
 		}
@@ -1291,9 +1291,9 @@ func (p *Proxy) UpdateServices(services []*Service) error {
 			// the response completes.
 			attachUsageObserver(res)
 
-			// For MPP session bearer requests, observe it so the
-			// estimate deducted at request time is reconciled
-			// against what the response actually cost.
+			// For MPP session bearer or open requests, observe it
+			// so the estimate deducted at request time is
+			// reconciled against what the response actually cost.
 			attachSessionObserver(res)
 
 			return nil
