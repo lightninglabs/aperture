@@ -742,7 +742,10 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		// challenge's per-unit estimate by the authenticator. Annotate
 		// it so the response modifier can reconcile that estimate
 		// against what the request turns out to cost.
-		r = p.checkSessionMetering(r, target)
+		r, proceed = p.checkSessionMetering(w, r, target)
+		if !proceed {
+			return
+		}
 
 		// Inject receipt headers into the request context for the
 		// response modifier to pick up.

@@ -282,16 +282,20 @@ The first is where the usage lives. A JSON response carries its usage object
 in the body; an SSE stream carries it in the final data chunk, when the request
 asked for it with `stream_options: {"include_usage": true}`, and some
 upstreams also report running totals on every chunk. OpenAI-style clients leave
-that option out by default, so on a metered service aperture adds it: a JSON
+that option out by default, so aperture adds it on a metered service, and on
+an MPP session bearer request to a dynamic-price service: a JSON
 request body with `"stream": true` that does not set `include_usage` gets
 `include_usage: true` spliced in, with the rest of the body byte for byte as
 sent and `Content-Length` updated to match. Aperture does this before asking
-the price server to authorize, so the price server sizes the body the backend
-receives. A client that sets `include_usage` explicitly, even to `false`, is
-left alone, and so are non-JSON, content-encoded, non-streaming, and unmetered
-requests, and bodies over 4 MiB. Any metered JSON body aperture reads in full
-this way is forwarded with a `Content-Length`, so a chunked upload is sized
-from its real length instead of reserving, and settling at, the whole bundle.
+the price server to authorize a metered request, and before capturing a
+session request for its settlement, so the price server sizes the body the
+backend receives. A client that sets `include_usage` explicitly, even to
+`false`, is left alone, and so are non-JSON, content-encoded and non-streaming
+requests, and bodies over 4 MiB. Any JSON body aperture reads in full this way
+is forwarded with a `Content-Length`, so a chunked upload is sized from its
+real length, which on a metered service keeps it from reserving, and settling
+at, the whole bundle. A session request whose JSON body fails to read at this
+step is answered with 400, and its charge goes back to the session.
 The captured tail is
 parsed accordingly: the extractor walks the `data:` lines, takes the last
 usage-bearing chunk, and falls back to brace-matching a usage object out of a
