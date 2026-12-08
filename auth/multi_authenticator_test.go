@@ -186,6 +186,7 @@ type mockSettlerAuth struct {
 	lookupErr error
 
 	settledFor string
+	chargedFor string
 }
 
 var _ SessionSettler = (*mockSettlerAuth)(nil)
@@ -253,6 +254,26 @@ func TestMultiAuthenticatorPriceFanOut(t *testing.T) {
 	require.Equal(t, ChallengePrices{Charge: 900}, priced.gotPrices)
 }
 
+func (m *mockSettlerAuth) ChargeSessionRequest(_ context.Context,
+	sessionID string, _ int64) error {
+
+	if !m.knows || sessionID != m.sessionID {
+		return ErrSessionBalanceShort
+	}
+	m.chargedFor = sessionID
+
+	return nil
+}
+
+func (m *mockSettlerAuth) SessionChallenge(serviceName string,
+	_ int64) (http.Header, error) {
+
+	header := make(http.Header)
+	header.Set("WWW-Authenticate", "session "+m.sessionID+" "+serviceName)
+
+	return header, nil
+}
+
 // TestMultiAuthenticatorSessionFanOut verifies that the session seam finds the
 // one authenticator holding the balance and ignores the rest.
 func TestMultiAuthenticatorSessionFanOut(t *testing.T) {
@@ -286,6 +307,24 @@ func TestMultiAuthenticatorSessionFanOut(t *testing.T) {
 	require.Error(t, multi.SettleSessionRequest(
 		context.Background(), "nobody", 7, 19,
 	))
+
+	// An extra charge reaches the holder in the same way, and a session
+	// nobody holds is reported as one that cannot cover it.
+	require.NoError(t, multi.ChargeSessionRequest(
+		context.Background(), "session-abc", 5,
+	))
+	require.Equal(t, "session-abc", owner.chargedFor)
+	require.Empty(t, stranger.chargedFor)
+	require.ErrorIs(t, multi.ChargeSessionRequest(
+		context.Background(), "nobody", 5,
+	), ErrSessionBalanceShort)
+
+	// The session challenge comes from the first session authenticator.
+	challenge, err := multi.SessionChallenge("svc", 9)
+	require.NoError(t, err)
+	require.Equal(
+		t, "session other svc", challenge.Get("WWW-Authenticate"),
+	)
 }
 
 // TestMultiAuthenticatorSessionLookupFailure verifies that a credential one
@@ -330,4 +369,9 @@ func TestMultiAuthenticatorNoSettlers(t *testing.T) {
 	require.Error(t, multi.SettleSessionRequest(
 		context.Background(), "session-abc", 7, 19,
 	))
+	require.Error(t, multi.ChargeSessionRequest(
+		context.Background(), "session-abc", 5,
+	))
+	_, err = multi.SessionChallenge("svc", 9)
+	require.Error(t, err)
 }

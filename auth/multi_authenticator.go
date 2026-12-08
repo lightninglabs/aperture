@@ -263,6 +263,51 @@ func (m *MultiAuthenticator) SettleSessionRequest(ctx context.Context,
 	return fmt.Errorf("no authenticator holds session %s", sessionID)
 }
 
+// ChargeSessionRequest hands the deduction to every wrapped authenticator that
+// holds session balances until one makes it. If none does, it returns the
+// last error. That is ErrSessionBalanceShort when the last one either does not
+// hold the session or cannot cover the deduction, and may be another error
+// even if an earlier one was short, which the caller then treats as a failure
+// to charge rather than a reason to ask for a top-up.
+//
+// NOTE: This is part of the SessionSettler interface.
+func (m *MultiAuthenticator) ChargeSessionRequest(ctx context.Context,
+	sessionID string, amountSats int64) error {
+
+	lastErr := fmt.Errorf("no authenticator holds session %s", sessionID)
+	for _, auth := range m.authenticators {
+		settler, ok := auth.(SessionSettler)
+		if !ok {
+			continue
+		}
+
+		err := settler.ChargeSessionRequest(ctx, sessionID, amountSats)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+	}
+
+	return lastErr
+}
+
+// SessionChallenge asks the first wrapped authenticator that holds session
+// balances for a session-only challenge.
+//
+// NOTE: This is part of the SessionSettler interface.
+func (m *MultiAuthenticator) SessionChallenge(serviceName string,
+	unitSats int64) (http.Header, error) {
+
+	for _, auth := range m.authenticators {
+		settler, ok := auth.(SessionSettler)
+		if ok {
+			return settler.SessionChallenge(serviceName, unitSats)
+		}
+	}
+
+	return nil, errors.New("no authenticator holds sessions")
+}
+
 // The proxy reaches the session authenticator's request tracking through the
 // MultiAuthenticator that wraps it.
 var _ SessionRequestTracker = (*MultiAuthenticator)(nil)

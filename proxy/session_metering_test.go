@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -93,6 +94,16 @@ type fakeSessionSettler struct {
 	// authenticator minted fails with, as on a store failure.
 	lookupErr error
 
+	// balance is what ChargeSessionRequest can still deduct, and
+	// chargeErr, if set, is what it fails with instead.
+	balance   int64
+	chargeErr error
+
+	// extraCharges records each extra charge that went through, and
+	// challenges each session challenge asked for, by service and price.
+	extraCharges []int64
+	challenges   []string
+
 	err error
 
 	mu          sync.Mutex
@@ -104,6 +115,7 @@ func newFakeSessionSettler() *fakeSessionSettler {
 		sessionID:   "session-abc",
 		charged:     7,
 		present:     true,
+		balance:     1_000,
 		settlements: make(chan settlement, 1),
 	}
 }
@@ -165,6 +177,43 @@ func (f *fakeSessionSettler) SettleSessionRequest(ctx context.Context,
 	}
 
 	return f.err
+}
+
+func (f *fakeSessionSettler) ChargeSessionRequest(ctx context.Context,
+	_ string, amountSats int64) error {
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if f.chargeErr != nil {
+		return f.chargeErr
+	}
+	if amountSats > f.balance {
+		return auth.ErrSessionBalanceShort
+	}
+	f.balance -= amountSats
+	f.extraCharges = append(f.extraCharges, amountSats)
+
+	return nil
+}
+
+func (f *fakeSessionSettler) SessionChallenge(serviceName string,
+	unitSats int64) (http.Header, error) {
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	challenge := fmt.Sprintf("%s %d", serviceName, unitSats)
+	f.challenges = append(f.challenges, challenge)
+
+	header := make(http.Header)
+	header.Set("WWW-Authenticate", "Payment session "+challenge)
+
+	return header, nil
 }
 
 // acceptingL402Authenticator stands in for an L402 credential that wins

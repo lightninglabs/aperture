@@ -171,8 +171,8 @@ type SessionStore interface {
 		paymentHash lntypes.Hash, addSats int64) (CreditOutcome, error)
 
 	// DeductSessionBalance atomically adds the given amount to the
-	// session's spent counter. Returns an error if the deduction would
-	// exceed the deposit balance.
+	// session's spent counter. It returns ErrSessionBalanceShort if the
+	// session is not open or the deduction would exceed its balance.
 	DeductSessionBalance(ctx context.Context, sessionID string,
 		amount int64) error
 
@@ -235,6 +235,12 @@ type PricedChallenger interface {
 // holds no session bearer credential.
 var ErrNoSessionBearer = errors.New("no session bearer credential")
 
+// ErrSessionBalanceShort is the error a deduction from a session balance
+// returns when the session cannot cover it: it is not found, it is closed, or
+// its balance is too low.
+var ErrSessionBalanceShort = errors.New("session not found, closed, or " +
+	"balance too low")
+
 // SessionSettler is an optional interface an Authenticator implements when it
 // holds prepaid session balances that are drawn down per request.
 //
@@ -270,6 +276,19 @@ type SessionSettler interface {
 	// chargedSats against the actualSats it turned out to cost.
 	SettleSessionRequest(ctx context.Context, sessionID string,
 		chargedSats, actualSats int64) error
+
+	// ChargeSessionRequest deducts amountSats more from the session
+	// balance for a request its credential already charged, atomically and
+	// only if the balance covers it. It returns ErrSessionBalanceShort if
+	// the balance does not.
+	ChargeSessionRequest(ctx context.Context, sessionID string,
+		amountSats int64) error
+
+	// SessionChallenge returns a challenge header holding only a session
+	// challenge that quotes unitSats per request, for a client whose
+	// session cannot cover a request to top up with.
+	SessionChallenge(serviceName string, unitSats int64) (http.Header,
+		error)
 }
 
 // SessionRequestTracker is implemented by a SessionSettler whose close waits

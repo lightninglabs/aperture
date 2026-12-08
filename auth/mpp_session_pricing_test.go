@@ -542,3 +542,61 @@ func TestSessionRefundInFlightIsNotClaimedSuccessful(t *testing.T) {
 	require.Equal(t, mpp.RefundStatusFailed, status)
 	require.NotEqual(t, mpp.RefundStatusSucceeded, status)
 }
+
+// TestSessionChallengeQuotesUnit asserts the top-up challenge the proxy sends a
+// session that cannot cover a request quotes that request's most as the unit,
+// and holds one session challenge only.
+func TestSessionChallengeQuotesUnit(t *testing.T) {
+	t.Parallel()
+
+	auth, _, _, _ := newTestSessionAuth(t)
+
+	header, err := auth.SessionChallenge("svc/v1/chat/completions", 50)
+	require.NoError(t, err)
+	require.Len(t, header.Values("WWW-Authenticate"), 1)
+
+	amount, deposit := decodeSessionChallengeAmounts(t, header)
+	require.EqualValues(t, 50, amount)
+	require.EqualValues(t, 50*auth.depositMultiplier, deposit)
+}
+
+// TestChargeSessionRequest asserts an extra charge comes off the session
+// balance only when the balance covers it, and that a short balance is told
+// apart from other failures.
+func TestChargeSessionRequest(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	auth, store, _, hmacSecret := newTestSessionAuth(t)
+	preimage, paymentHash := testPreimageAndHash(t)
+
+	auth.checker.(*mockInvoiceChecker).settledHashes[paymentHash] = true
+
+	challenge, sessionID := buildSessionChallenge(
+		t, hmacSecret, paymentHash, 300,
+	)
+	open := buildSessionCredential(t, challenge, &mpp.SessionPayload{
+		Action:        mpp.SessionActionOpen,
+		Preimage:      hex.EncodeToString(preimage[:]),
+		ReturnInvoice: testReturnInvoice(t, paymentHash),
+	})
+	require.True(t, auth.Accept(&open, "test-service"))
+
+	session, err := store.GetSession(ctx, sessionID)
+	require.NoError(t, err)
+	balance := session.DepositSats - session.SpentSats
+
+	require.NoError(t, auth.ChargeSessionRequest(ctx, sessionID, 40))
+
+	err = auth.ChargeSessionRequest(ctx, sessionID, balance-40+1)
+	require.ErrorIs(t, err, ErrSessionBalanceShort)
+
+	session, err = store.GetSession(ctx, sessionID)
+	require.NoError(t, err)
+	require.Equal(t, session.DepositSats-balance+40, session.SpentSats)
+
+	// The whole of what is left can be charged.
+	require.NoError(t, auth.ChargeSessionRequest(
+		ctx, sessionID, balance-40,
+	))
+}

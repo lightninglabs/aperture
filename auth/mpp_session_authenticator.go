@@ -1198,16 +1198,12 @@ func (a *MPPSessionAuthenticator) EndSessionRequest(sessionID string) {
 	a.requests.end(sessionID)
 }
 
-// SettleSessionRequest reconciles a request that was charged chargedSats at
-// bearer time against the actualSats its completed response turned out to cost.
+// SettleSessionRequest reconciles a request that was charged chargedSats
+// against the actualSats its completed response turned out to cost.
 //
-// This is the second half of post-hoc reconciliation, which is the accounting
-// model sessions use deliberately. The alternative, reserving a worst case at
-// request time and releasing the remainder, never overspends but makes the
-// buyer's displayed balance lurch downward for the length of every request.
-// Reconciling instead leaves the balance transiently optimistic between the
-// start of a request and the end of its response, and the most that optimism
-// can cost the seller is the difference on a single in-flight request.
+// The proxy charges a metered request the most it can cost before forwarding
+// it, so a settlement only gives back what the request did not use. A
+// settlement above the charge is clamped to the deposit by the store.
 //
 // NOTE: This is part of the SessionSettler interface.
 func (a *MPPSessionAuthenticator) SettleSessionRequest(ctx context.Context,
@@ -1229,6 +1225,41 @@ func (a *MPPSessionAuthenticator) SettleSessionRequest(ctx context.Context,
 		actualSats, spent)
 
 	return nil
+}
+
+// ChargeSessionRequest deducts amountSats more from the session balance for a
+// request its bearer credential already charged, atomically and only if the
+// balance covers it. The proxy calls it when the request costs more than the
+// challenge the credential echoed.
+//
+// NOTE: This is part of the SessionSettler interface.
+func (a *MPPSessionAuthenticator) ChargeSessionRequest(ctx context.Context,
+	sessionID string, amountSats int64) error {
+
+	err := a.sessionStore.DeductSessionBalance(ctx, sessionID, amountSats)
+	if err != nil {
+		return fmt.Errorf("unable to charge session %s %d sats: %w",
+			sessionID, amountSats, err)
+	}
+
+	log.Debugf("MPP Session: Charged session %s %d sats more for a "+
+		"request", sessionID, amountSats)
+
+	return nil
+}
+
+// SessionChallenge returns a challenge header holding only a session challenge
+// that quotes unitSats per request. It is what a client whose session cannot
+// cover a request gets, to top the session up with.
+//
+// NOTE: This is part of the SessionSettler interface.
+func (a *MPPSessionAuthenticator) SessionChallenge(serviceName string,
+	unitSats int64) (http.Header, error) {
+
+	return a.FreshChallengeHeaderWithPrices(serviceName, ChallengePrices{
+		Charge:      unitSats,
+		SessionUnit: unitSats,
+	})
 }
 
 // networkToChainParams converts a network name string to the corresponding
