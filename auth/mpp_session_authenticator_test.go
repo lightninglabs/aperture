@@ -27,6 +27,9 @@ type mockSessionStore struct {
 	// credits records which session each already-credited payment hash
 	// funded, mirroring the unique index the durable store relies on.
 	credits map[lntypes.Hash]string
+
+	// closeErr, if set, fails every close the way a store error would.
+	closeErr error
 }
 
 func newMockSessionStore() *mockSessionStore {
@@ -133,6 +136,11 @@ func (m *mockSessionStore) DeductSessionBalance(_ context.Context,
 	if !ok {
 		return fmt.Errorf("session not found")
 	}
+
+	// The durable store only charges open sessions.
+	if s.Status != sessionStatusOpen {
+		return fmt.Errorf("session already closed")
+	}
 	if amount > s.DepositSats-s.SpentSats {
 		return fmt.Errorf("insufficient balance")
 	}
@@ -195,6 +203,10 @@ func (m *mockSessionStore) CloseSessionAndGetBalance(_ context.Context,
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	if m.closeErr != nil {
+		return 0, m.closeErr
+	}
 
 	s, ok := m.sessions[sessionID]
 	if !ok {
