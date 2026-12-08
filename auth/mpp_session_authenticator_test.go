@@ -140,17 +140,14 @@ func (m *mockSessionStore) DeductSessionBalance(_ context.Context,
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	// The durable store only charges open sessions, and reports any
+	// session it cannot charge the same way.
 	s, ok := m.sessions[sessionID]
-	if !ok {
-		return fmt.Errorf("session not found")
-	}
+	if !ok || s.Status != sessionStatusOpen ||
+		amount > s.DepositSats-s.SpentSats {
 
-	// The durable store only charges open sessions.
-	if s.Status != sessionStatusOpen {
-		return fmt.Errorf("session already closed")
-	}
-	if amount > s.DepositSats-s.SpentSats {
-		return fmt.Errorf("insufficient balance")
+		return fmt.Errorf("session %s: %w", sessionID,
+			ErrSessionBalanceShort)
 	}
 	s.SpentSats += amount
 	s.UpdatedAt = time.Now()
