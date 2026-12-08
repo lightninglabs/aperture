@@ -312,9 +312,11 @@ func TestL402SessionRequestOnFreebieIsNotRefunded(t *testing.T) {
 func TestSessionChargeIsClaimedOnce(t *testing.T) {
 	settler := refundingSettler()
 	p := &Proxy{authenticator: settler}
-	r := p.withSessionCharge(
+	r, recorded := p.withSessionCharge(
+		httptest.NewRecorder(),
 		httptest.NewRequest(http.MethodGet, "/", nil),
 	)
+	require.True(t, recorded)
 
 	returnSessionCharge(r)
 	returnSessionCharge(r)
@@ -336,9 +338,11 @@ func TestSessionChargeIsClaimedOnce(t *testing.T) {
 func TestSessionUpgradeLeavesChargeUnclaimed(t *testing.T) {
 	settler := refundingSettler()
 	p := &Proxy{authenticator: settler}
-	r := p.withSessionCharge(
+	r, recorded := p.withSessionCharge(
+		httptest.NewRecorder(),
 		httptest.NewRequest(http.MethodGet, "/", nil),
 	)
+	require.True(t, recorded)
 
 	info := sessionInfo(newFakeSessionPricer(), settler)
 	info.charge = sessionChargeFrom(r)

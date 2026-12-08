@@ -30,6 +30,10 @@ type mockSessionStore struct {
 
 	// closeErr, if set, fails every close the way a store error would.
 	closeErr error
+
+	// getErr, if set, fails every session read the way a store error
+	// would.
+	getErr error
 }
 
 func newMockSessionStore() *mockSessionStore {
@@ -65,6 +69,10 @@ func (m *mockSessionStore) GetSession(_ context.Context,
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	if m.getErr != nil {
+		return nil, m.getErr
+	}
 
 	s, ok := m.sessions[sessionID]
 	if !ok {

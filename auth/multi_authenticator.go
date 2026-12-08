@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -201,25 +202,32 @@ func (m *MultiAuthenticator) ReceiptHeader(header *http.Header,
 
 // BearerSessionID asks each wrapped authenticator that holds session balances
 // whether the header is a bearer credential it recognizes, and returns the
-// first answer.
+// first answer. If none recognizes it, it returns the last error other than
+// ErrNoSessionBearer, so a credential one of them minted but could not check
+// is not mistaken for no credential at all.
 //
 // NOTE: This is part of the SessionSettler interface.
 func (m *MultiAuthenticator) BearerSessionID(ctx context.Context,
-	header *http.Header) (string, int64, bool) {
+	header *http.Header) (string, int64, error) {
 
+	lastErr := ErrNoSessionBearer
 	for _, auth := range m.authenticators {
 		settler, ok := auth.(SessionSettler)
 		if !ok {
 			continue
 		}
 
-		sessionID, charged, ok := settler.BearerSessionID(ctx, header)
-		if ok {
-			return sessionID, charged, true
+		sessionID, charged, err := settler.BearerSessionID(ctx, header)
+		switch {
+		case err == nil:
+			return sessionID, charged, nil
+
+		case !errors.Is(err, ErrNoSessionBearer):
+			lastErr = err
 		}
 	}
 
-	return "", 0, false
+	return "", 0, lastErr
 }
 
 // SettleSessionRequest hands the reconciliation to every wrapped authenticator

@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"time"
 
@@ -230,6 +231,10 @@ type PricedChallenger interface {
 		prices ChallengePrices) (http.Header, error)
 }
 
+// ErrNoSessionBearer is the error BearerSessionID returns for a header that
+// holds no session bearer credential.
+var ErrNoSessionBearer = errors.New("no session bearer credential")
+
 // SessionSettler is an optional interface an Authenticator implements when it
 // holds prepaid session balances that are drawn down per request.
 //
@@ -244,16 +249,22 @@ type PricedChallenger interface {
 type SessionSettler interface {
 	// BearerSessionID returns the session a bearer credential in the header
 	// draws against, along with the amount that credential's challenge
-	// quoted and that the authenticator has already deducted. It reports
-	// false for a header that is not a bearer credential the implementation
-	// itself would accept.
+	// quoted and that the authenticator has already deducted. It returns
+	// ErrNoSessionBearer for a header that holds no bearer credential the
+	// implementation minted the challenge for.
+	//
+	// Any other error means the header holds such a credential, but it
+	// could not be checked against its session, for example on a store
+	// failure. The authenticator may have charged the request all the
+	// same, so the caller must not serve it: with no record of the charge,
+	// the request could not be settled.
 	//
 	// The implementation must re-verify the credential rather than trust
 	// that authentication already passed. A request can carry credentials
 	// for several schemes at once, and only one of them needs to have been
 	// the one that authenticated it.
 	BearerSessionID(ctx context.Context, header *http.Header) (
-		sessionID string, chargedSats int64, ok bool)
+		sessionID string, chargedSats int64, err error)
 
 	// SettleSessionRequest reconciles a request that was charged
 	// chargedSats against the actualSats it turned out to cost.

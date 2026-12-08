@@ -1086,11 +1086,11 @@ func (a *MPPSessionAuthenticator) verifyReceiptCredential(cred *mpp.Credential,
 //
 // NOTE: This is part of the SessionSettler interface.
 func (a *MPPSessionAuthenticator) BearerSessionID(ctx context.Context,
-	header *http.Header) (string, int64, bool) {
+	header *http.Header) (string, int64, error) {
 
 	payload, charged, ok := a.parseBearer(header)
 	if !ok {
-		return "", 0, false
+		return "", 0, ErrNoSessionBearer
 	}
 
 	// The session ID rides in the payload, which the challenge HMAC does
@@ -1098,16 +1098,22 @@ func (a *MPPSessionAuthenticator) BearerSessionID(ctx context.Context,
 	// credential to that session. It is the same proof handleBearer
 	// demands.
 	session, err := a.sessionStore.GetSession(ctx, payload.SessionID)
-	if err != nil || session.Status != sessionStatusOpen {
-		return "", 0, false
+	if err != nil {
+		return "", 0, fmt.Errorf("unable to look up session %s: %w",
+			payload.SessionID, err)
+	}
+	if session.Status != sessionStatusOpen {
+		return "", 0, fmt.Errorf("session %s is %s", payload.SessionID,
+			session.Status)
 	}
 
 	preimage, err := lntypes.MakePreimageFromStr(payload.Preimage)
 	if err != nil || !preimage.Matches(session.PaymentHash) {
-		return "", 0, false
+		return "", 0, fmt.Errorf("bearer preimage does not match "+
+			"session %s", payload.SessionID)
 	}
 
-	return payload.SessionID, charged, true
+	return payload.SessionID, charged, nil
 }
 
 // parseBearer parses a bearer credential this server minted the challenge for,

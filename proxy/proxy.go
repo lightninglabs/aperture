@@ -709,7 +709,11 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		// if it is refused below or the backend never answers. If L402
 		// won authentication, there was no session charge.
 		if !l402Verified {
-			r = p.withSessionCharge(r)
+			var recorded bool
+			r, recorded = p.withSessionCharge(w, r)
+			if !recorded {
+				return
+			}
 			defer releaseSessionCharge(r)
 		}
 
@@ -801,7 +805,11 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			// L402 is what verified.
 			r = p.injectReceiptContext(r, resourceName)
 			if !l402Verified {
-				r = p.withSessionCharge(r)
+				var recorded bool
+				r, recorded = p.withSessionCharge(w, r)
+				if !recorded {
+					return
+				}
 				defer releaseSessionCharge(r)
 			}
 

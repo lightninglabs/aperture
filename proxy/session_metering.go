@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"sync"
@@ -82,13 +83,20 @@ func sessionChargeFrom(r *http.Request) *sessionCharge {
 // if a session credential is what it accepted, so the charge can be reconciled
 // against the response or given back if the request is never served.
 //
+// It reports false, having answered the request, if the request holds a
+// session credential whose charge cannot be looked up. The authenticator may
+// have charged it, and a request served with no record of its charge would
+// never be settled, which leaves it at whatever its challenge quoted.
+//
 // Only call it for a request the authenticator charged: one that L402 did not
 // authenticate, on a path where payment actions run. The handler holds the
 // charge from here on, and must call releaseSessionCharge when it is done.
-func (p *Proxy) withSessionCharge(r *http.Request) *http.Request {
+func (p *Proxy) withSessionCharge(w http.ResponseWriter,
+	r *http.Request) (*http.Request, bool) {
+
 	settler, ok := p.sessionSettler()
 	if !ok {
-		return r
+		return r, true
 	}
 
 	// The authenticator has made the charge already, so look it up even if
@@ -96,12 +104,23 @@ func (p *Proxy) withSessionCharge(r *http.Request) *http.Request {
 	ctx, cancel := context.WithTimeout(
 		context.WithoutCancel(r.Context()), reportTimeout,
 	)
-	sessionID, chargedSats, ok := settler.BearerSessionID(ctx, &r.Header)
+	sessionID, chargedSats, err := settler.BearerSessionID(ctx, &r.Header)
 	cancel()
-	if !ok {
+	switch {
+	case errors.Is(err, auth.ErrNoSessionBearer):
+		return r, true
+
+	case err != nil:
 		endUnrecordedRequest(settler, &r.Header)
 
-		return r
+		log.Errorf("Refusing a session request whose charge cannot "+
+			"be looked up: %v", err)
+		sendDirectResponseCode(
+			w, r, http.StatusServiceUnavailable, codes.Unavailable,
+			"session accounting unavailable",
+		)
+
+		return r, false
 	}
 
 	charge := &sessionCharge{
@@ -134,13 +153,13 @@ func (p *Proxy) withSessionCharge(r *http.Request) *http.Request {
 	}
 	ctx = context.WithValue(ctx, sessionChargeContextKey{}, charge)
 
-	return r.WithContext(ctx)
+	return r.WithContext(ctx), true
 }
 
 // endUnrecordedRequest reports a request done whose charge could not be looked
-// up. The authenticator counted an accepted bearer against its session even if
-// the lookup then failed, for example on a store error, and a close of the
-// session would wait for it.
+// up, and which is refused for it. The authenticator counted the accepted
+// bearer against its session even so, and a close of the session would wait
+// for it.
 func endUnrecordedRequest(settler auth.SessionSettler, header *http.Header) {
 	tracker, ok := settler.(auth.SessionRequestTracker)
 	if !ok {
