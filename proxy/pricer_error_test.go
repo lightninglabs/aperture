@@ -68,7 +68,7 @@ func newChatRequest(model string) *http.Request {
 		strings.NewReader(body),
 	)
 	r.Header.Set("Content-Type", "application/json")
-	r.RemoteAddr = "192.0.2.1:1234"
+	r.RemoteAddr = testRemoteAddr
 
 	return r
 }

@@ -53,7 +53,7 @@ func TestConnectionHeadersRemovedFirst(t *testing.T) {
 
 	serve := func(path string, header http.Header) int {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
-		req.RemoteAddr = "192.0.2.1:1234"
+		req.RemoteAddr = testRemoteAddr
 		req.Header = header
 
 		rec := httptest.NewRecorder()
