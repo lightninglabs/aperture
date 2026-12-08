@@ -633,6 +633,10 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 				"retry after %v", key, retryAfter)
 			addCorsHeaders(w.Header())
 			sendRateLimitResponse(w, r, retryAfter)
+
+			// A session request is charged when its credential is
+			// accepted, so one refused here gets the charge back.
+			returnSessionCharge(r)
 		}
 
 		return allowed
@@ -700,6 +704,14 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		// The session authenticator charged a session credential when
+		// it accepted it. Record the charge, so the request gets it back
+		// if it is refused below or the backend never answers. If L402
+		// won authentication, there was no session charge.
+		if !l402Verified {
+			r = p.withSessionCharge(r)
+		}
+
 		// User is authenticated, apply rate limit with the L402 token
 		// ID if an L402 is what verified, and by IP otherwise.
 		// This runs before the metered check on purpose: that check
@@ -724,12 +736,8 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		// An MPP session bearer request was already charged the
 		// challenge's per-unit estimate by the authenticator. Annotate
 		// it so the response modifier can reconcile that estimate
-		// against what the request turns out to cost. If L402 won
-		// authentication, the session authenticator did not make that
-		// initial charge, so there is nothing to reconcile.
-		if !l402Verified {
-			r = p.checkSessionMetering(r, target)
-		}
+		// against what the request turns out to cost.
+		r = p.checkSessionMetering(r, target)
 
 		// Inject receipt headers into the request context for the
 		// response modifier to pick up.
@@ -791,6 +799,9 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			// headers and apply rate limit by L402 token, if an
 			// L402 is what verified.
 			r = p.injectReceiptContext(r, resourceName)
+			if !l402Verified {
+				r = p.withSessionCharge(r)
+			}
 
 			if !checkRateLimit(l402Verified) {
 				return
@@ -1163,6 +1174,13 @@ func (p *Proxy) cutOffByWriteTimeout(r *http.Request) bool {
 		return false
 	}
 
+	// Only a server with a write timeout cuts a request off. The Tor
+	// server shares this proxy but has none.
+	server, _ := r.Context().Value(http.ServerContextKey).(*http.Server)
+	if server == nil || server.WriteTimeout <= 0 {
+		return false
+	}
+
 	proxied, ok := r.Context().Value(
 		proxiedRequestContextKey{},
 	).(proxiedRequest)
@@ -1292,6 +1310,15 @@ func (p *Proxy) UpdateServices(services []*Service) error {
 				releaseReservation(
 					info, http.StatusBadGateway,
 				)
+			}
+
+			// A session request was charged when its credential was
+			// accepted. It gets the charge back if the backend failed
+			// or was too slow to answer, but not if the client hung
+			// up: the backend may have done the work by then, and no
+			// other payment is given back on a hang-up either.
+			if !requestCanceled(r, err) || p.cutOffByWriteTimeout(r) {
+				returnSessionCharge(r)
 			}
 
 			w.WriteHeader(http.StatusBadGateway)

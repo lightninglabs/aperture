@@ -116,19 +116,28 @@ func (f *fakeSessionSettler) FreshChallengeHeader(_ string,
 	return make(http.Header), nil
 }
 
-func (f *fakeSessionSettler) BearerSessionID(_ context.Context,
+func (f *fakeSessionSettler) BearerSessionID(ctx context.Context,
 	_ *http.Header) (string, int64, bool) {
 
 	f.checks++
-	if !f.present {
+
+	// The real lookup reads the session store, which fails on a canceled
+	// context.
+	if !f.present || ctx.Err() != nil {
 		return "", 0, false
 	}
 
 	return f.sessionID, f.charged, true
 }
 
-func (f *fakeSessionSettler) SettleSessionRequest(_ context.Context,
+func (f *fakeSessionSettler) SettleSessionRequest(ctx context.Context,
 	sessionID string, chargedSats, actualSats int64) error {
+
+	// The real settlement writes to the session store, which fails on a
+	// canceled context.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -261,7 +270,7 @@ func TestCheckSessionMeteringAnnotates(t *testing.T) {
 	)
 	r.Header.Set("Accept-Encoding", "gzip")
 
-	annotated := p.checkSessionMetering(r, target)
+	annotated := p.checkSessionMetering(p.withSessionCharge(r), target)
 
 	info, ok := annotated.Context().Value(
 		sessionMeteringContextKey{},
@@ -350,7 +359,9 @@ func TestCheckSessionMeteringSkips(t *testing.T) {
 			)
 			r.Header.Set("Accept-Encoding", "gzip")
 
-			annotated := p.checkSessionMetering(r, target)
+			annotated := p.checkSessionMetering(
+				p.withSessionCharge(r), target,
+			)
 
 			_, ok := annotated.Context().Value(
 				sessionMeteringContextKey{},

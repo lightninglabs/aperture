@@ -244,6 +244,13 @@ is consulted twice per request rather than asked to keep state:
   the reported usage, and aperture reconciles the estimate against it, so the
   session ends up debited for what was actually served.
 
+A request that is charged but never served gets the estimate back: one the
+rate limiter refuses after the session authenticator charged it, and one
+aperture answers with 502 because the backend failed or did not answer within
+the write timeout. A client that hangs up before the response keeps the charge,
+as it would with any other payment, since the backend may already have done the
+work.
+
 When the tail has no parseable usage, the session settles at the estimate
 rather than at zero. That conservative fallback predates the streaming work
 and is the model the bundle path now follows for an abandoned or completed
