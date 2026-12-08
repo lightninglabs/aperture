@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -127,8 +128,14 @@ func (f *fakeSessionSettler) BearerSessionID(_ context.Context,
 	return f.sessionID, f.charged, true
 }
 
-func (f *fakeSessionSettler) SettleSessionRequest(_ context.Context,
+func (f *fakeSessionSettler) SettleSessionRequest(ctx context.Context,
 	sessionID string, chargedSats, actualSats int64) error {
+
+	// The session store runs every write in a transaction, which a
+	// canceled context cannot begin.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -261,7 +268,10 @@ func TestCheckSessionMeteringAnnotates(t *testing.T) {
 	)
 	r.Header.Set("Accept-Encoding", "gzip")
 
-	annotated := p.checkSessionMetering(r, target)
+	annotated, proceed := p.checkSessionMetering(
+		httptest.NewRecorder(), r, target,
+	)
+	require.True(t, proceed)
 
 	info, ok := annotated.Context().Value(
 		sessionMeteringContextKey{},
@@ -282,6 +292,139 @@ func TestCheckSessionMeteringAnnotates(t *testing.T) {
 	body, err := io.ReadAll(annotated.Body)
 	require.NoError(t, err)
 	require.Equal(t, `{"model":"gpt-test"}`, string(body))
+}
+
+// TestCheckSessionMeteringRequestsStreamUsage asserts a streaming bearer request
+// asks the upstream to end the stream with its usage, as the L402 metered path
+// does. OpenAI-compatible clients leave that out by default, and a stream
+// without usage settles at the estimate whatever it cost.
+func TestCheckSessionMeteringRequestsStreamUsage(t *testing.T) {
+	t.Parallel()
+
+	p := &Proxy{authenticator: newFakeSessionSettler()}
+	target := newSessionService(newFakeSessionPricer())
+
+	r := httptest.NewRequest(
+		http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"gpt-test","stream":true}`),
+	)
+	r.Header.Set("Content-Type", "application/json")
+
+	annotated, proceed := p.checkSessionMetering(
+		httptest.NewRecorder(), r, target,
+	)
+	require.True(t, proceed)
+
+	const want = `{"model":"gpt-test","stream":true,` +
+		`"stream_options":{"include_usage":true}}`
+
+	body, err := io.ReadAll(annotated.Body)
+	require.NoError(t, err)
+	require.JSONEq(t, want, string(body))
+	require.EqualValues(t, len(body), annotated.ContentLength)
+
+	// The settlement prices the request the backend received.
+	info, ok := annotated.Context().Value(
+		sessionMeteringContextKey{},
+	).(*sessionMeteringInfo)
+	require.True(t, ok)
+	require.Contains(t, info.requestText, `"include_usage":true`)
+}
+
+// failingBody is a request body whose read fails.
+type failingBody struct{}
+
+func (failingBody) Read([]byte) (int, error) {
+	return 0, errors.New("connection reset")
+}
+
+// TestCheckSessionMeteringUnreadableBody asserts a bearer request whose body
+// cannot be read is refused with 400 and gets its charge back, since the
+// backend never serves it, even after the client has gone away.
+func TestCheckSessionMeteringUnreadableBody(t *testing.T) {
+	t.Parallel()
+
+	settler := newFakeSessionSettler()
+	p := &Proxy{authenticator: settler}
+	target := newSessionService(newFakeSessionPricer())
+
+	r := httptest.NewRequest(
+		http.MethodPost, "/v1/chat/completions", io.NopCloser(
+			failingBody{},
+		),
+	)
+	r.Header.Set("Content-Type", "application/json")
+
+	// A body usually fails to read because the client went away, and the
+	// server has canceled the request context by then.
+	ctx, cancel := context.WithCancel(r.Context())
+	cancel()
+	r = r.WithContext(ctx)
+
+	w := httptest.NewRecorder()
+	_, proceed := p.checkSessionMetering(w, r, target)
+	require.False(t, proceed)
+	require.Equal(t, http.StatusBadRequest, w.Code)
+
+	select {
+	case got := <-settler.settlements:
+		require.Equal(t, settlement{
+			sessionID: settler.sessionID,
+			charged:   settler.charged,
+			actual:    0,
+		}, got)
+
+	default:
+		t.Fatal("charge was not returned")
+	}
+}
+
+// failOnceBody is a request body whose first read fails and which then reads
+// as empty, so a request forwarded after the failure would still reach the
+// backend.
+type failOnceBody struct {
+	failed bool
+}
+
+func (b *failOnceBody) Read([]byte) (int, error) {
+	if b.failed {
+		return 0, io.EOF
+	}
+	b.failed = true
+
+	return 0, errors.New("connection reset")
+}
+
+// TestUnreadableSessionBodyIsNotForwarded asserts a session request refused for
+// an unreadable body never reaches the backend after its charge is returned.
+func TestUnreadableSessionBodyIsNotForwarded(t *testing.T) {
+	// Room for a second settlement, so a refund made twice shows.
+	settler := newFakeSessionSettler()
+	settler.settlements = make(chan settlement, 2)
+	target := &Service{
+		Auth:       "on",
+		AuthScheme: auth.AuthSchemeMPP,
+	}
+	p, received := newPublicAuthProxy(t, target, settler)
+	target.DynamicPrice.Enabled = true
+	target.pricer = newFakeSessionPricer()
+
+	req := httptest.NewRequest(
+		http.MethodPost, "http://proxy/v1/chat/completions",
+		io.NopCloser(&failOnceBody{}),
+	)
+	req.Header.Set("Content-Type", "application/json")
+
+	w := httptest.NewRecorder()
+	p.ServeHTTP(w, req)
+	require.Equal(t, http.StatusBadRequest, w.Code)
+
+	select {
+	case <-received:
+		t.Fatal("refused request reached the backend")
+	default:
+	}
+	require.Len(t, settler.settlements, 1)
 }
 
 // TestL402AuthenticationSkipsSessionMetering verifies that an attached MPP
@@ -345,23 +488,33 @@ func TestCheckSessionMeteringSkips(t *testing.T) {
 			target := newSessionService(newFakeSessionPricer())
 			tc.setup(p, target, settler)
 
+			const streaming = `{"model":"m","stream":true}`
 			r := httptest.NewRequest(
-				http.MethodPost, "/v1/chat/completions", nil,
+				http.MethodPost, "/v1/chat/completions",
+				strings.NewReader(streaming),
 			)
+			r.Header.Set("Content-Type", "application/json")
 			r.Header.Set("Accept-Encoding", "gzip")
 
-			annotated := p.checkSessionMetering(r, target)
+			annotated, proceed := p.checkSessionMetering(
+				httptest.NewRecorder(), r, target,
+			)
+			require.True(t, proceed)
 
 			_, ok := annotated.Context().Value(
 				sessionMeteringContextKey{},
 			).(*sessionMeteringInfo)
 			require.False(t, ok)
 
-			// An untouched request keeps its encoding preference.
+			// An untouched request keeps its encoding preference
+			// and its body.
 			require.Equal(
 				t, "gzip",
 				annotated.Header.Get("Accept-Encoding"),
 			)
+			body, err := io.ReadAll(annotated.Body)
+			require.NoError(t, err)
+			require.Equal(t, streaming, string(body))
 		})
 	}
 }
