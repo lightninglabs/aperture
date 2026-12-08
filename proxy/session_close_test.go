@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"testing"
 	"time"
@@ -171,17 +172,27 @@ func TestSessionCloseStopsRequest(t *testing.T) {
 	require.Empty(t, settler.settlements)
 }
 
-// TestUnrecordedSessionRequestEnds checks that a request the authenticator
-// accepted, but whose charge cannot be looked up, is reported done at once, so
-// a close of its session does not wait for it.
-func TestUnrecordedSessionRequestEnds(t *testing.T) {
-	settler := newTrackingSettler()
-	settler.present = false
-	service := &Service{Auth: "on"}
-	p, received := newPublicAuthProxy(t, service, settler)
+// TestUnrecordedSessionRequestIsRefused checks that a request the
+// authenticator accepted, but whose charge cannot be looked up, is refused
+// before it reaches the backend, and is reported done at once so a close of
+// its session does not wait for it. Served, it would never be settled.
+func TestUnrecordedSessionRequestIsRefused(t *testing.T) {
+	for _, authLevel := range []auth.Level{"on", refundTestFreebie} {
+		t.Run(string(authLevel), func(t *testing.T) {
+			settler := newTrackingSettler()
+			settler.lookupErr = errors.New("session store down")
+			service := &Service{Auth: authLevel}
+			p, received := newPublicAuthProxy(t, service, settler)
 
-	response := servePublicAuthRequest(p, "/", "192.0.2.1", nil)
-	require.Equal(t, http.StatusNoContent, response.Code)
-	<-received
-	requireEndedOnce(t, settler)
+			response := servePublicAuthRequest(
+				p, "/", "192.0.2.1", nil,
+			)
+			require.Equal(
+				t, http.StatusServiceUnavailable, response.Code,
+			)
+			requireEndedOnce(t, settler)
+			require.Empty(t, received)
+			require.Empty(t, settler.settlements)
+		})
+	}
 }

@@ -251,6 +251,12 @@ the write timeout. A client that hangs up before the response keeps the charge,
 as it would with any other payment, since the backend may already have done the
 work.
 
+If aperture cannot look up the charge of a bearer request it accepted, for
+example because the database is unavailable, it answers 503 and does not
+forward the request, since a request served with no record of its charge could
+never be settled. The charge is not given back then, as that needs the same
+database.
+
 A close waits for the session's requests in flight before it works out the
 refund, since a settlement that lands after the close would not count. It ends
 those requests, refuses new ones, and waits up to 5 seconds for their
