@@ -37,6 +37,10 @@ func NewLndPaymentSender(client PaymentClient) *LndPaymentSender {
 func (s *LndPaymentSender) SendPayment(ctx context.Context, invoice string,
 	amtSats int64) (string, error) {
 
+	if err := checkAmount(amtSats); err != nil {
+		return "", err
+	}
+
 	stream, err := s.client.SendPaymentV2(ctx, &routerrpc.SendPaymentRequest{
 		PaymentRequest: invoice,
 		Amt:            amtSats,

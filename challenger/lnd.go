@@ -1013,6 +1013,10 @@ func (l *LndChallenger) Stop() {
 func (l *LndChallenger) NewChallenge(price int64) (string, lntypes.Hash,
 	error) {
 
+	if err := checkAmount(price); err != nil {
+		return "", lntypes.ZeroHash, err
+	}
+
 	// Obtain a new invoice from lnd first. We need to know the payment hash
 	// so we can add it as a caveat to the macaroon.
 	invoice, err := l.genInvoiceReq(price)
