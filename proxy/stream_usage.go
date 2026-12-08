@@ -15,11 +15,12 @@ import (
 // then ends without usage settles at the pricer's estimate.
 const maxStreamUsageBodyBytes = 4 << 20
 
-// requestStreamUsage makes a metered streaming request ask the upstream for a
-// final usage chunk, by setting stream_options.include_usage to true in an
-// OpenAI-style JSON body with "stream": true that does not set it. Without that
-// chunk the stream carries no usage, and the pricer can only settle it at an
-// estimate, which overcharges a short generation and undercharges a long one.
+// requestStreamUsage makes a metered or MPP session streaming request ask the
+// upstream for a final usage chunk, by setting stream_options.include_usage to
+// true in an OpenAI-style JSON body with "stream": true that does not set it.
+// Without that chunk the stream has no usage, and the pricer can only settle it
+// at an estimate, which overcharges a short generation and undercharges a long
+// one.
 //
 // The edit is a byte splice, so the rest of the body, key order included, is
 // forwarded exactly as the client sent it. An include_usage the client set
