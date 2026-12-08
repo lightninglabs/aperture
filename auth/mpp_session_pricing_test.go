@@ -351,9 +351,9 @@ func TestSettleSessionRequest(t *testing.T) {
 
 // TestSettleSessionRequestOverdraw asserts that a request costing more than the
 // session had left settles to the whole balance rather than failing or going
-// negative. This is the bounded loss post-hoc reconciliation accepts on
-// purpose: the service has already been rendered, so the seller absorbs the
-// difference on at most one in-flight request.
+// negative. The proxy charges a request the most its quote can bound before
+// serving it, so this is only reached by a cost the quote could not see, and
+// the seller absorbs what the deposit cannot cover.
 func TestSettleSessionRequestOverdraw(t *testing.T) {
 	t.Parallel()
 

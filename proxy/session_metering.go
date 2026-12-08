@@ -3,12 +3,14 @@ package proxy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"sync"
 	"sync/atomic"
 
 	"github.com/lightninglabs/aperture/auth"
+	"github.com/lightninglabs/aperture/mpp"
 	"github.com/lightninglabs/aperture/pricer"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -220,9 +222,10 @@ type sessionMeteringInfo struct {
 	// sessionID is the session the request drew against.
 	sessionID string
 
-	// chargedSats is the amount the authenticator already deducted from the
-	// session balance when it accepted the bearer credential. It is the
-	// estimate the settlement reconciles against.
+	// chargedSats is the amount already deducted from the session balance
+	// for the request: the challenge amount the authenticator deducted, or
+	// the request's quote if the proxy charged more. It is what the
+	// settlement reconciles against.
 	chargedSats int64
 
 	// serviceName is the name of the aperture service.
@@ -250,6 +253,10 @@ type sessionMeteringInfo struct {
 	// the response at. A session books no model the way an L402 bundle
 	// does, so this is the only place that information survives.
 	requestText string
+
+	// fields are the pricing fields read from the whole request body, or
+	// nil if the body is not a JSON object or is a form.
+	fields *pricer.RequestFields
 }
 
 // sessionPricer returns the service's pricer as a SessionPricer if the service
@@ -320,22 +327,19 @@ func quoteSessionPrices(r *http.Request, target *Service,
 	return prices
 }
 
-// checkSessionMetering annotates a request authenticated by an MPP session
-// bearer credential so the response modifier can reconcile what it was charged
-// against what it turns out to cost, and reports whether the request may go on
-// to the backend. It works from the charge withSessionCharge recorded, so a
-// request without one, such as one L402 authenticated, is left as it was.
+// checkSessionMetering prices an MPP session bearer request at the most it can
+// cost, charges the session the rest of that before the request goes on, and
+// annotates the request so the response modifier can settle it down to what it
+// did cost. It works from the charge withSessionCharge recorded, so a request
+// without one, such as one L402 authenticated, is left as it was.
 //
-// Admitting the request is not its job. The authenticator already did that
-// when it accepted the credential: it verified the preimage and deducted the
-// challenge's per-unit amount from the balance, refusing the request outright
-// if the balance could not cover it. What is left is the second half of
-// post-hoc reconciliation, and asking a streaming upstream to report its usage
-// so there is something to reconcile. Only a JSON body that cannot be read
-// while asking for the usage stops the request here, and it gets its charge
-// back, since nothing was served.
+// The authenticator charged the amount of the challenge the credential echoed,
+// which is not a price for this request, so the request is quoted here.
+//
+// It reports whether the request may go on to the backend. A request it stops
+// gets its charge back, since nothing was served.
 func (p *Proxy) checkSessionMetering(w http.ResponseWriter, r *http.Request,
-	target *Service) (*http.Request, bool) {
+	target *Service, resourceName string) (*http.Request, bool) {
 
 	sp, ok := target.sessionPricer()
 	if !ok {
@@ -346,48 +350,86 @@ func (p *Proxy) checkSessionMetering(w http.ResponseWriter, r *http.Request,
 	if charge == nil {
 		return r, true
 	}
-	sessionID, chargedSats := charge.sessionID, charge.chargedSats
+	sessionID := charge.sessionID
 
-	// A streaming request only reports its usage at the end of the stream
-	// when it asks for it, which OpenAI-compatible clients do not do by
-	// default. Without the usage the request settles at the estimate,
-	// whatever it actually cost, so ask for it here as the L402 metered
-	// path does.
-	if err := requestStreamUsage(r); err != nil {
-		log.Errorf("Error preparing session %s request: %v", sessionID,
-			err)
-
-		// A body usually fails to read because the client went away.
-		// Nothing was served, so the charge goes back.
+	refuse := func(statusCode int, grpcCode codes.Code, errInfo string) {
 		returnSessionCharge(r)
-		sendDirectResponse(
-			w, r, http.StatusBadRequest,
+		sendDirectResponseCode(w, r, statusCode, grpcCode, errInfo)
+	}
+
+	// The pricer only gets a prefix of the body, so read the fields the
+	// cost depends on from the whole body here. This also asks a streaming
+	// upstream to end with its usage, which OpenAI-compatible clients do
+	// not do by default, so there is usage to settle against.
+	fields, err := readSessionBody(r)
+	switch {
+	case errors.Is(err, errSessionBodyEncoded):
+		w.Header().Set("Accept-Encoding", "identity")
+		refuse(
+			http.StatusUnsupportedMediaType, codes.InvalidArgument,
+			"content-encoded request body cannot be priced",
+		)
+
+		return r, false
+
+	case errors.Is(err, errSessionBodyTooLarge):
+		refuse(
+			http.StatusRequestEntityTooLarge, codes.ResourceExhausted,
+			"request body too large",
+		)
+
+		return r, false
+
+	case errors.Is(err, errSessionBodyInvalid):
+		refuse(http.StatusBadRequest, codes.InvalidArgument, err.Error())
+
+		return r, false
+
+	case err != nil:
+		// A body usually fails to read because the client went away.
+		log.Errorf("Error reading session %s request body: %v",
+			sessionID, err)
+		refuse(
+			http.StatusBadRequest, codes.InvalidArgument,
 			"failure reading request body",
 		)
 
 		return r, false
 	}
 
+	maxSats, err := quoteSessionRequest(r, target, sp, sessionID, fields)
+	if err != nil {
+		log.Errorf("Unable to price session %s request: %v", sessionID,
+			err)
+		returnSessionCharge(r)
+		sendPricerError(w, r, err, "unable to price request")
+
+		return r, false
+	}
+
+	if !p.chargeSessionRequest(w, r, charge, resourceName, maxSats) {
+		return r, false
+	}
+
 	// Serializing the request also buffers and restores its body, so this
 	// has to happen before the request is handed to the backend. A failure
-	// here is not fatal: the settlement simply falls back to the estimate,
-	// which is what the buyer was quoted anyway.
+	// here is not fatal: the settlement falls back to the charge.
 	requestText, err := pricer.SerializeRequest(r)
 	if err != nil {
 		log.Errorf("Unable to serialize session %s request for "+
-			"settlement, it will settle at its %d sat estimate: %v",
-			sessionID, chargedSats, err)
+			"settlement, it will settle at its %d sat charge: %v",
+			sessionID, charge.chargedSats, err)
 	}
 
 	// Strip the client's Accept-Encoding for the same reason the L402
 	// metered path does: a gzip response body would leave the captured tail
 	// unparseable, the request would never settle, and the session would be
-	// billed the estimate forever regardless of what it actually consumed.
+	// billed the charge regardless of what it actually consumed.
 	r.Header.Del("Accept-Encoding")
 
 	info := &sessionMeteringInfo{
 		sessionID:   sessionID,
-		chargedSats: chargedSats,
+		chargedSats: charge.chargedSats,
 		serviceName: target.Name,
 		path:        r.URL.Path,
 		pricer:      sp,
@@ -395,11 +437,130 @@ func (p *Proxy) checkSessionMetering(w http.ResponseWriter, r *http.Request,
 		charge:      charge,
 		tailBytes:   target.usageTailBytes(),
 		requestText: requestText,
+		fields:      fields,
 	}
 
 	ctx := context.WithValue(r.Context(), sessionMeteringContextKey{}, info)
 
 	return r.WithContext(ctx), true
+}
+
+// quoteSessionRequest asks the pricer the most a session request can cost. A
+// pricer without the session RPCs is asked its price for the request instead,
+// which is what it charges for that request as a one-shot purchase.
+func quoteSessionRequest(r *http.Request, target *Service,
+	sp pricer.SessionPricer, sessionID string,
+	fields *pricer.RequestFields) (int64, error) {
+
+	ctx, cancel := context.WithTimeout(r.Context(), sessionQuoteTimeout)
+	defer cancel()
+
+	var price int64
+	quote, err := sp.QuoteSession(ctx, r, sessionID, target.Name, fields)
+	switch {
+	case status.Code(err) == codes.Unimplemented:
+		price, err = target.pricer.GetPrice(ctx, r)
+		if err != nil {
+			return 0, err
+		}
+
+	case err != nil:
+		return 0, err
+
+	default:
+		price = quote.UnitPriceSats
+	}
+
+	if price < 0 {
+		return 0, fmt.Errorf("pricer quoted a negative price of %d "+
+			"sats", price)
+	}
+
+	return price, nil
+}
+
+// chargeSessionRequest charges the session whatever the most a request can
+// cost exceeds what its credential already charged, and reports whether the
+// request may go on. A session that cannot cover it gets its charge back and a
+// 402 with a fresh session challenge to top up with. A request its credential
+// charged more than it can cost keeps that charge, which its settlement then
+// lowers.
+func (p *Proxy) chargeSessionRequest(w http.ResponseWriter, r *http.Request,
+	charge *sessionCharge, resourceName string, maxSats int64) bool {
+
+	extra := maxSats - charge.chargedSats
+	if extra <= 0 {
+		return true
+	}
+
+	// A charge that went through on a request the client then dropped
+	// would otherwise be reported as failed, and never be given back.
+	ctx, cancel := context.WithTimeout(
+		context.WithoutCancel(r.Context()), reportTimeout,
+	)
+	err := charge.settler.ChargeSessionRequest(ctx, charge.sessionID, extra)
+	cancel()
+	switch {
+	case err == nil:
+		charge.chargedSats = maxSats
+
+		return true
+
+	case errors.Is(err, auth.ErrSessionBalanceShort):
+		log.Debugf("Session %s cannot cover a request costing up to %d "+
+			"sats: %v", charge.sessionID, maxSats, err)
+		returnSessionCharge(r)
+		p.sessionTopUpRequired(w, r, charge.settler, resourceName, maxSats)
+
+		return false
+
+	default:
+		log.Errorf("Unable to charge session %s for a request costing "+
+			"up to %d sats: %v", charge.sessionID, maxSats, err)
+		returnSessionCharge(r)
+		sendDirectResponseCode(
+			w, r, http.StatusServiceUnavailable, codes.Unavailable,
+			"session accounting unavailable",
+		)
+
+		return false
+	}
+}
+
+// sessionTopUpRequired answers a session request the session balance cannot
+// cover with a 402 that holds only a fresh session challenge, quoting what the
+// request costs at most, for the client to top the session up with.
+//
+// It deliberately does not go through handlePaymentRequired. That quotes every
+// intent at one price, and a session quote is the price of one request, not of
+// the one-shot purchase the other intents sell.
+func (p *Proxy) sessionTopUpRequired(w http.ResponseWriter, r *http.Request,
+	settler auth.SessionSettler, resourceName string, unitSats int64) {
+
+	if !p.allowChallenge(w, r) {
+		return
+	}
+
+	header, err := settler.SessionChallenge(resourceName, unitSats)
+	if err != nil {
+		log.Errorf("Error creating session challenge header: %v", err)
+		sendDirectResponse(
+			w, r, http.StatusInternalServerError,
+			"challenge failure",
+		)
+
+		return
+	}
+
+	addCorsHeaders(header)
+	header.Set("Cache-Control", "no-store")
+	for name, value := range header {
+		w.Header()[name] = append([]string(nil), value...)
+	}
+
+	w.Header().Set("Content-Type", mpp.ProblemContentType)
+	w.WriteHeader(http.StatusPaymentRequired)
+	w.Write(mpp.InsufficientBalanceProblem()) //nolint:errcheck
 }
 
 // attachSessionObserver wraps the response body of a bearer request so its true
@@ -418,7 +579,7 @@ func attachSessionObserver(res *http.Response) {
 	}
 
 	// A hijacked protocol upgrade never flows through the body copy, so
-	// there is nothing to cost. The estimate already deducted stands, which
+	// there is nothing to cost. The charge already deducted stands, which
 	// is the right outcome for a request whose usage aperture cannot see.
 	if res.StatusCode == http.StatusSwitchingProtocols {
 		return
@@ -446,6 +607,7 @@ func attachSessionObserver(res *http.Response) {
 			ContentEncoding: res.Header.Get("Content-Encoding"),
 			EstimateSats:    info.chargedSats,
 			RequestText:     info.requestText,
+			Fields:          info.fields,
 		},
 	}
 }
@@ -507,11 +669,10 @@ func (b *sessionObservingBody) settle(complete bool) {
 // settleSession costs a completed response and applies the difference to the
 // session balance.
 //
-// A settlement that cannot be costed leaves the estimate standing rather than
-// guessing. That is the conservative outcome in both directions: the buyer is
-// charged what the challenge told them a request would cost, and the seller
-// collects it, which is exactly the behaviour of a session with no pricer at
-// all.
+// A settlement that cannot be costed leaves the charge standing rather than
+// guessing. That is the most the request could cost, which the buyer paid
+// before it was served, and it is exactly the behaviour of a session with no
+// pricer at all.
 func settleSession(info *sessionMeteringInfo, usage *pricer.SessionUsage) {
 	ctx, cancel := context.WithTimeout(context.Background(), reportTimeout)
 	defer cancel()
@@ -520,18 +681,41 @@ func settleSession(info *sessionMeteringInfo, usage *pricer.SessionUsage) {
 	switch {
 	case status.Code(err) == codes.Unimplemented:
 		log.Debugf("Pricer for service %s does not settle sessions, "+
-			"leaving session %s charged the %d sat estimate",
+			"leaving session %s charged %d sats",
 			info.serviceName, info.sessionID, info.chargedSats)
 
 		return
 
 	case err != nil:
 		log.Errorf("Error costing session %s request against service "+
-			"%s, leaving it charged the %d sat estimate: %v",
+			"%s, leaving it charged %d sats: %v",
 			info.sessionID, info.serviceName, info.chargedSats,
 			err)
 
 		return
+	}
+
+	// A cost below zero would give back more than this request was
+	// charged, so it is treated as a pricer that could not cost it.
+	if actual < 0 {
+		log.Errorf("Pricer for service %s costed a session %s request "+
+			"at %d sats, leaving it charged %d sats",
+			info.serviceName, info.sessionID, actual,
+			info.chargedSats)
+
+		return
+	}
+
+	// The request was charged the most the quote could bound before it
+	// was served, so a cost above that means it used something the quote
+	// did not see. It is settled all the same, but the store adds the
+	// shortfall only up to the session's deposit, and every other
+	// request's charge is already counted against it, so only what is
+	// free of the deposit is collected.
+	if actual > info.chargedSats {
+		log.Warnf("Session %s request cost %d sats, more than the %d "+
+			"sats it was charged before it was served",
+			info.sessionID, actual, info.chargedSats)
 	}
 
 	err = info.settler.SettleSessionRequest(

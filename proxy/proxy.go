@@ -738,11 +738,12 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// An MPP session bearer request was already charged the
-		// challenge's per-unit estimate by the authenticator. Annotate
-		// it so the response modifier can reconcile that estimate
-		// against what the request turns out to cost.
-		r, proceed = p.checkSessionMetering(w, r, target)
+		// An MPP session bearer request was already charged the amount
+		// of the challenge it echoes by the authenticator. Charge it the
+		// rest of the most it can cost, and annotate it so the response
+		// modifier can reconcile that charge against what the request
+		// turns out to cost.
+		r, proceed = p.checkSessionMetering(w, r, target, resourceName)
 		if !proceed {
 			return
 		}
@@ -1300,7 +1301,7 @@ func (p *Proxy) UpdateServices(services []*Service) error {
 			attachUsageObserver(res)
 
 			// For MPP session bearer requests, observe it so the
-			// estimate deducted at request time is reconciled
+			// charge deducted at request time is reconciled
 			// against what the response actually cost.
 			attachSessionObserver(res)
 
@@ -1658,29 +1659,41 @@ func (p *Proxy) freshChallengeHeader(serviceName string,
 	return p.authenticator.FreshChallengeHeader(serviceName, prices.Charge)
 }
 
+// allowChallenge reports whether the client may be sent a fresh challenge, and
+// answers it with a 429 if not.
+//
+// Every challenge mints invoices before anyone has paid, so bound how many one
+// client network can request before touching the invoice backend. Some
+// backends cap their unpaid invoices, and a flood of challenges would then fail
+// for every client until the invoices expire.
+func (p *Proxy) allowChallenge(w http.ResponseWriter, r *http.Request) bool {
+	if p.challengeLimiter == nil {
+		return true
+	}
+
+	remoteIP := p.clientIP(r)
+	prefixLog := NewIPPrefixLog(log, remoteIP)
+	key := ExtractRateLimitKey(r, remoteIP, false)
+	allowed, retryAfter := p.challengeLimiter.Allow(r, key)
+	if !allowed {
+		prefixLog.Infof("Challenge limit exceeded for key %s, retry "+
+			"after %v", key, retryAfter)
+		addCorsHeaders(w.Header())
+		sendRateLimitResponse(w, r, retryAfter)
+
+		return false
+	}
+
+	return true
+}
+
 // handlePaymentRequired returns fresh challenge header fields and status code
 // to the client signaling that a payment is required to fulfil the request.
 func (p *Proxy) handlePaymentRequired(w http.ResponseWriter, r *http.Request,
 	target *Service, serviceName string, servicePrice int64) {
 
-	// Every challenge mints invoices before anyone has paid, so bound how
-	// many one client network can request before touching the invoice
-	// backend. Some backends cap their unpaid invoices, and a flood of
-	// challenges would then fail for every client until the invoices
-	// expire.
-	if p.challengeLimiter != nil {
-		remoteIP := p.clientIP(r)
-		prefixLog := NewIPPrefixLog(log, remoteIP)
-		key := ExtractRateLimitKey(r, remoteIP, false)
-		allowed, retryAfter := p.challengeLimiter.Allow(r, key)
-		if !allowed {
-			prefixLog.Infof("Challenge limit exceeded for key %s, "+
-				"retry after %v", key, retryAfter)
-			addCorsHeaders(w.Header())
-			sendRateLimitResponse(w, r, retryAfter)
-
-			return
-		}
+	if !p.allowChallenge(w, r) {
+		return
 	}
 
 	// The intents a challenge can carry ask different questions of the

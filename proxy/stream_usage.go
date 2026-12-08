@@ -11,12 +11,17 @@ import (
 )
 
 // maxStreamUsageBodyBytes is the largest request body that is buffered to ask
-// for streamed usage. A larger body is forwarded untouched, and a stream that
-// then ends without usage settles at the pricer's estimate.
+// for streamed usage, and the largest session request body aperture prices.
+// A larger L402 body is forwarded untouched, and a stream that then ends
+// without usage settles at the pricer's estimate. A larger session body is
+// refused.
 const maxStreamUsageBodyBytes = 4 << 20
 
-// requestStreamUsage makes a metered or MPP session streaming request ask the
-// upstream for a final usage chunk, by setting stream_options.include_usage to
+// jsonMediaType is the media type of a JSON request body.
+const jsonMediaType = "application/json"
+
+// requestStreamUsage makes an L402 metered streaming request ask the upstream
+// for a final usage chunk, by setting stream_options.include_usage to
 // true in an OpenAI-style JSON body with "stream": true that does not set it.
 // Without that chunk the stream has no usage, and the pricer can only settle it
 // at an estimate, which overcharges a short generation and undercharges a long
@@ -38,7 +43,7 @@ func requestStreamUsage(r *http.Request) error {
 	}
 
 	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil || mediaType != "application/json" {
+	if err != nil || mediaType != jsonMediaType {
 		return nil
 	}
 
@@ -152,10 +157,11 @@ type fieldSpan struct {
 
 // bodyFields are the top-level fields of a JSON object body, keyed by name,
 // with the offset of the object's opening brace. A repeated key keeps its last
-// occurrence, which is the one JSON decoders use.
+// occurrence, which is the one JSON decoders use, and sets repeated.
 type bodyFields struct {
-	open  int
-	spans map[string]fieldSpan
+	open     int
+	spans    map[string]fieldSpan
+	repeated bool
 }
 
 // topLevelFields locates the value of every top-level field of a JSON object
@@ -193,6 +199,9 @@ func topLevelFields(body []byte) (bodyFields, bool) {
 		// The decoder stops right after the value, and the raw value
 		// is the exact source bytes, so its span ends at the offset.
 		end := int(dec.InputOffset())
+		if _, seen := index.spans[key]; seen {
+			index.repeated = true
+		}
 		index.spans[key] = fieldSpan{start: end - len(value), end: end}
 	}
 

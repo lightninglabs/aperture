@@ -24,6 +24,12 @@ type fakeSessionPricer struct {
 	quote    *pricer.SessionQuote
 	quoteErr error
 
+	// quotedFields are the request fields of the last quote.
+	quotedFields *pricer.RequestFields
+
+	// onQuote, if set, runs as each quote is given.
+	onQuote func()
+
 	cost      int64
 	settleErr error
 
@@ -50,8 +56,13 @@ func (f *fakeSessionPricer) Close() error {
 }
 
 func (f *fakeSessionPricer) QuoteSession(_ context.Context, _ *http.Request,
-	_ string, _ string, _ *pricer.RequestFields) (*pricer.SessionQuote,
+	_ string, _ string, fields *pricer.RequestFields) (*pricer.SessionQuote,
 	error) {
+
+	f.quotedFields = fields
+	if f.onQuote != nil {
+		f.onQuote()
+	}
 
 	if f.quoteErr != nil {
 		return nil, f.quoteErr
@@ -335,7 +346,7 @@ func TestCheckSessionMeteringAnnotates(t *testing.T) {
 	charged, recorded := p.withSessionCharge(httptest.NewRecorder(), r)
 	require.True(t, recorded)
 	annotated, proceed := p.checkSessionMetering(
-		httptest.NewRecorder(), charged, target,
+		httptest.NewRecorder(), charged, target, "svc",
 	)
 	require.True(t, proceed)
 
@@ -363,7 +374,7 @@ func TestCheckSessionMeteringAnnotates(t *testing.T) {
 // TestCheckSessionMeteringRequestsStreamUsage asserts a streaming bearer request
 // asks the upstream to end the stream with its usage, as the L402 metered path
 // does. OpenAI-compatible clients leave that out by default, and a stream
-// without usage settles at the estimate whatever it cost.
+// without usage settles at its charge whatever it cost.
 func TestCheckSessionMeteringRequestsStreamUsage(t *testing.T) {
 	t.Parallel()
 
@@ -379,7 +390,7 @@ func TestCheckSessionMeteringRequestsStreamUsage(t *testing.T) {
 	r, recorded := p.withSessionCharge(httptest.NewRecorder(), r)
 	require.True(t, recorded)
 	annotated, proceed := p.checkSessionMetering(
-		httptest.NewRecorder(), r, target,
+		httptest.NewRecorder(), r, target, "svc",
 	)
 	require.True(t, proceed)
 
@@ -432,7 +443,7 @@ func TestCheckSessionMeteringUnreadableBody(t *testing.T) {
 	r, recorded := p.withSessionCharge(httptest.NewRecorder(), r)
 	require.True(t, recorded)
 	w := httptest.NewRecorder()
-	_, proceed := p.checkSessionMetering(w, r, target)
+	_, proceed := p.checkSessionMetering(w, r, target, "svc")
 	require.False(t, proceed)
 	require.Equal(t, http.StatusBadRequest, w.Code)
 
@@ -571,7 +582,7 @@ func TestCheckSessionMeteringSkips(t *testing.T) {
 			)
 			require.True(t, recorded)
 			annotated, proceed := p.checkSessionMetering(
-				httptest.NewRecorder(), charged, target,
+				httptest.NewRecorder(), charged, target, "svc",
 			)
 			require.True(t, proceed)
 
@@ -651,7 +662,7 @@ func TestSessionSettlementOnCompletedResponse(t *testing.T) {
 	t.Parallel()
 
 	fake := newFakeSessionPricer()
-	fake.cost = 19
+	fake.cost = 4
 
 	settler := newFakeSessionSettler()
 	res := sessionResponse(
@@ -677,8 +688,63 @@ func TestSessionSettlementOnCompletedResponse(t *testing.T) {
 	require.Equal(t, settlement{
 		sessionID: "session-abc",
 		charged:   7,
-		actual:    19,
+		actual:    4,
 	}, got)
+}
+
+// TestSessionSettlementAboveCharge asserts a request that cost more than it was
+// charged before it was served is settled at its cost. The charge is the most
+// the quote could bound, and the rest comes out of the session's free balance,
+// since the store adds a shortfall only up to the deposit.
+func TestSessionSettlementAboveCharge(t *testing.T) {
+	t.Parallel()
+
+	fake := newFakeSessionPricer()
+	fake.cost = 19
+
+	settler := newFakeSessionSettler()
+	res := sessionResponse(
+		t, sessionInfo(fake, settler), http.StatusOK,
+		"data: {\"usage\":{\"total_tokens\":40}}\n\ndata: [DONE]\n\n",
+	)
+
+	attachSessionObserver(res)
+	_, err := io.ReadAll(res.Body)
+	require.NoError(t, err)
+	require.NoError(t, res.Body.Close())
+
+	requireSettlement(t, fake)
+	require.Equal(t, settlement{
+		sessionID: "session-abc",
+		charged:   7,
+		actual:    19,
+	}, requireReconciliation(t, settler))
+}
+
+// TestSessionSettlementNegativeCost asserts a pricer that costs a request below
+// zero leaves its charge standing, as one that cannot cost it does, so it
+// never gets back more than it was charged.
+func TestSessionSettlementNegativeCost(t *testing.T) {
+	t.Parallel()
+
+	fake := newFakeSessionPricer()
+	fake.cost = -5
+
+	settler := newFakeSessionSettler()
+	res := sessionResponse(
+		t, sessionInfo(fake, settler), http.StatusOK,
+		"data: {\"usage\":{\"total_tokens\":40}}\n\ndata: [DONE]\n\n",
+	)
+
+	attachSessionObserver(res)
+	_, err := io.ReadAll(res.Body)
+	require.NoError(t, err)
+	require.NoError(t, res.Body.Close())
+
+	requireSettlement(t, fake)
+	require.Never(t, func() bool {
+		return len(settler.settlements) > 0
+	}, 100*time.Millisecond, 10*time.Millisecond)
 }
 
 // TestSessionSettlementOnAbortedResponse asserts a client that hangs up

@@ -122,7 +122,7 @@ func TestSessionRequestEndsAfterSettlement(t *testing.T) {
 		fakeSessionPricer: newFakeSessionPricer(),
 		release:           make(chan struct{}),
 	}
-	sessionPricer.cost = 9
+	sessionPricer.cost = 5
 	service.DynamicPrice.Enabled = true
 	service.pricer = sessionPricer
 
@@ -140,7 +140,7 @@ func TestSessionRequestEndsAfterSettlement(t *testing.T) {
 	require.Equal(t, settlement{
 		sessionID: settler.sessionID,
 		charged:   settler.charged,
-		actual:    9,
+		actual:    5,
 	}, <-settler.settlements)
 }
 

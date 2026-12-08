@@ -231,25 +231,75 @@ charge pays per request and a bundle pays per model, but a session holds a
 when the buyer closes it.
 
 The division of labor is inverted from the bundle flow. Aperture's session
-store owns the balance: the deposit credited at open, the estimated deduction
-per bearer request, the top-up credits, the refund at close. The price server
+store owns the balance: the deposit credited at open, the deduction per
+bearer request, the top-up credits, the refund at close. The price server
 is consulted twice per request rather than asked to keep state:
 
-- `QuoteSession` prices the most one request can cost, and aperture deducts
-  that quote from the session balance when it admits the bearer (a request
-  riding the open session, presenting its ID and deposit preimage rather
-  than a fresh payment). The quote counts one prompt token per
+- `QuoteSession` prices the most one request can cost, and aperture holds
+  at least that quote from the session balance before it forwards the bearer
+  (a request riding the open session, presenting its ID and deposit preimage
+  rather than a fresh payment). The quote counts one prompt token per
   `promptbytespertoken` bytes of body at the full input rate, plus
   `max_tokens` (or `estimatedtokens` when the request sets none) for each of
   its `n` choices at the output rate. A quote has to be a maximum because the
-  deposit is all a session holds: a shortfall found after the response could
-  not be collected.
+  deposit is all a session holds: a shortfall found after the response can
+  only come out of what is left of it.
 - `SettleSession` runs when the response finishes, with the same captured
   tail the bundle flow uses. The price server recomputes the true cost from
-  the reported usage, and aperture reconciles the estimate against it, so the
-  session ends up debited for what was actually served.
+  the reported usage, and aperture gives back what the request did not use,
+  so the session ends up debited for what was actually served. A cost above
+  the hold, from an input the quote did not see, is only collected out of
+  what is free of the deposit when it settles.
 
-A request that is charged but never served gets the estimate back: one the
+The bearer credential pays the amount of the challenge it echoes, which is
+not a price for the request it is sent with. So aperture quotes every bearer
+request itself, from the fields its cost depends on (`model`,
+`max_tokens`, `max_completion_tokens` and `n`) read from the whole body,
+whatever its `Content-Type`, and charges the session whatever the quote
+exceeds the challenge. If the balance cannot cover that, the request gets its
+charge back and a 402 with the `insufficient-balance` problem and a fresh
+session challenge that quotes the request, to top up with. A price server
+without the session RPCs is asked its `GetPrice` for the request instead.
+
+Aperture reads a session request body up to 4 MiB, and a larger one gets a
+413. A JSON body gets a 400 if it repeats a field, names a cost field with
+other letter case, sets a limit that is not a whole number of at least 1, or
+uses a field that multiplies the cost the quote does not count (`best_of`
+above 1, `n_predict`, or a `prompt` array with more than one prompt), since
+the backend could generate more than was priced. llama.cpp's `n_cmpl` is
+priced as `n`. A body that is not a JSON object, or is a form, is passed to
+the price server without fields, and meterd refuses it with a 400. A
+content-encoded body gets a 415.
+
+The quote bounds the prompt by the body's size, so a session request can only
+use inputs the body holds. A body that refers to an input the backend fetches
+or looks up itself gets a 400: a URL other than a `data:` URL under a `url` or
+`*_url` field (a remote image, audio, video or file, or an MCP server), a
+`file_id`, or a top-level `previous_response_id` or `conversation`. Only
+expose paths whose request bodies the quote understands, which are the
+OpenAI-compatible ones. A native API that nests its limits, such as Ollama's
+`options.num_predict`, is not priced correctly.
+
+Some inputs still cost more than their bytes, and a session can be served
+more than it was held for, up to what is free of its deposit:
+
+- Media, even inline: an image costs tokens by its resolution, so a small
+  compressed image can cost many times its size.
+- Media or items referred to by an ID the list above does not name, such as
+  a vLLM cache `uuid`, a Responses `item_reference` or stored `prompt`, or a
+  Chat assistant `audio.id`.
+- Hosted tools such as file search, web search or code interpreter, which
+  add input the body does not hold.
+- A backend that fetches URLs out of message text, such as TGI with a vision
+  model, or that renders a request's own `chat_template`.
+
+Serve text-only models on a session path, or one whose backend has these
+features turned off, to stay within the hold.
+
+Upgrade meterd before aperture. An aperture with the hold in front of an
+older meterd gets quotes that are not a maximum.
+
+A request that is charged but never served gets its charge back: one the
 rate limiter refuses after the session authenticator charged it, and one
 aperture answers with 502 because the backend failed or did not answer within
 the write timeout. A client that hangs up before the response keeps the charge,
@@ -272,9 +322,9 @@ answer. The count is kept in memory, so with several aperture instances
 in front of one database, a close only waits for the requests its own instance
 serves.
 
-When the tail has no parseable usage, the session settles at the estimate
-rather than at zero. That conservative fallback predates the streaming work
-and is the model the bundle path now follows for an abandoned or completed
+When the tail has no parseable usage, the session settles at what it was
+charged rather than at zero. That conservative fallback predates the streaming
+work and is the model the bundle path now follows for an abandoned or completed
 stream that reports no usage. Unlike a session, a bundle is not charged for a
 complete JSON body without usage.
 
