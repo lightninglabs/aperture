@@ -313,10 +313,17 @@ func TestLogProxyError(t *testing.T) {
 	)
 	defer cancelExpired()
 
+	const window = time.Minute
+
 	// withStart returns the context of a request that the proxy began
-	// serving the given time ago.
+	// serving the given time ago, on a server with the write timeout.
 	withStart := func(ctx context.Context, ago time.Duration,
 		http2 bool) context.Context {
+
+		ctx = context.WithValue(
+			ctx, http.ServerContextKey,
+			&http.Server{WriteTimeout: window},
+		)
 
 		return context.WithValue(
 			ctx, proxiedRequestContextKey{}, proxiedRequest{
@@ -325,8 +332,6 @@ func TestLogProxyError(t *testing.T) {
 			},
 		)
 	}
-
-	const window = time.Minute
 	refused := errors.New("dial tcp 127.0.0.1:1: connection refused")
 
 	tests := []struct {
@@ -381,6 +386,18 @@ func TestLogProxyError(t *testing.T) {
 			err:      context.Canceled,
 			wantErr:  true,
 			wantText: "no answer within the write timeout of 1m0s",
+		},
+		{
+			// The Tor server shares the proxy but has no write
+			// timeout, so this is the client leaving late.
+			name: "HTTP/2 canceled late on a server without a " +
+				"write timeout",
+			ctx: context.WithValue(
+				withStart(canceledCtx, window, true),
+				http.ServerContextKey, &http.Server{},
+			),
+			err:      context.Canceled,
+			wantText: proxyCancelText,
 		},
 		{
 			// The write timeout does not cancel HTTP/1 requests,
