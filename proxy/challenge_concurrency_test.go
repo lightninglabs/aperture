@@ -371,7 +371,8 @@ func (h *hangingPricer) hang(ctx context.Context) error {
 }
 
 func (h *hangingPricer) QuoteSession(ctx context.Context, _ *http.Request,
-	_ string, _ string) (*pricer.SessionQuote, error) {
+	_ string, _ string, _ *pricer.RequestFields) (*pricer.SessionQuote,
+	error) {
 
 	return nil, h.hang(ctx)
 }
