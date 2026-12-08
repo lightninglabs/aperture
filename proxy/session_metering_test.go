@@ -49,7 +49,8 @@ func (f *fakeSessionPricer) Close() error {
 }
 
 func (f *fakeSessionPricer) QuoteSession(_ context.Context, _ *http.Request,
-	_ string, _ string) (*pricer.SessionQuote, error) {
+	_ string, _ string, _ *pricer.RequestFields) (*pricer.SessionQuote,
+	error) {
 
 	if f.quoteErr != nil {
 		return nil, f.quoteErr
