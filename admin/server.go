@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"sync"
 	"time"
 
@@ -307,8 +308,15 @@ func (s *Server) CreateService(ctx context.Context,
 		newSvc.Auth = auth.Level(normalizedAuth)
 	}
 
-	services = append(services, newSvc)
-	if err := s.cfg.UpdateServices(services); err != nil {
+	// The new service has no TLS options, so it is refused at the address
+	// of a service that turned verification off.
+	updatedServices := append(slices.Clip(services), newSvc)
+	err := proxy.ValidateBackendTLSChange(services, updatedServices)
+	if err != nil {
+		return nil, status.Error(codes.FailedPrecondition, err.Error())
+	}
+
+	if err := s.cfg.UpdateServices(updatedServices); err != nil {
 		log.Errorf("Error creating service: %v", err)
 		return nil, status.Error(
 			codes.Internal, "failed to create service",
@@ -373,6 +381,18 @@ func (s *Server) UpdateService(ctx context.Context,
 		return nil, status.Error(
 			codes.NotFound, "service not found",
 		)
+	}
+
+	// The admin API cannot show or change the TLS options of a service,
+	// so it does not move a service that sets one to another backend,
+	// where the options would also apply to the services there.
+	if req.Address != "" && req.Address != found.Address &&
+		found.HasBackendTLSOptions() {
+
+		return nil, status.Errorf(codes.FailedPrecondition,
+			"service %q sets TLS options in the config file, so "+
+				"its address can only be changed there",
+			req.Name)
 	}
 
 	// Build an updated copy rather than mutating the original in place,
@@ -457,15 +477,21 @@ func (s *Server) UpdateService(ctx context.Context,
 		updated.AuthScheme = authSchemeToString(*req.AuthScheme)
 	}
 
-	// Replace the pointer in the slice with the updated copy.
-	for i, svc := range services {
+	// Replace the pointer in a copy of the slice with the updated copy.
+	updatedServices := slices.Clone(services)
+	for i, svc := range updatedServices {
 		if svc.Name == req.Name {
-			services[i] = &updated
+			updatedServices[i] = &updated
 			break
 		}
 	}
 
-	if err := s.cfg.UpdateServices(services); err != nil {
+	err := proxy.ValidateBackendTLSChange(services, updatedServices)
+	if err != nil {
+		return nil, status.Error(codes.FailedPrecondition, err.Error())
+	}
+
+	if err := s.cfg.UpdateServices(updatedServices); err != nil {
 		log.Errorf("Error updating services: %v", err)
 		return nil, status.Error(
 			codes.Internal, "failed to update services",
@@ -533,6 +559,12 @@ func (s *Server) DeleteService(ctx context.Context,
 		return nil, status.Error(
 			codes.NotFound, "service not found",
 		)
+	}
+
+	// The services left at its address may use its TLS options.
+	err := proxy.ValidateBackendTLSChange(services, filtered)
+	if err != nil {
+		return nil, status.Error(codes.FailedPrecondition, err.Error())
 	}
 
 	if err := s.cfg.UpdateServices(filtered); err != nil {

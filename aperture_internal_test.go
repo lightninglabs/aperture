@@ -1,7 +1,17 @@
 package aperture
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -128,8 +138,9 @@ func TestMergeServicesFromDBPreservesConfig(t *testing.T) {
 	)
 	require.NoError(t, err)
 
+	// The service sets a TLS option, so it keeps the address in the
+	// config file.
 	expectedMerged := *configAndDB
-	expectedMerged.Address = "database:8081"
 	expectedMerged.Protocol = "http"
 	expectedMerged.HostRegexp = "^database.example$"
 	expectedMerged.PathRegexp = "^/database$"
@@ -164,6 +175,299 @@ func TestMergeServicesFromDBPreservesConfig(t *testing.T) {
 		configOnlyFirst, &expectedMerged, configOnlyLast,
 		expectedDBOnly, expectedAddedLater,
 	}, merged)
+}
+
+// TestMergeServicesFromDBBackendTLSOptions verifies that a config service
+// with TLS options keeps the address in the config file over one saved through
+// the admin API, that tlsskipverify is dropped if the admin API saved another
+// protocol than https, and that aperture starts with the merged services.
+func TestMergeServicesFromDBBackendTLSOptions(t *testing.T) {
+	_, certPath := newSelfSignedBackendCert(t)
+
+	options := map[string]func(*proxy.Service){
+		"no TLS options": func(*proxy.Service) {},
+		"tlscertpath and tlsskipverify": func(s *proxy.Service) {
+			s.TLSCertPath = certPath
+			s.TLSSkipVerify = true
+		},
+		"tlscertpath": func(s *proxy.Service) {
+			s.TLSCertPath = certPath
+		},
+		"tlsskipverify": func(s *proxy.Service) {
+			s.TLSSkipVerify = true
+		},
+	}
+
+	tests := []struct {
+		name     string
+		address  string
+		protocol string
+	}{{
+		name:     "same address and protocol",
+		address:  "backend:8443",
+		protocol: "https",
+	}, {
+		name:     "another address",
+		address:  "elsewhere:8443",
+		protocol: "https",
+	}, {
+		name:     "protocol http",
+		address:  "backend:8443",
+		protocol: "http",
+	}, {
+		name:     "another address and protocol http",
+		address:  "elsewhere:8443",
+		protocol: "http",
+	}}
+
+	for optionsName, setOptions := range options {
+		for _, tc := range tests {
+			t.Run(optionsName+", "+tc.name, func(t *testing.T) {
+				db := aperturedb.NewTestDB(t)
+				_, _, _, _, store := initSQLStores(db.BaseDB)
+
+				config := &proxy.Service{
+					Name:       "svc",
+					Address:    "backend:8443",
+					Protocol:   "https",
+					HostRegexp: ".*",
+					PathRegexp: "^/svc$",
+					Auth:       "off",
+				}
+				setOptions(config)
+				want := *config
+
+				require.NoError(t, store.UpsertService(
+					t.Context(), aperturedb.ServiceParams{
+						Name:       config.Name,
+						Address:    tc.address,
+						Protocol:   tc.protocol,
+						HostRegexp: config.HostRegexp,
+						PathRegexp: config.PathRegexp,
+						Auth:       "off",
+						Price:      5,
+					},
+				))
+
+				merged := mergeServicesFromDB(
+					[]*proxy.Service{config}, store,
+				)
+				require.Len(t, merged, 1)
+				require.Equal(
+					t, tc.protocol, merged[0].Protocol,
+				)
+				require.EqualValues(t, 5, merged[0].Price)
+
+				// Only a service without TLS options takes the
+				// address saved through the admin API.
+				wantAddress := tc.address
+				if config.HasBackendTLSOptions() {
+					wantAddress = config.Address
+				}
+				require.Equal(t, wantAddress, merged[0].Address)
+
+				// A tlscertpath is kept, tlsskipverify only on
+				// an https backend.
+				https := tc.protocol != "http"
+				require.Equal(
+					t, config.TLSCertPath,
+					merged[0].TLSCertPath,
+				)
+				require.Equal(
+					t, config.TLSSkipVerify && https,
+					merged[0].TLSSkipVerify,
+				)
+
+				// The config service itself is not changed.
+				require.Equal(t, want, *config)
+
+				// Aperture starts with the merged services.
+				p, err := proxy.New(
+					auth.NewMockAuthenticator(), merged,
+					nil, nil,
+				)
+				require.NoError(t, err)
+				require.NoError(t, p.Close())
+			})
+		}
+	}
+}
+
+// TestMergeServicesFromDBHTTPConfigService verifies that the TLS options of a
+// config service that is not https are left as the config file sets them,
+// whatever protocol was saved through the admin API. A tlscertpath is valid
+// there, and a tlsskipverify still stops aperture, as it does without a row.
+func TestMergeServicesFromDBHTTPConfigService(t *testing.T) {
+	_, certPath := newSelfSignedBackendCert(t)
+
+	tests := []struct {
+		name       string
+		skipVerify bool
+		protocol   string
+		err        string
+	}{{
+		name:     "tlscertpath, protocol http",
+		protocol: "http",
+	}, {
+		name:     "tlscertpath, protocol https",
+		protocol: "https",
+	}, {
+		name:       "tlsskipverify, protocol http",
+		skipVerify: true,
+		protocol:   "http",
+		err:        "tlsskipverify is only valid with protocol https",
+	}}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			db := aperturedb.NewTestDB(t)
+			_, _, _, _, store := initSQLStores(db.BaseDB)
+
+			config := &proxy.Service{
+				Name:          "svc",
+				Address:       "backend:8080",
+				Protocol:      "http",
+				HostRegexp:    ".*",
+				PathRegexp:    "^/svc$",
+				Auth:          "off",
+				TLSSkipVerify: tc.skipVerify,
+			}
+			if !tc.skipVerify {
+				config.TLSCertPath = certPath
+			}
+
+			// A price edit saved the row.
+			require.NoError(t, store.UpsertService(
+				t.Context(), aperturedb.ServiceParams{
+					Name:       config.Name,
+					Address:    config.Address,
+					Protocol:   tc.protocol,
+					HostRegexp: config.HostRegexp,
+					PathRegexp: config.PathRegexp,
+					Auth:       "off",
+					Price:      5,
+				},
+			))
+
+			merged := mergeServicesFromDB(
+				[]*proxy.Service{config}, store,
+			)
+			require.Len(t, merged, 1)
+			require.EqualValues(t, 5, merged[0].Price)
+			got := merged[0]
+			require.Equal(t, config.TLSCertPath, got.TLSCertPath)
+			require.Equal(t, tc.skipVerify, got.TLSSkipVerify)
+
+			p, err := proxy.New(
+				auth.NewMockAuthenticator(), merged, nil, nil,
+			)
+			if tc.err != "" {
+				require.ErrorContains(t, err, tc.err)
+
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, p.Close())
+		})
+	}
+}
+
+// TestMergeServicesFromDBKeepsConfigAddress verifies that a config service
+// with a tlscertpath that was edited through the admin API, and whose address
+// was then changed in the config file, uses the new address with its
+// certificate after a restart, and keeps the fields saved through the admin
+// API.
+func TestMergeServicesFromDBKeepsConfigAddress(t *testing.T) {
+	cert, certPath := newSelfSignedBackendCert(t)
+	backend := httptest.NewUnstartedServer(http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {},
+	))
+	backend.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
+	backend.StartTLS()
+	t.Cleanup(backend.Close)
+
+	_, port, err := net.SplitHostPort(backend.Listener.Addr().String())
+	require.NoError(t, err)
+
+	db := aperturedb.NewTestDB(t)
+	_, _, _, _, store := initSQLStores(db.BaseDB)
+
+	// The row was saved by a price edit, at the old address.
+	require.NoError(t, store.UpsertService(
+		t.Context(), aperturedb.ServiceParams{
+			Name:       "svc",
+			Address:    "localhost:" + port,
+			Protocol:   "https",
+			HostRegexp: ".*",
+			PathRegexp: "^/svc$",
+			Auth:       "off",
+			Price:      5,
+		},
+	))
+
+	// The address was then changed in the config file. The certificate
+	// is valid for both.
+	newAddress := "127.0.0.1:" + port
+	merged := mergeServicesFromDB([]*proxy.Service{{
+		Name:        "svc",
+		Address:     newAddress,
+		Protocol:    "https",
+		TLSCertPath: certPath,
+		HostRegexp:  ".*",
+		PathRegexp:  "^/svc$",
+		Auth:        "off",
+	}}, store)
+	require.Len(t, merged, 1)
+	require.Equal(t, newAddress, merged[0].Address)
+	require.Equal(t, certPath, merged[0].TLSCertPath)
+	require.EqualValues(t, 5, merged[0].Price)
+
+	p, err := proxy.New(auth.NewMockAuthenticator(), merged, nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, p.Close()) })
+
+	req := httptest.NewRequest(http.MethodGet, "http://proxy/svc", nil)
+	req.RemoteAddr = "192.0.2.1:1234"
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+}
+
+// newSelfSignedBackendCert returns a self-signed certificate valid for
+// localhost and 127.0.0.1, and the path of a file that holds it.
+func newSelfSignedBackendCert(t *testing.T) (tls.Certificate, string) {
+	t.Helper()
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "backend"},
+		DNSNames:     []string{"localhost"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{
+			x509.ExtKeyUsageServerAuth,
+		},
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(
+		rand.Reader, template, template, &key.PublicKey, key,
+	)
+	require.NoError(t, err)
+
+	certPath := filepath.Join(t.TempDir(), "backend.cert")
+	require.NoError(t, os.WriteFile(certPath, pem.EncodeToMemory(
+		&pem.Block{Type: "CERTIFICATE", Bytes: der},
+	), 0600))
+
+	return tls.Certificate{
+		Certificate: [][]byte{der},
+		PrivateKey:  key,
+	}, certPath
 }
 
 // TestGetConfigKeepsSessionKnobsFromFile asserts that the session deposit

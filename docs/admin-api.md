@@ -138,6 +138,25 @@ curl -X DELETE \
 Services created or modified via the API are persisted to the database and
 survive restarts. For services with a matching name in the config file, fields
 managed by the API take precedence while other config fields are preserved.
+The exception is the address of a service that sets `tlscertpath` or
+`tlsskipverify` in the config file: the config file keeps it, and an address
+saved through the API is ignored at startup, with a warning.
+
+The API can neither show nor set these TLS options, so it refuses:
+
+- to change the address of a service that sets one; change it in the config
+  file instead.
+- to create a service, or move one, to the `https` address of a service with
+  `tlsskipverify`, since the address would then be verified.
+- to delete a service, or switch it away from `https`, if that leaves the other
+  `https` services at its address with no `tlscertpath`. Change or delete those
+  services first.
+
+A service created through the API has no TLS options of its own. It trusts the
+`tlscertpath` of the `https` services at its address, so to trust a
+certificate for it, set `tlscertpath` on an `https` config service at that
+address, or add a config service with its name, its address and a
+`tlscertpath`.
 
 ## Transactions
 
