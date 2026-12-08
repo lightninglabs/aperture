@@ -2,8 +2,22 @@ package proxy
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"io"
+	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -33,7 +47,7 @@ func TestBackendTransportTLSHandshakeTimeout(t *testing.T) {
 	}()
 
 	transport := newBackendTransport(
-		nil, time.Second, 200*time.Millisecond,
+		nil, false, time.Second, 200*time.Millisecond,
 	)
 	t.Cleanup(transport.CloseIdleConnections)
 
@@ -79,8 +93,15 @@ func TestBackendTransportBounds(t *testing.T) {
 
 	fixing, ok := p.proxyBackend.Transport.(*trailerFixingTransport)
 	require.True(t, ok)
-	transport, ok := fixing.next.(*http.Transport)
+	backend, ok := fixing.next.(*backendRoundTripper)
 	require.True(t, ok)
+	transport := backend.verified
+
+	// Certificates are verified, and no transport exists that would skip
+	// it, since no service asked for that.
+	require.False(t, transport.TLSClientConfig.InsecureSkipVerify)
+	require.Nil(t, backend.unverified)
+	require.Empty(t, backend.skipVerify)
 
 	require.NotNil(t, transport.DialContext)
 	require.Equal(
@@ -106,4 +127,254 @@ func TestBackendTransportBounds(t *testing.T) {
 	)
 	require.Positive(t, transport.HTTP2.PingTimeout)
 	require.Positive(t, transport.HTTP2.WriteByteTimeout)
+}
+
+// TestBackendCertificateVerification checks that a request is only sent to an
+// https backend whose certificate verifies, against the system roots or the
+// service's tlscertpath, unless the service turned verification off.
+func TestBackendCertificateVerification(t *testing.T) {
+	t.Parallel()
+
+	const credential = "Bearer upstream-api-key"
+
+	tests := []struct {
+		name string
+
+		// trustCert sets the service's tlscertpath to the backend's
+		// certificate.
+		trustCert bool
+
+		// otherHost gives the backend a certificate that is not valid
+		// for the backend's address.
+		otherHost bool
+
+		// skipVerify sets the service's tlsskipverify.
+		skipVerify bool
+
+		// served is whether the backend's response reaches the client.
+		served bool
+	}{{
+		name: "untrusted certificate is refused",
+	}, {
+		name:      "certificate in tlscertpath is accepted",
+		trustCert: true,
+		served:    true,
+	}, {
+		name:      "certificate in tlscertpath for another host is refused",
+		trustCert: true,
+		otherHost: true,
+	}, {
+		name:       "tlsskipverify accepts any certificate",
+		skipVerify: true,
+		served:     true,
+	}}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// A TLS backend whose certificate no system root has
+			// signed.
+			var requests atomic.Int32
+			backend := httptest.NewUnstartedServer(http.HandlerFunc(
+				func(w http.ResponseWriter, r *http.Request) {
+					requests.Add(1)
+					_, _ = io.WriteString(
+						w, r.Header.Get("Authorization"),
+					)
+				},
+			))
+			if tc.otherHost {
+				backend.TLS = &tls.Config{
+					Certificates: []tls.Certificate{
+						selfSignedCert(
+							t, "other.example",
+						),
+					},
+				}
+			}
+			backend.StartTLS()
+			t.Cleanup(backend.Close)
+
+			service := &Service{
+				Name:       "svc",
+				Auth:       "off",
+				HostRegexp: ".*",
+				PathRegexp: ".*",
+				Address: strings.TrimPrefix(
+					backend.URL, "https://",
+				),
+				Protocol:      "https",
+				TLSSkipVerify: tc.skipVerify,
+				Headers: map[string]string{
+					"Authorization": credential,
+				},
+			}
+			if tc.trustCert {
+				service.TLSCertPath = writeCert(t, backend)
+			}
+
+			p, err := New(
+				auth.NewMockAuthenticator(), []*Service{service},
+				nil, nil,
+			)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				require.NoError(t, p.Close())
+			})
+
+			req := httptest.NewRequest(
+				http.MethodGet, "http://proxy/path", nil,
+			)
+			req.RemoteAddr = testRemoteAddr
+			recorder := httptest.NewRecorder()
+			p.ServeHTTP(recorder, req)
+
+			if !tc.served {
+				// The handshake fails, so the request and its
+				// configured credential are never sent.
+				require.Equal(
+					t, http.StatusBadGateway, recorder.Code,
+				)
+				require.Zero(t, requests.Load())
+				require.Empty(t, recorder.Body.String())
+
+				return
+			}
+
+			require.Equal(t, http.StatusOK, recorder.Code)
+			require.EqualValues(t, 1, requests.Load())
+			require.Equal(t, credential, recorder.Body.String())
+		})
+	}
+}
+
+// TestBackendCertificateVerificationUpdate checks that a change of a
+// service's tlsskipverify at runtime applies to the next request.
+func TestBackendCertificateVerificationUpdate(t *testing.T) {
+	t.Parallel()
+
+	backend := httptest.NewTLSServer(http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {},
+	))
+	t.Cleanup(backend.Close)
+
+	services := func(skipVerify bool) []*Service {
+		return []*Service{{
+			Name:          "svc",
+			Auth:          "off",
+			HostRegexp:    ".*",
+			PathRegexp:    ".*",
+			Address:       strings.TrimPrefix(backend.URL, "https://"),
+			Protocol:      "https",
+			TLSSkipVerify: skipVerify,
+		}}
+	}
+
+	p, err := New(auth.NewMockAuthenticator(), services(true), nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, p.Close())
+	})
+
+	get := func() int {
+		req := httptest.NewRequest(
+			http.MethodGet, "http://proxy/path", nil,
+		)
+		req.RemoteAddr = testRemoteAddr
+		recorder := httptest.NewRecorder()
+		p.ServeHTTP(recorder, req)
+
+		return recorder.Code
+	}
+
+	require.Equal(t, http.StatusOK, get())
+
+	// The first request left an open connection to the backend that was
+	// not verified. It must not be used once verification is on.
+	require.NoError(t, p.UpdateServices(services(false)))
+	require.Equal(t, http.StatusBadGateway, get())
+
+	require.NoError(t, p.UpdateServices(services(true)))
+	require.Equal(t, http.StatusOK, get())
+}
+
+// selfSignedCert returns a self-signed certificate that is valid for the given
+// host name only.
+func selfSignedCert(t *testing.T, host string) tls.Certificate {
+	t.Helper()
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: host},
+		DNSNames:     []string{host},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{
+			x509.ExtKeyUsageServerAuth,
+		},
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(
+		rand.Reader, template, template, &key.PublicKey, key,
+	)
+	require.NoError(t, err)
+
+	return tls.Certificate{
+		Certificate: [][]byte{der},
+		PrivateKey:  key,
+	}
+}
+
+// writeCert writes the certificate of a TLS test server to a PEM file and
+// returns its path.
+func writeCert(t *testing.T, server *httptest.Server) string {
+	t.Helper()
+
+	certPath := filepath.Join(t.TempDir(), "backend.cert")
+	certPEM := pem.EncodeToMemory(&pem.Block{
+		Type:  "CERTIFICATE",
+		Bytes: server.Certificate().Raw,
+	})
+	require.NoError(t, os.WriteFile(certPath, certPEM, 0600))
+
+	return certPath
+}
+
+// TestSkipVerifyAddresses checks that a backend address is only left
+// unverified if every service that names it turned verification off.
+func TestSkipVerifyAddresses(t *testing.T) {
+	t.Parallel()
+
+	services := []*Service{{
+		Name:          "skipped",
+		Address:       "10.0.0.1:443",
+		TLSSkipVerify: true,
+	}, {
+		Name:          "shared, skipped",
+		Address:       "10.0.0.2:443",
+		TLSSkipVerify: true,
+	}, {
+		Name:    "shared, verified",
+		Address: "10.0.0.2:443",
+	}, {
+		Name:    "verified",
+		Address: "10.0.0.3:443",
+	}}
+
+	require.Equal(
+		t, map[string]struct{}{"10.0.0.1:443": {}},
+		skipVerifyAddresses(services),
+	)
+
+	// The other order gives the same answer.
+	services[1], services[2] = services[2], services[1]
+	require.Equal(
+		t, map[string]struct{}{"10.0.0.1:443": {}},
+		skipVerifyAddresses(services),
+	)
 }

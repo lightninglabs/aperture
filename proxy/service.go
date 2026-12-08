@@ -55,7 +55,15 @@ type Service struct {
 	Name string `long:"name" description:"Name of the L402-enabled service"`
 
 	// TLSCertPath is the optional path to the service's TLS certificate.
-	TLSCertPath string `long:"tlscertpath" description:"Path to the service's TLS certificate"`
+	// A backend whose certificate is not signed by a system root, such as
+	// a self-signed one, is verified against it. The certificate is
+	// trusted for the backends of all services, not only this one.
+	TLSCertPath string `long:"tlscertpath" description:"Path to the service's TLS certificate, to verify a backend that is not signed by a system root"`
+
+	// TLSSkipVerify turns off verification of the backend's certificate.
+	// Anyone on the path to the backend can then read and change what is
+	// sent to it, so it is for local testing only.
+	TLSSkipVerify bool `long:"tlsskipverify" description:"Do not verify the backend's TLS certificate. For local testing only"`
 
 	// Address is the service's IP address and port.
 	Address string `long:"address" description:"service instance rpc address"`
