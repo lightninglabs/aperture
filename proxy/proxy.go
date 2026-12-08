@@ -710,6 +710,7 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		// won authentication, there was no session charge.
 		if !l402Verified {
 			r = p.withSessionCharge(r)
+			defer releaseSessionCharge(r)
 		}
 
 		// User is authenticated, apply rate limit with the L402 token
@@ -801,6 +802,7 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			r = p.injectReceiptContext(r, resourceName)
 			if !l402Verified {
 				r = p.withSessionCharge(r)
+				defer releaseSessionCharge(r)
 			}
 
 			if !checkRateLimit(l402Verified) {

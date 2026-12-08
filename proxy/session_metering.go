@@ -32,12 +32,41 @@ type sessionCharge struct {
 	// claimed is set once the charge is returned or handed to the response
 	// observer to settle, so it is never both.
 	claimed atomic.Bool
+
+	// holds counts what still works on the request: the proxy handler and,
+	// for a metered response, its settlement. The request is done when it
+	// drops to zero.
+	holds atomic.Int32
+
+	// done tells the authenticator the request is done, so a close of the
+	// session waiting for it can go ahead. It is nil if the authenticator
+	// does not track requests.
+	done func()
 }
 
 // claim reports whether the caller may return or settle the charge, which only
 // one caller may. A nil charge has nothing to guard.
 func (c *sessionCharge) claim() bool {
 	return c == nil || c.claimed.CompareAndSwap(false, true)
+}
+
+// hold adds a holder of the request.
+func (c *sessionCharge) hold() {
+	if c != nil {
+		c.holds.Add(1)
+	}
+}
+
+// release drops a holder of the request, and reports the request done once
+// none is left.
+func (c *sessionCharge) release() {
+	if c == nil {
+		return
+	}
+
+	if c.holds.Add(-1) == 0 && c.done != nil {
+		c.done()
+	}
 }
 
 // sessionChargeFrom returns the charge recorded for a request, or nil.
@@ -54,7 +83,8 @@ func sessionChargeFrom(r *http.Request) *sessionCharge {
 // against the response or given back if the request is never served.
 //
 // Only call it for a request the authenticator charged: one that L402 did not
-// authenticate, on a path where payment actions run.
+// authenticate, on a path where payment actions run. The handler holds the
+// charge from here on, and must call releaseSessionCharge when it is done.
 func (p *Proxy) withSessionCharge(r *http.Request) *http.Request {
 	settler, ok := p.sessionSettler()
 	if !ok {
@@ -69,6 +99,8 @@ func (p *Proxy) withSessionCharge(r *http.Request) *http.Request {
 	sessionID, chargedSats, ok := settler.BearerSessionID(ctx, &r.Header)
 	cancel()
 	if !ok {
+		endUnrecordedRequest(settler, &r.Header)
+
 		return r
 	}
 
@@ -77,9 +109,52 @@ func (p *Proxy) withSessionCharge(r *http.Request) *http.Request {
 		chargedSats: chargedSats,
 		settler:     settler,
 	}
-	ctx = context.WithValue(r.Context(), sessionChargeContextKey{}, charge)
+	charge.holds.Store(1)
+
+	ctx = r.Context()
+	if tracker, ok := settler.(auth.SessionRequestTracker); ok {
+		// A close of the session waits for this request to be done.
+		// End the request when the close starts, so the close does not
+		// wait out a long stream.
+		stopCtx, cancel := context.WithCancel(ctx)
+		stop := tracker.SessionStopped(sessionID)
+		go func() {
+			select {
+			case <-stop:
+				cancel()
+			case <-stopCtx.Done():
+			}
+		}()
+		ctx = stopCtx
+
+		charge.done = func() {
+			cancel()
+			tracker.EndSessionRequest(sessionID)
+		}
+	}
+	ctx = context.WithValue(ctx, sessionChargeContextKey{}, charge)
 
 	return r.WithContext(ctx)
+}
+
+// endUnrecordedRequest reports a request done whose charge could not be looked
+// up. The authenticator counted an accepted bearer against its session even if
+// the lookup then failed, for example on a store error, and a close of the
+// session would wait for it.
+func endUnrecordedRequest(settler auth.SessionSettler, header *http.Header) {
+	tracker, ok := settler.(auth.SessionRequestTracker)
+	if !ok {
+		return
+	}
+
+	if sessionID, ok := tracker.BearerSessionRequest(header); ok {
+		tracker.EndSessionRequest(sessionID)
+	}
+}
+
+// releaseSessionCharge drops the handler's hold on the charge of a request.
+func releaseSessionCharge(r *http.Request) {
+	sessionChargeFrom(r).release()
 }
 
 // returnSessionCharge gives back what the session authenticator charged a
@@ -147,7 +222,8 @@ type sessionMeteringInfo struct {
 	// capture for the settlement.
 	tailBytes int
 
-	// charge is the request's charge, which the settlement claims.
+	// charge is the request's charge. The settlement claims it, and holds
+	// it so a close of the session waits for the settlement.
 	charge *sessionCharge
 
 	// requestText is the serialized request, held until the response
@@ -311,6 +387,10 @@ func attachSessionObserver(res *http.Response) {
 		return
 	}
 
+	// The settlement runs after the handler returns, and the request is
+	// not done until it has.
+	info.charge.hold()
+
 	res.Body = &sessionObservingBody{
 		inner: res.Body,
 		info:  info,
@@ -374,7 +454,11 @@ func (b *sessionObservingBody) settle(complete bool) {
 		usage.Complete = complete
 		usage.ResponseTail = b.tail.Bytes()
 
-		go settleSession(b.info, &usage)
+		go func() {
+			defer b.info.charge.release()
+
+			settleSession(b.info, &usage)
+		}()
 	})
 }
 
