@@ -108,10 +108,11 @@ type Config struct {
 	// limit such a request is forwarded with. Zero turns both off.
 	EstimatedTokens int64 `yaml:"estimatedtokens" long:"estimatedtokens" description:"Per-request token estimate reserved on authorization to bound concurrent overdraw, and the completion limit of a request that names none. 0 turns both off"`
 
-	// PromptBytesPerToken is the body bytes counted as one prompt token.
-	// Raising it trades overdraw protection for concurrency. Zero uses the
-	// default.
-	PromptBytesPerToken int64 `yaml:"promptbytespertoken" long:"promptbytespertoken" description:"Request body bytes counted as one prompt token when sizing the reservation"`
+	// PromptBytesPerToken is the body bytes counted as one prompt token
+	// in the reservation. Raising it trades overdraw protection for
+	// concurrency, up to the four bytes per token the settle estimate
+	// counts: a value above 4 counts as 4. Zero uses the default.
+	PromptBytesPerToken int64 `yaml:"promptbytespertoken" long:"promptbytespertoken" description:"Request body bytes counted as one prompt token when sizing the reservation. A value above 4 counts as 4"`
 
 	// MaxUnauthorizedBundles caps the number of never-authorized (un-paid)
 	// bundles retained at once. When zero, the default is used.

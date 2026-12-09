@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"path/filepath"
 	"strings"
@@ -72,6 +73,13 @@ func testConfig(statePath string) *Config {
 		},
 		StatePath: statePath,
 	}
+}
+
+// outputTokens returns the bundle tokens the given completion tokens are
+// reserved and settled as at the rates of testConfig's model, where a
+// completion token costs four thirds of the blended rate.
+func outputTokens(tokens int64) int64 {
+	return completionBundleTokens(tokens, testConfig("").Models["gpt-test"])
 }
 
 // TestServerRoundTrip drives the full metering flow over gRPC: quote, mint,
@@ -726,7 +734,7 @@ func TestServerReservationEcho(t *testing.T) {
 	client := newTestClient(t, testConfig(""))
 
 	const tokenID = "ec40"
-	body := `{"model":"gpt-test","max_tokens":300,` +
+	body := `{"model":"gpt-test","max_tokens":270,` +
 		`"messages":[{"role":"user","content":"hi"}]}`
 	reqText := "POST /v1/chat/completions HTTP/1.1\r\n" +
 		"Host: backend.example\r\n" +
@@ -757,11 +765,14 @@ func TestServerReservationEcho(t *testing.T) {
 		return resp
 	}
 
-	// The request's max_tokens plus a one-token-per-byte bound on its
-	// prompt is reserved and rides back on the response.
+	// The request's max_tokens at the output rate plus a
+	// one-token-per-byte bound on its prompt is reserved and rides back
+	// on the response.
 	first := authorize()
 	require.True(t, first.Allowed)
-	require.EqualValues(t, 300+len(body), first.ReservedEstimate)
+	require.EqualValues(
+		t, outputTokens(270)+int64(len(body)), first.ReservedEstimate,
+	)
 
 	second := authorize()
 	require.True(t, second.Allowed)
@@ -789,8 +800,8 @@ func TestServerReservationEcho(t *testing.T) {
 
 	// With exact releases, no reservation residue eats the balance: two
 	// further requests still authorize (960 remaining against two fresh
-	// reservations of 381 tokens). Were the releases dropped, the 762
-	// tokens of residue would leave 198 available and deny both.
+	// reservations of 441 tokens). Were the releases dropped, the 882
+	// tokens of residue would leave 78 available and deny both.
 	require.True(t, authorize().Allowed)
 	require.True(t, authorize().Allowed)
 }
@@ -1217,11 +1228,12 @@ func TestServerTruncatedBodyReservation(t *testing.T) {
 		resp := authorizeText(t, client, tokenID, reqText)
 		require.True(t, resp.Allowed)
 		require.EqualValues(
-			t, int64(len(body))+cfg.EstimatedTokens,
+			t, int64(len(body))+outputTokens(cfg.EstimatedTokens),
 			resp.ReservedEstimate,
 		)
 		require.EqualValues(
-			t, int64((len(body)+3)/4)+cfg.EstimatedTokens,
+			t, int64((len(body)+3)/4)+
+				outputTokens(cfg.EstimatedTokens),
 			resp.SettleEstimate,
 		)
 	})
@@ -1272,7 +1284,8 @@ func TestServerTruncatedBodyReservation(t *testing.T) {
 		resp := authorizeText(t, client, tokenID, reqText)
 		require.True(t, resp.Allowed)
 		require.EqualValues(
-			t, int64(len(limitFirst))+50, resp.ReservedEstimate,
+			t, int64(len(limitFirst))+outputTokens(50),
+			resp.ReservedEstimate,
 		)
 	})
 }
@@ -1367,7 +1380,10 @@ func TestServerCompletionLimit(t *testing.T) {
 		name:      "limit past the bundle",
 		estimated: DefaultEstimatedTokens,
 		body:      `{"model":"gpt-test","max_tokens":5000000}`,
-		want:      1_000_000,
+
+		// The bundle pays for three quarters of its size in
+		// completion tokens at the output rate.
+		want: 750_000,
 	}, {
 		name:      "choices that fit",
 		estimated: DefaultEstimatedTokens,
@@ -1377,7 +1393,7 @@ func TestServerCompletionLimit(t *testing.T) {
 		name:      "choices past the bundle",
 		estimated: DefaultEstimatedTokens,
 		body:      `{"model":"gpt-test","max_tokens":400000,"n":4}`,
-		want:      250_000,
+		want:      187_500,
 	}, {
 		name: "no default configured",
 		body: `{"model":"gpt-test","messages":[]}`,
@@ -1567,7 +1583,177 @@ func TestServerReservationCountsChoices(t *testing.T) {
 
 	resp := authorizeText(t, client, tokenID, chatRequestTextRaw(body))
 	require.True(t, resp.Allowed)
-	require.EqualValues(t, len(body)+400, resp.ReservedEstimate)
+	require.EqualValues(
+		t, int64(len(body))+outputTokens(400), resp.ReservedEstimate,
+	)
+}
+
+// TestSettleEstimateNotBelowUsage checks that a response settled at the
+// estimate, for lack of a usage object, is debited no less than the same
+// response would be with one, when it used the completion length it was
+// reserved for. That holds whichever direction costs more, whether the usage
+// object splits prompt from completion or reports only a total, and with a
+// coarse promptbytespertoken.
+func TestSettleEstimateNotBelowUsage(t *testing.T) {
+	t.Parallel()
+
+	for _, rates := range []*ModelConfig{{
+		InputMsatPerToken:  1000,
+		OutputMsatPerToken: 2000,
+	}, {
+		InputMsatPerToken:  3000,
+		OutputMsatPerToken: 1000,
+	}, {
+		InputMsatPerToken:  1000,
+		OutputMsatPerToken: 1000,
+	}, {
+		InputMsatPerToken: 1000,
+	}, {
+		OutputMsatPerToken: 1000,
+	}} {
+		for _, bytesPerToken := range []int64{1, 8} {
+			testSettleEstimateNotBelowUsage(t, rates, bytesPerToken)
+		}
+	}
+}
+
+// testSettleEstimateNotBelowUsage runs TestSettleEstimateNotBelowUsage for one
+// model and one promptbytespertoken.
+func testSettleEstimateNotBelowUsage(t *testing.T, rates *ModelConfig,
+	bytesPerToken int64) {
+
+	t.Helper()
+
+	cfg := testConfig("")
+	cfg.BundleTokens = 1_000_000
+	cfg.PromptBytesPerToken = bytesPerToken
+	s := &Server{cfg: cfg}
+
+	for _, tc := range []struct {
+		maxTokens int64
+		choices   int64
+	}{{
+		maxTokens: 1,
+		choices:   1,
+	}, {
+		maxTokens: 4096,
+		choices:   1,
+	}, {
+		maxTokens: 32_000,
+		choices:   3,
+	}} {
+		body := fmt.Sprintf(`{"model":"gpt-test","max_tokens":%d,`+
+			`"n":%d,"messages":[{"role":"user","content":"%s"}]}`,
+			tc.maxTokens, tc.choices, strings.Repeat("hi ", 400))
+
+		reserve, settle, limit := s.reservationEstimate(
+			chatRequestTextRaw(body), cfg.BundleTokens, rates,
+		)
+		require.Equal(t, tc.maxTokens, limit)
+
+		// The reservation counts the prompt at the configured bytes
+		// per token, and never below the settle estimate's four.
+		size := int64(len(body))
+		completion := completionBundleTokens(limit*tc.choices, rates)
+		settlePrompt := promptBundleTokens(
+			ceilDiv(size, settleBytesPerToken), rates,
+		)
+		prompt := max(promptBundleTokens(
+			ceilDiv(size, bytesPerToken), rates,
+		), settlePrompt)
+		require.Equal(t, prompt+completion, reserve)
+		require.Equal(t, settlePrompt+completion, settle)
+
+		// The same response with usage: the prompt the estimate
+		// assumes, and every choice at the completion limit.
+		counts := &usageCounts{
+			promptTokens: ceilDiv(
+				int64(len(body)), settleBytesPerToken,
+			),
+			completionTokens: limit * tc.choices,
+			hasSplit:         true,
+		}
+		withUsage, ok := weightedDebit(counts, rates)
+		require.True(t, ok)
+		require.GreaterOrEqual(t, settle, withUsage, body)
+
+		// A usage object with only a total is debited as it is.
+		total := counts.promptTokens + counts.completionTokens
+		require.GreaterOrEqual(t, settle, total, body)
+	}
+}
+
+// TestCompletionBundleTokens checks the conversion between completion tokens
+// and bundle tokens in both directions, and that it rounds against the buyer.
+func TestCompletionBundleTokens(t *testing.T) {
+	t.Parallel()
+
+	// Output costs four thirds of the blended rate.
+	rates := &ModelConfig{
+		InputMsatPerToken:  1000,
+		OutputMsatPerToken: 2000,
+	}
+	require.EqualValues(t, 4, completionBundleTokens(3, rates))
+	require.EqualValues(t, 2, completionBundleTokens(1, rates))
+	require.EqualValues(t, 0, completionBundleTokens(0, rates))
+	require.EqualValues(t, 3, completionTokensWithin(4, rates))
+	require.EqualValues(t, 0, completionTokensWithin(1, rates))
+
+	// What a budget pays for never costs more than the budget.
+	for budget := int64(0); budget < 500; budget++ {
+		tokens := completionTokensWithin(budget, rates)
+		require.LessOrEqual(
+			t, completionBundleTokens(tokens, rates), budget,
+		)
+	}
+
+	// Without rates, or with rates that give no weight, a completion
+	// token is one bundle token.
+	require.EqualValues(t, 7, completionBundleTokens(7, nil))
+	require.EqualValues(t, 7, completionTokensWithin(7, nil))
+	require.EqualValues(t, 7, completionBundleTokens(7, &ModelConfig{}))
+	require.EqualValues(t, 7, completionTokensWithin(7, &ModelConfig{}))
+
+	// So is one whose direction has no rate, although a usage report
+	// would debit it nothing.
+	inputOnly := &ModelConfig{InputMsatPerToken: 1000}
+	require.EqualValues(t, 7, completionBundleTokens(7, inputOnly))
+	require.EqualValues(t, 7, completionTokensWithin(7, inputOnly))
+	outputOnly := &ModelConfig{OutputMsatPerToken: 1000}
+	require.EqualValues(t, 7, promptBundleTokens(7, outputOnly))
+	require.EqualValues(t, 7, promptBundleTokens(7, nil))
+
+	// A token is never counted as less than one bundle token, since a
+	// usage report with only a total debits it as one. Where input costs
+	// more than output, a completion token's own rate is below that and
+	// a prompt token's is above it.
+	inputHeavy := &ModelConfig{
+		InputMsatPerToken:  3000,
+		OutputMsatPerToken: 1000,
+	}
+	require.EqualValues(t, 3, completionBundleTokens(3, inputHeavy))
+	require.EqualValues(t, 4, completionTokensWithin(4, inputHeavy))
+	require.EqualValues(t, 5, promptBundleTokens(3, inputHeavy))
+	require.EqualValues(t, 3, promptBundleTokens(3, rates))
+}
+
+// TestReservationEstimateLargeCeiling checks that the prompt and completion
+// parts of a ceiling past half the int64 range do not add up past it and wrap
+// into a tiny reservation.
+func TestReservationEstimateLargeCeiling(t *testing.T) {
+	t.Parallel()
+
+	const ceiling = int64(math.MaxInt64)
+
+	s := &Server{cfg: testConfig("")}
+	body := fmt.Sprintf(`{"model":"gpt-test","max_tokens":%d,`+
+		`"messages":[]}`, ceiling)
+
+	reserve, settle, _ := s.reservationEstimate(
+		chatRequestTextRaw(body), ceiling, nil,
+	)
+	require.Equal(t, ceiling, reserve)
+	require.Equal(t, ceiling, settle)
 }
 
 // TestReservationEstimateChoicesOverflow checks that a huge max_tokens times n
@@ -1584,7 +1770,7 @@ func TestReservationEstimateChoicesOverflow(t *testing.T) {
 		`"messages":[]}`, ceiling, ceiling)
 
 	got, _, limit := s.reservationEstimate(
-		chatRequestTextRaw(body), ceiling,
+		chatRequestTextRaw(body), ceiling, nil,
 	)
 	require.Equal(t, ceiling, got)
 
@@ -1614,8 +1800,8 @@ func TestServerAbandonedStreamSettlesRealistically(t *testing.T) {
 	body := largePromptBodyLimitLast(promptBytes, 1)
 	full := chatRequestTextRaw(body)
 	reqText := full[:len(full)-len(body)+prefixBytes]
-	reserve := int64(len(body) + estimated)
-	settle := int64((len(body)+3)/4 + estimated)
+	reserve := int64(len(body)) + outputTokens(estimated)
+	settle := int64((len(body)+3)/4) + outputTokens(estimated)
 
 	abandonedTail := []byte(sseChunk(
 		`{"choices":[{"delta":{"content":"hi"}}],"usage":null}`,
@@ -1799,12 +1985,13 @@ func TestServerSettlesCompleteResponseWithoutUsage(t *testing.T) {
 			`{"choices":[{"delta":{},"finish_reason":"stop"}]}`,
 		) + sseChunk(`[DONE]`),
 
-		// The settle estimate is the 200 token completion default
-		// plus a prompt token per four bytes of the 64 byte body, 216
-		// tokens. At the blended 1500 msat per token that is 324 sats,
-		// leaving 784 tokens worth 1176 sats.
-		debited:   324,
-		remaining: 1176,
+		// The settle estimate is the 200 token completion default at
+		// the output rate, 267 bundle tokens, plus a prompt token per
+		// four bytes of the 64 byte body, 283 tokens. At the blended
+		// 1500 msat per token that is 425 sats, leaving 717 tokens
+		// worth 1075 sats.
+		debited:   425,
+		remaining: 1075,
 	}, {
 		name:        "model listing without usage",
 		tokenID:     "c0de02",
@@ -1829,8 +2016,8 @@ func TestServerSettlesCompleteResponseWithoutUsage(t *testing.T) {
 		tail: sseChunk(
 			`{"choices":[{"delta":{"content":"hi"}}]}`,
 		) + sseChunk(`[DONE]`),
-		debited:   324,
-		remaining: 1176,
+		debited:   425,
+		remaining: 1075,
 	}}
 
 	for _, tc := range testCases {
@@ -1861,8 +2048,8 @@ func TestServerSettlesCompleteResponseWithoutUsage(t *testing.T) {
 			)
 			require.NoError(t, err)
 			require.True(t, auth.Allowed)
-			require.EqualValues(t, 264, auth.ReservedEstimate)
-			require.EqualValues(t, 216, auth.SettleEstimate)
+			require.EqualValues(t, 331, auth.ReservedEstimate)
+			require.EqualValues(t, 283, auth.SettleEstimate)
 
 			resp, err := client.ReportUsage(
 				ctx, &pricesrpc.ReportUsageRequest{

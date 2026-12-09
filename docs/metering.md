@@ -93,11 +93,15 @@ From then on, every authenticated request runs the same loop:
    for the prompt, which the upstream bills regardless of `max_tokens`. The
    body size is the declared `Content-Length`, so the prefix aperture
    forwards cannot shrink it; a cut body with no declared length reserves the
-   whole bundle. The reservation is a hold, not a charge. Alongside it the
-   server returns a *settle estimate*, the same completion part plus one
-   prompt token per four body bytes, capped at the reservation; with the body
-   size unknown it is the reservation, since the unseen bytes could be any
-   size. Aperture echoes both in the usage report.
+   whole bundle. Both parts are counted in bundle tokens the way a usage
+   report debits them, a prompt token at the model's input rate and a
+   completion token at its output rate, and neither as less than one bundle
+   token: with an output rate twice the input rate, 300 completion tokens
+   reserve 400 bundle tokens. The reservation is a hold, not a charge.
+   Alongside it the server returns a *settle estimate*, the same completion
+   part plus one prompt token per four body bytes, capped at the reservation;
+   with the body size unknown it is the reservation, since the unseen bytes
+   could be any size. Aperture echoes both in the usage report.
 2. The request proxies to the backend, and aperture wraps the response body so
    the final bytes are captured as they pass. Nothing is buffered and nothing
    is rewritten; the wrapper keeps a bounded tail (16 KiB by default,
@@ -131,19 +135,19 @@ The reservation is sized for a completion length, and aperture holds the
 backend to it. `AuthorizeRequest` returns `completion_limit`, the completion
 tokens per choice the reservation covers: the request's own `max_tokens` (or
 the larger of it and `max_completion_tokens`), or `estimatedtokens` when it
-names none, lowered so `n` choices fit the bundle. Aperture lowers a larger
-`max_tokens` or `max_completion_tokens` in the forwarded body to that limit and
-keeps a smaller one. A body that names neither gets `max_completion_tokens` on
-a path ending in `/chat/completions` (every current OpenAI chat model accepts
-it, where reasoning models refuse `max_tokens`) and `max_tokens` on one ending
-in `/completions`; other endpoints are left alone, since an API that does not
-know the field may refuse it. A backend that ignores the field it is given is
-not held to the limit. A limit of zero or below is replaced, since some
-backends read it as no limit. A body over 64 KiB whose priced fields sit past
-the prefix the price server is sent has those fields moved to its front, so
-the price server reads the limit the backend will; a body whose priced fields
-do not fit the prefix even then is answered 400. With `estimatedtokens` set to
-0, a request that names no limit is not limited.
+names none, lowered so `n` choices at the output rate fit the bundle. Aperture
+lowers a larger `max_tokens` or `max_completion_tokens` in the forwarded body
+to that limit and keeps a smaller one. A body that names neither gets
+`max_completion_tokens` on a path ending in `/chat/completions` (every current
+OpenAI chat model accepts it, where reasoning models refuse `max_tokens`) and
+`max_tokens` on one ending in `/completions`; other endpoints are left alone,
+since an API that does not know the field may refuse it. A backend that ignores
+the field it is given is not held to the limit. A limit of zero or below is
+replaced, since some backends read it as no limit. A body over 64 KiB whose
+priced fields sit past the prefix the price server is sent has those fields
+moved to its front, so the price server reads the limit the backend will; a
+body whose priced fields do not fit the prefix even then is answered 400. With
+`estimatedtokens` set to 0, a request that names no limit is not limited.
 
 The limit only covers the completion part of the reservation. It is not
 lowered for the prompt, and it is never below 1 per choice, so a prompt close
@@ -339,12 +343,14 @@ A completed stream without usage also settles at the settle estimate. With
 aperture asking for usage this is what a buyer gets by setting
 `include_usage: false`, sending a body aperture does not edit, or using an
 upstream that ignores the option. Such a stream is billed its `max_tokens`
-(or the 4,096-token `estimatedtokens` default) however long it ran, so a buyer
-who opts out of usage and names no `max_tokens` pays the default for any
-length. Aperture honors the opt-out rather than change the shape of a stream
-the client asked for; an operator who sees this used against them can raise
-`estimatedtokens`. A stream ending in an error event costs nothing, and only
-server-sent event streams are recognized.
+(or the 4,096-token `estimatedtokens` default) at the output rate, however
+long it ran, plus the prompt at four body bytes per token. Aperture forwards
+that length as the completion limit, so for a prompt of that density, a
+stream held to the limit is billed no less than it would be with usage. A
+buyer who opts out so pays for the full length it reserved, also when the
+answer was shorter. Aperture honors the opt-out rather than change the stream
+the client asked for. A stream ending in an error event costs nothing, and
+only server-sent event streams are recognized.
 
 A complete JSON body without usage still costs nothing, with a warning:
 upstreams always report usage on a non-streaming generation, so it is a call
@@ -383,8 +389,9 @@ completion part of the reservation, and of the settle estimate for a stream
 without usage, when a request names no `max_tokens`, and the completion limit
 aperture forwards for it),
 `promptbytespertoken` (body bytes per prompt token in the reservation,
-default 1; does not bound images), `reservationttl` (how long a reservation is
-held before it is presumed leaked),
+default 1, and a value above 4 counts as 4; does not bound images),
+`reservationttl` (how long a reservation is held before it is presumed
+leaked),
 `usagetailbytes` (tail capture, up to 1 MiB), and the per-model rates.
 
 Rates can be set with `inputmsatpertoken` / `outputmsatpertoken`, in whole

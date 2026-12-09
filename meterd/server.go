@@ -368,7 +368,10 @@ func (s *Server) AuthorizeRequest(_ context.Context,
 	// spent on a more expensive model. The booked model is authoritative,
 	// and an unresolvable model fails closed: a model the rate source does
 	// not know cannot be proxied upstream on another model's bundle.
-	ceiling := s.cfg.BundleTokens
+	var (
+		ceiling = s.cfg.BundleTokens
+		rates   *ModelConfig
+	)
 	booked, known := s.store.Get(req.TokenId)
 	if known {
 		requested, determinate := modelFromRequestText(
@@ -412,13 +415,20 @@ func (s *Server) AuthorizeRequest(_ context.Context,
 		}
 
 		ceiling = s.rates.BundleTokens(booked.Model)
+
+		// A bundle whose model no longer resolves is estimated in raw
+		// tokens, as its usage is debited.
+		_, r, err := s.rates.ResolveModel(booked.Model)
+		if err == nil {
+			rates = r
+		}
 	}
 
 	// The reservation covers the prompt as well as the completion. The
 	// settle estimate is the realistic cost a response without usage is
 	// debited, kept apart from the generous bound used for admission.
 	estimate, settle, limit := s.reservationEstimate(
-		req.HttpRequestText, ceiling,
+		req.HttpRequestText, ceiling, rates,
 	)
 
 	auth, found, err := s.store.Authorize(req.TokenId, estimate)
@@ -533,13 +543,20 @@ func (s *Server) completionEstimate(maxTokens int64) int64 {
 // debited a realistic figure rather than the admission bound. With the size
 // unknown it equals the reservation.
 //
+// Both parts are counted in bundle tokens at the given rates, the way a
+// usage report debits them: a prompt token at the input rate and a completion
+// token at the output rate, and neither as less than one bundle token, which
+// is what a report with only a total debits. A response without usage is so
+// not settled below one with it, for the prompt length assumed here. Without
+// rates a token counts as one bundle token.
+//
 // The completion limit is the completion estimate, lowered so n choices fit
 // the ceiling. Aperture caps the forwarded request at it, since a request that
 // names no max_tokens could otherwise generate far more than the default it
 // was reserved at. It is zero, leaving the request as sent, only when the
 // completion estimate is.
-func (s *Server) reservationEstimate(httpRequestText string,
-	ceiling int64) (int64, int64, int64) {
+func (s *Server) reservationEstimate(httpRequestText string, ceiling int64,
+	rates *ModelConfig) (int64, int64, int64) {
 
 	if ceiling <= 0 {
 		ceiling = s.cfg.BundleTokens
@@ -556,29 +573,38 @@ func (s *Server) reservationEstimate(httpRequestText string,
 	// An unknown size leaves both prompt parts at the ceiling: the bytes
 	// past the forwarded prefix are unseen, and settling on the prefix
 	// alone would let a large chunked body go for the price of 64 KiB.
+	// The reservation's prompt is never below the settle estimate's, so
+	// a coarse promptbytespertoken cannot cap what a response settles at.
 	prompt, settlePrompt := ceiling, ceiling
 	if size, known := requestBodySize(httpRequestText); known {
-		prompt = ceilDiv(size, bytesPerToken)
-		settlePrompt = ceilDiv(size, settleBytesPerToken)
+		settlePrompt = promptBundleTokens(
+			ceilDiv(size, settleBytesPerToken), rates,
+		)
+		prompt = max(promptBundleTokens(
+			ceilDiv(size, bytesPerToken), rates,
+		), settlePrompt)
 	}
 
-	// Each of n choices can generate up to the completion ceiling.
+	// Each of n choices can generate up to the completion limit. The
+	// ceiling pays for budget completion tokens at the output rate.
 	// Compare by division so the product cannot overflow.
 	maxTokens, choices := completionFromRequestText(httpRequestText)
-	completion := min(max(s.completionEstimate(maxTokens), 0), ceiling)
-	limit := completion
-	if choices > 1 {
-		if completion > ceiling/choices {
-			completion = ceiling
-			limit = max(ceiling/choices, 1)
-		} else {
-			completion *= choices
-		}
+	choices = max(choices, 1)
+	budget := completionTokensWithin(ceiling, rates)
+	limit := max(s.completionEstimate(maxTokens), 0)
+	completion := ceiling
+	if limit > budget/choices {
+		limit = max(budget/choices, 1)
+	} else {
+		completion = min(
+			completionBundleTokens(limit*choices, rates), ceiling,
+		)
 	}
 
-	// Clamp each part before adding so the sum cannot overflow.
-	reserve := max(min(min(prompt, ceiling)+completion, ceiling), 1)
-	settle := max(min(min(settlePrompt, ceiling)+completion, reserve), 1)
+	// Take each sum without adding past the ceiling, so it cannot
+	// overflow.
+	reserve := max(min(prompt, ceiling-completion)+completion, 1)
+	settle := max(min(settlePrompt, reserve-completion)+completion, 1)
 
 	return reserve, settle, limit
 }
