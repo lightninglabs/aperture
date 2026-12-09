@@ -92,12 +92,12 @@ From then on, every authenticated request runs the same loop:
    `estimatedtokens`, default 4,096) plus one token per byte of request body
    for the prompt, which the upstream bills regardless of `max_tokens`. The
    body size is the declared `Content-Length`, so the prefix aperture
-   forwards cannot shrink it; a cut body with no declared length reserves the
-   whole bundle. Both parts are counted in bundle tokens the way a usage
-   report debits them, a prompt token at the model's input rate and a
-   completion token at its output rate, and neither as less than one bundle
-   token: with an output rate twice the input rate, 300 completion tokens
-   reserve 400 bundle tokens. The reservation is a hold, not a charge.
+   forwards cannot shrink it; a cut body with no declared length reserves
+   what is left of the bundle. Both parts are counted in bundle tokens the
+   way a usage report debits them, a prompt token at the model's input rate
+   and a completion token at its output rate, and neither as less than one
+   bundle token: with an output rate twice the input rate, 300 completion
+   tokens reserve 400 bundle tokens. The reservation is a hold, not a charge.
    Alongside it the server returns a *settle estimate*, the same completion
    part plus one prompt token per four body bytes, capped at the reservation;
    with the body size unknown it is the reservation, since the unseen bytes
@@ -135,24 +135,31 @@ The reservation is sized for a completion length, and aperture holds the
 backend to it. `AuthorizeRequest` returns `completion_limit`, the completion
 tokens per choice the reservation covers: the request's own `max_tokens` (or
 the larger of it and `max_completion_tokens`), or `estimatedtokens` when it
-names none, lowered so `n` choices at the output rate fit the bundle. Aperture
-lowers a larger `max_tokens` or `max_completion_tokens` in the forwarded body
-to that limit and keeps a smaller one. A body that names neither gets
-`max_completion_tokens` on a path ending in `/chat/completions` (every current
-OpenAI chat model accepts it, where reasoning models refuse `max_tokens`) and
-`max_tokens` on one ending in `/completions`; other endpoints are left alone,
-since an API that does not know the field may refuse it. A backend that ignores
-the field it is given is not held to the limit. A limit of zero or below is
-replaced, since some backends read it as no limit. A body over 64 KiB whose
-priced fields sit past the prefix the price server is sent has those fields
-moved to its front, so the price server reads the limit the backend will; a
-body whose priced fields do not fit the prefix even then is answered 400. With
-`estimatedtokens` set to 0, a request that names no limit is not limited.
+names none, lowered so the prompt and `n` choices fit what is left of the
+bundle. Aperture lowers a larger `max_tokens` or `max_completion_tokens` in the
+forwarded body to that limit and keeps a smaller one. A body that names neither
+gets `max_completion_tokens` on a path ending in `/chat/completions` (every
+current OpenAI chat model accepts it, where reasoning models refuse
+`max_tokens`) and `max_tokens` on one ending in `/completions`; other endpoints
+are left alone, since an API that does not know the field may refuse it. A
+backend that ignores the field it is given is not held to the limit. A limit of
+zero or below is replaced, since some backends read it as no limit. A body over
+64 KiB whose priced fields sit past the prefix the price server is sent has
+those fields moved to its front, so the price server reads the limit the
+backend will; a body whose priced fields do not fit the prefix even then is
+answered 400. With `estimatedtokens` set to 0, a request that names no limit is
+not limited.
 
-The limit only covers the completion part of the reservation. It is not
-lowered for the prompt, and it is never below 1 per choice, so a prompt close
-to the bundle size, or an `n` larger than the bundle, can still use more than
-was reserved. The difference is debited when the usage is reported.
+The limit is sized against what is left of the bundle, not its size: what
+the prompt, at one token per four body bytes, leaves of the balance pays for
+the completion at the output rate, shared between the `n` choices. A request
+near the end of a bundle so gets a shorter answer instead of one the balance
+does not pay for. A body whose size is not known is held to what the bytes
+the price server sees leave. The limit is never below 1 per choice, and a
+request alone on its bundle is admitted whatever is left, so a prompt larger
+than the balance, or an `n` larger than it, can still use more than is left.
+The difference is debited when the usage is reported. A bundle should hold
+several times the largest request a service expects.
 
 The price server reads `model`, `max_tokens`, `max_completion_tokens` and
 `n` from the top level of the body by exact key, the way most backends read
@@ -315,8 +322,8 @@ receives. A client that sets `include_usage` explicitly, even to `false`, is
 left alone, and so are non-JSON, non-streaming, and unmetered
 requests. Any metered JSON body aperture reads in full
 this way is forwarded with a `Content-Length`, so a chunked upload is sized
-from its real length instead of reserving, and settling at, the whole bundle.
-The captured tail is
+from its real length instead of reserving, and settling at, what is left of
+the bundle. The captured tail is
 parsed accordingly: the extractor walks the `data:` lines, takes the last
 usage-bearing chunk, and falls back to brace-matching a usage object out of a
 tail that got truncated mid-line. Aperture also strips the client's

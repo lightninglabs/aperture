@@ -1381,9 +1381,10 @@ func TestServerCompletionLimit(t *testing.T) {
 		estimated: DefaultEstimatedTokens,
 		body:      `{"model":"gpt-test","max_tokens":5000000}`,
 
-		// The bundle pays for three quarters of its size in
-		// completion tokens at the output rate.
-		want: 750_000,
+		// What the 11 token prompt leaves of the bundle pays for
+		// three quarters of it in completion tokens at the output
+		// rate.
+		want: 749_991,
 	}, {
 		name:      "choices that fit",
 		estimated: DefaultEstimatedTokens,
@@ -1393,7 +1394,7 @@ func TestServerCompletionLimit(t *testing.T) {
 		name:      "choices past the bundle",
 		estimated: DefaultEstimatedTokens,
 		body:      `{"model":"gpt-test","max_tokens":400000,"n":4}`,
-		want:      187_500,
+		want:      187_497,
 	}, {
 		name: "no default configured",
 		body: `{"model":"gpt-test","messages":[]}`,
@@ -1419,6 +1420,324 @@ func TestServerCompletionLimit(t *testing.T) {
 			require.Equal(t, tc.want, resp.CompletionLimit)
 		})
 	}
+}
+
+// TestServerCompletionLimitFollowsBalance checks that the completion limit of
+// a request is sized against what is left of its bundle, not the bundle's
+// size, so a response that uses the whole limit does not overdraw it. With
+// less left than the prompt costs, the limit is one token.
+func TestServerCompletionLimitFollowsBalance(t *testing.T) {
+	t.Parallel()
+
+	cfg := testConfig("")
+	cfg.BundleTokens = 100_000
+	client := newTestClient(t, cfg)
+
+	const tokenID = "ba1a"
+	bookTestBundle(t, client, tokenID)
+
+	// A prompt of about 120 tokens at the settle estimate's figure, and
+	// a completion limit far past the bundle.
+	body := largePromptBody(400, 5_000_000)
+	reqText := chatRequestTextRaw(body)
+	promptTokens := ceilDiv(int64(len(body)), settleBytesPerToken)
+
+	// spend debits the bundle with one authorized request and its usage
+	// report.
+	spend := func(tokens int64) {
+		t.Helper()
+
+		first := authorizeText(t, client, tokenID, reqText)
+		require.True(t, first.Allowed)
+
+		tail := fmt.Sprintf(`{"usage":{"total_tokens":%d}}`, tokens)
+		_, err := client.ReportUsage(
+			t.Context(), &pricesrpc.ReportUsageRequest{
+				TokenId:          tokenID,
+				HttpStatus:       200,
+				ContentType:      "application/json",
+				Complete:         true,
+				ResponseTail:     []byte(tail),
+				ReservedEstimate: first.ReservedEstimate,
+			},
+		)
+		require.NoError(t, err)
+	}
+
+	// Leave 10,000 tokens.
+	const left = 10_000
+	spend(cfg.BundleTokens - left)
+
+	resp := authorizeText(t, client, tokenID, reqText)
+	require.True(t, resp.Allowed)
+	require.LessOrEqual(t, resp.ReservedEstimate, int64(left))
+
+	// The limit is what the balance pays for after the prompt, and a
+	// response that uses all of it is debited no more than is left.
+	rates := cfg.Models["gpt-test"]
+	require.Equal(
+		t, completionTokensWithin(left-promptTokens, rates),
+		resp.CompletionLimit,
+	)
+	debit, ok := weightedDebit(&usageCounts{
+		promptTokens:     promptTokens,
+		completionTokens: resp.CompletionLimit,
+		hasSplit:         true,
+	}, rates)
+	require.True(t, ok)
+	require.LessOrEqual(t, debit, int64(left))
+
+	// Release that reservation, leaving 50 tokens: less than the prompt
+	// costs. The request is still admitted, held to one token.
+	tail := fmt.Sprintf(`{"usage":{"total_tokens":%d}}`, left-50)
+	_, err := client.ReportUsage(
+		t.Context(), &pricesrpc.ReportUsageRequest{
+			TokenId:          tokenID,
+			HttpStatus:       200,
+			ContentType:      "application/json",
+			Complete:         true,
+			ResponseTail:     []byte(tail),
+			ReservedEstimate: resp.ReservedEstimate,
+		},
+	)
+	require.NoError(t, err)
+
+	last := authorizeText(t, client, tokenID, reqText)
+	require.True(t, last.Allowed)
+	require.EqualValues(t, 1, last.CompletionLimit)
+	require.LessOrEqual(t, last.ReservedEstimate, int64(50))
+}
+
+// reportBeforeAuthorize is a store that runs a hook once between the balance
+// read and the reservation of one AuthorizeRequest, which is where the usage
+// report of another request on the bundle can land.
+type reportBeforeAuthorize struct {
+	Store
+
+	hook func()
+}
+
+// Authorize runs the hook, if one is set, and then reserves.
+func (s *reportBeforeAuthorize) Authorize(tokenID string,
+	estimate int64) (Authorization, bool, error) {
+
+	if hook := s.hook; hook != nil {
+		s.hook = nil
+		hook()
+	}
+
+	return s.Store.Authorize(tokenID, estimate)
+}
+
+// TestServerCompletionLimitAfterConcurrentReport checks that a request whose
+// balance drops between the read it is sized on and its reservation is held
+// to the balance it was admitted on, not the one it read.
+func TestServerCompletionLimitAfterConcurrentReport(t *testing.T) {
+	t.Parallel()
+
+	cfg := testConfig("")
+	cfg.BundleTokens = 100_000
+
+	inner, err := NewJSONStore(JSONStoreConfig{})
+	require.NoError(t, err)
+	store := &reportBeforeAuthorize{Store: inner}
+	client := newTestClient(t, cfg, WithStore(store))
+
+	const tokenID = "5ec1"
+	bookTestBundle(t, client, tokenID)
+
+	// Both requests ask for far more than the bundle.
+	body := largePromptBody(400, 5_000_000)
+	reqText := chatRequestTextRaw(body)
+	promptTokens := ceilDiv(int64(len(body)), settleBytesPerToken)
+
+	// The first is alone on the bundle and reserves all of it.
+	first := authorizeText(t, client, tokenID, reqText)
+	require.True(t, first.Allowed)
+	require.EqualValues(t, cfg.BundleTokens, first.ReservedEstimate)
+
+	// Its report, which leaves 10,000 tokens, lands after the second
+	// request read the full balance and before it reserves.
+	const left = 10_000
+	var reportErr error
+	store.hook = func() {
+		tail := fmt.Sprintf(`{"usage":{"total_tokens":%d}}`,
+			cfg.BundleTokens-left)
+		_, reportErr = client.ReportUsage(
+			t.Context(), &pricesrpc.ReportUsageRequest{
+				TokenId:          tokenID,
+				HttpStatus:       200,
+				ContentType:      "application/json",
+				Complete:         true,
+				ResponseTail:     []byte(tail),
+				ReservedEstimate: first.ReservedEstimate,
+			},
+		)
+	}
+
+	second := authorizeText(t, client, tokenID, reqText)
+	require.NoError(t, reportErr)
+	require.True(t, second.Allowed)
+	require.Nil(t, store.hook)
+
+	// It reserved what it read, and is held to what was left.
+	rates := cfg.Models["gpt-test"]
+	require.EqualValues(t, cfg.BundleTokens, second.ReservedEstimate)
+	require.Equal(
+		t, completionTokensWithin(left-promptTokens, rates),
+		second.CompletionLimit,
+	)
+	require.LessOrEqual(t, second.SettleEstimate, int64(left))
+}
+
+// TestServerCompletionLimitUnknownSize checks that a body whose size the
+// price server cannot see is still held to what the bytes it does see leave
+// of the bundle.
+func TestServerCompletionLimitUnknownSize(t *testing.T) {
+	t.Parallel()
+
+	cfg := testConfig("")
+	cfg.BundleTokens = 100_000
+	client := newTestClient(t, cfg)
+
+	const (
+		tokenID = "c0de"
+		prefix  = 64 * 1024
+	)
+	bookTestBundle(t, client, tokenID)
+
+	// A chunked body with no declared length, cut at the prefix aperture
+	// forwards.
+	body := largePromptBody(70_000, 5_000_000)
+	resp := authorizeText(
+		t, client, tokenID, "POST /v1/chat/completions HTTP/1.1\r\n"+
+			"Host: backend.example\r\n"+
+			"Content-Type: text/plain\r\n"+
+			"Transfer-Encoding: chunked\r\n"+
+			"\r\n"+body[:prefix],
+	)
+	require.True(t, resp.Allowed)
+	require.EqualValues(t, cfg.BundleTokens, resp.ReservedEstimate)
+	require.EqualValues(t, cfg.BundleTokens, resp.SettleEstimate)
+
+	rates := cfg.Models["gpt-test"]
+	seen := ceilDiv(prefix, settleBytesPerToken)
+	require.Equal(
+		t, completionTokensWithin(cfg.BundleTokens-seen, rates),
+		resp.CompletionLimit,
+	)
+
+	// The same cut body with a declared length is held to what the whole
+	// prompt leaves.
+	const declaredID = "c0df"
+	bookTestBundle(t, client, declaredID)
+
+	whole := chatRequestTextRaw(body)
+	declared := authorizeText(
+		t, client, declaredID, whole[:len(whole)-len(body)+prefix],
+	)
+	require.True(t, declared.Allowed)
+
+	prompt := ceilDiv(int64(len(body)), settleBytesPerToken)
+	require.Equal(
+		t, completionTokensWithin(cfg.BundleTokens-prompt, rates),
+		declared.CompletionLimit,
+	)
+}
+
+// TestReservationEstimateAtBudget checks that a completion that exactly fits
+// what the prompt leaves of the ceiling is reserved at its own size, not at
+// the whole ceiling.
+func TestReservationEstimateAtBudget(t *testing.T) {
+	t.Parallel()
+
+	// A ceiling the budget's cost does not round up to, so the two
+	// reservations below differ.
+	const ceiling = int64(1002)
+
+	cfg := testConfig("")
+	cfg.PromptBytesPerToken = settleBytesPerToken
+	s := &Server{cfg: cfg}
+	rates := cfg.Models["gpt-test"]
+
+	// Any three-digit max_tokens gives a body of this length.
+	bodyFor := func(maxTokens int64) string {
+		return fmt.Sprintf(`{"model":"gpt-test","max_tokens":%d,`+
+			`"messages":[]}`, maxTokens)
+	}
+	prompt := ceilDiv(int64(len(bodyFor(100))), settleBytesPerToken)
+	budget := completionTokensWithin(ceiling-prompt, rates)
+	require.Len(t, bodyFor(budget), len(bodyFor(100)))
+
+	want := prompt + completionBundleTokens(budget, rates)
+	require.Less(t, want, ceiling)
+
+	reserve, settle, limit := s.reservationEstimate(
+		chatRequestTextRaw(bodyFor(budget)), ceiling, rates,
+	)
+	require.Equal(t, budget, limit)
+	require.Equal(t, want, reserve)
+	require.Equal(t, want, settle)
+
+	// One token more does not fit: it is lowered, and the whole ceiling
+	// is reserved.
+	reserve, settle, limit = s.reservationEstimate(
+		chatRequestTextRaw(bodyFor(budget+1)), ceiling, rates,
+	)
+	require.Equal(t, budget, limit)
+	require.Equal(t, ceiling, reserve)
+	require.Equal(t, ceiling, settle)
+}
+
+// TestReservationEstimatePromptAtInputRate checks that, for a model whose
+// input costs more than its output, the prompt is taken off the completion
+// budget at the input rate, the way a usage report debits it.
+func TestReservationEstimatePromptAtInputRate(t *testing.T) {
+	t.Parallel()
+
+	const ceiling = int64(10_000)
+
+	s := &Server{cfg: testConfig("")}
+	rates := &ModelConfig{
+		InputMsatPerToken:  3000,
+		OutputMsatPerToken: 1000,
+	}
+
+	body := largePromptBody(4000, 5_000_000)
+	promptTokens := ceilDiv(int64(len(body)), settleBytesPerToken)
+	prompt := promptBundleTokens(promptTokens, rates)
+	require.Greater(t, prompt, promptTokens)
+
+	reserve, settle, limit := s.reservationEstimate(
+		chatRequestTextRaw(body), ceiling, rates,
+	)
+	require.Equal(t, ceiling, reserve)
+	require.Equal(t, ceiling, settle)
+	require.Equal(t, completionTokensWithin(ceiling-prompt, rates), limit)
+
+	// A response that uses the whole limit is debited no more than the
+	// ceiling.
+	debit, ok := weightedDebit(&usageCounts{
+		promptTokens:     promptTokens,
+		completionTokens: limit,
+		hasSplit:         true,
+	}, rates)
+	require.True(t, ok)
+	require.LessOrEqual(t, debit, ceiling)
+}
+
+// TestBalanceCeiling checks the ceiling a request is sized against.
+func TestBalanceCeiling(t *testing.T) {
+	t.Parallel()
+
+	require.EqualValues(t, 40, balanceCeiling(100, 40))
+	require.EqualValues(t, 100, balanceCeiling(100, 400))
+
+	// A spent bundle leaves the ceiling alone, and a rate source that
+	// names no bundle size leaves the balance.
+	require.EqualValues(t, 100, balanceCeiling(100, 0))
+	require.EqualValues(t, 100, balanceCeiling(100, -5))
+	require.EqualValues(t, 40, balanceCeiling(0, 40))
 }
 
 // TestServerConcurrentRequestsWithoutLimit checks that requests naming no
