@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"net"
 	"net/http"
@@ -183,7 +182,15 @@ func run() error {
 
 	errChan := make(chan error)
 	a := NewAperture(cfg)
-	if err := a.Start(errChan, interceptor.ShutdownChannel()); err != nil {
+	err = a.Start(errChan, interceptor.ShutdownChannel())
+	switch {
+	// A shutdown while Start waits for a backend's TLS certificate is a
+	// normal shutdown.
+	case errors.Is(err, proxy.ErrBackendCertWaitStopped):
+		log.Infof("Received interrupt signal, shutting down aperture.")
+		return a.Stop()
+
+	case err != nil:
 		return fmt.Errorf("unable to start aperture: %v", err)
 	}
 
@@ -344,6 +351,23 @@ func (a *Aperture) Start(errChan chan error, shutdown <-chan struct{}) error {
 
 	log.Infof("Using %v as database backend", a.cfg.DatabaseBackend)
 
+	// Load persisted services from the database and merge with config
+	// file services. DB services take precedence (by name) over config
+	// file services so that runtime changes survive restarts.
+	initialServices := mergeServicesFromDB(a.cfg.Services, svcStore)
+
+	// A backend may write its TLS certificate only once it is up, so wait
+	// for it rather than fail. The challenger and the admin listener are
+	// set up after this: the challenger reports errors on errChan, which
+	// is only read once Start returns, and the admin listener is only
+	// served once the proxy exists.
+	err = proxy.WaitForBackendCerts(
+		initialServices, a.cfg.BackendCertTimeout, shutdown,
+	)
+	if err != nil {
+		return err
+	}
+
 	challengerOpts := challengerOptions(a.cfg, txnStore)
 
 	if !a.cfg.Authenticator.Disable {
@@ -445,11 +469,6 @@ func (a *Aperture) Start(errChan chan error, shutdown <-chan struct{}) error {
 			}
 		}
 	}
-
-	// Load persisted services from the database and merge with config
-	// file services. DB services take precedence (by name) over config
-	// file services so that runtime changes survive restarts.
-	initialServices := mergeServicesFromDB(a.cfg.Services, svcStore)
 
 	// Create a synchronized services holder so the admin server can
 	// safely read and update the service list concurrently with the
@@ -2250,17 +2269,21 @@ func createHashMailServer(cfg *Config) ([]proxy.LocalService, func(), error) {
 	return localServices, proxyCleanup, nil
 }
 
-// cleanup closes the given server and shuts down the log rotator.
-func cleanup(server io.Closer, proxy io.Closer) {
-	if err := proxy.Close(); err != nil {
-		log.Errorf("Error terminating proxy: %v", err)
+// cleanup closes the given server and proxy, and shuts down the log rotator.
+// Either may be nil when Start returned before creating it.
+func cleanup(server *http.Server, p *proxy.Proxy) {
+	if p != nil {
+		if err := p.Close(); err != nil {
+			log.Errorf("Error terminating proxy: %v", err)
+		}
 	}
-	err := server.Close()
-	if err != nil {
-		log.Errorf("Error closing server: %v", err)
+	if server != nil {
+		if err := server.Close(); err != nil {
+			log.Errorf("Error closing server: %v", err)
+		}
 	}
 	log.Info("Shutdown complete")
-	err = logWriter.Close()
+	err := logWriter.Close()
 	if err != nil {
 		log.Errorf("Could not close log rotator: %v", err)
 	}

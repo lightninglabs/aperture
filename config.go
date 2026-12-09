@@ -49,6 +49,9 @@ const (
 	// defaultWriteStallTimeout is the default WriteStallTimeout.
 	defaultWriteStallTimeout = time.Minute
 
+	// defaultBackendCertTimeout is the default BackendCertTimeout.
+	defaultBackendCertTimeout = 5 * time.Minute
+
 	// defaultWsPingInterval is the default interval at which we send
 	// WebSocket-level pings to connected clients. This keeps the
 	// connection alive through intermediary proxies and load balancers
@@ -361,6 +364,10 @@ type Config struct {
 	// client may block when WriteTimeout is zero.
 	WriteStallTimeout time.Duration `long:"writestalltimeout" description:"The maximum amount of time a single write to a client may block when writetimeout is 0. Over HTTP/2, a connection that takes none of the data waiting for it for this long is closed. Set to 0s to disable."`
 
+	// BackendCertTimeout is the longest time to wait at startup for the
+	// TLS certificate of an https backend service to be written.
+	BackendCertTimeout time.Duration `long:"backendcerttimeout" description:"The longest time to wait at startup for the TLS certificate of an https backend service to be written. Set to 0s to wait forever."`
+
 	// InvoiceBatchSize is the number of invoices to fetch in a single
 	// request.
 	InvoiceBatchSize int `long:"invoicebatchsize" description:"The number of invoices to fetch in a single request."`
@@ -431,6 +438,10 @@ func (c *Config) validate() error {
 	if c.WriteStallTimeout < 0 {
 		return fmt.Errorf("writestalltimeout must not be negative, " +
 			"use 0s to disable it")
+	}
+	if c.BackendCertTimeout < 0 {
+		return fmt.Errorf("backendcerttimeout must not be negative, " +
+			"use 0s to wait forever")
 	}
 
 	if c.MaxConcurrentChallenges < 0 {
@@ -504,6 +515,7 @@ func NewConfig() *Config {
 		ReadTimeout:             defaultReadTimeout,
 		WriteTimeout:            defaultWriteTimeout,
 		WriteStallTimeout:       defaultWriteStallTimeout,
+		BackendCertTimeout:      defaultBackendCertTimeout,
 		WsPingInterval:          defaultWsPingInterval,
 		WsPongWait:              defaultWsPongWait,
 		InvoiceBatchSize:        defaultInvoiceBatchSize,

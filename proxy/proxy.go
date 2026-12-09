@@ -1483,8 +1483,8 @@ func certPool(services []*Service) (*x509.CertPool, error) {
 		}
 
 		if !cp.AppendCertsFromPEM(b) {
-			return nil, fmt.Errorf("credentials: failed to " +
-				"append certificate")
+			return nil, fmt.Errorf("%w: %s", errBadBackendCert,
+				service.TLSCertPath)
 		}
 	}
 
