@@ -71,6 +71,10 @@ const (
 	// Reports run detached from the request context, which is already done
 	// by the time the response body has been fully copied.
 	reportTimeout = 30 * time.Second
+
+	// sessionQuoteTimeout is the maximum time the pricer may take to quote
+	// a session request before it is forwarded.
+	sessionQuoteTimeout = 10 * time.Second
 )
 
 // reportSchedule bounds the retry behavior of a usage report: how many times

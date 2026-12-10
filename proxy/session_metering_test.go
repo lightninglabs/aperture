@@ -2,6 +2,8 @@ package proxy
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -22,6 +24,15 @@ type fakeSessionPricer struct {
 	quote    *pricer.SessionQuote
 	quoteErr error
 
+	// price, if set, is the GetPrice answer in place of the default.
+	price int64
+
+	// quotedFields are the request fields of the last quote.
+	quotedFields *pricer.RequestFields
+
+	// onQuote, if set, runs as each quote is given.
+	onQuote func()
+
 	cost      int64
 	settleErr error
 
@@ -40,6 +51,10 @@ func newFakeSessionPricer() *fakeSessionPricer {
 func (f *fakeSessionPricer) GetPrice(_ context.Context,
 	_ *http.Request) (int64, error) {
 
+	if f.price != 0 {
+		return f.price, nil
+	}
+
 	return 11_500, nil
 }
 
@@ -48,7 +63,13 @@ func (f *fakeSessionPricer) Close() error {
 }
 
 func (f *fakeSessionPricer) QuoteSession(_ context.Context, _ *http.Request,
-	_ string, _ string) (*pricer.SessionQuote, error) {
+	_ string, _ string, fields *pricer.RequestFields) (*pricer.SessionQuote,
+	error) {
+
+	f.quotedFields = fields
+	if f.onQuote != nil {
+		f.onQuote()
+	}
 
 	if f.quoteErr != nil {
 		return nil, f.quoteErr
@@ -87,6 +108,20 @@ type fakeSessionSettler struct {
 	present   bool
 	checks    int
 
+	// lookupErr, if set, is what looking up a bearer credential the
+	// authenticator minted fails with, as on a store failure.
+	lookupErr error
+
+	// balance is what ChargeSessionRequest can still deduct, and
+	// chargeErr, if set, is what it fails with instead.
+	balance   int64
+	chargeErr error
+
+	// extraCharges records each extra charge that went through, and
+	// challenges each session challenge asked for, by service and price.
+	extraCharges []int64
+	challenges   []string
+
 	err error
 
 	mu          sync.Mutex
@@ -98,6 +133,7 @@ func newFakeSessionSettler() *fakeSessionSettler {
 		sessionID:   "session-abc",
 		charged:     7,
 		present:     true,
+		balance:     1_000,
 		settlements: make(chan settlement, 1),
 	}
 }
@@ -116,19 +152,35 @@ func (f *fakeSessionSettler) FreshChallengeHeader(_ string,
 	return make(http.Header), nil
 }
 
-func (f *fakeSessionSettler) BearerSessionID(_ context.Context,
-	_ *http.Header) (string, int64, bool) {
+func (f *fakeSessionSettler) BearerSessionID(ctx context.Context,
+	_ *http.Header) (string, int64, error) {
 
 	f.checks++
+
 	if !f.present {
-		return "", 0, false
+		return "", 0, auth.ErrNoSessionBearer
+	}
+	if f.lookupErr != nil {
+		return "", 0, f.lookupErr
 	}
 
-	return f.sessionID, f.charged, true
+	// The real lookup reads the session store, which fails on a canceled
+	// context.
+	if err := ctx.Err(); err != nil {
+		return "", 0, err
+	}
+
+	return f.sessionID, f.charged, nil
 }
 
-func (f *fakeSessionSettler) SettleSessionRequest(_ context.Context,
+func (f *fakeSessionSettler) SettleSessionRequest(ctx context.Context,
 	sessionID string, chargedSats, actualSats int64) error {
+
+	// The session store runs every write in a transaction, which a
+	// canceled context cannot begin.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -143,6 +195,43 @@ func (f *fakeSessionSettler) SettleSessionRequest(_ context.Context,
 	}
 
 	return f.err
+}
+
+func (f *fakeSessionSettler) ChargeSessionRequest(ctx context.Context,
+	_ string, amountSats int64) error {
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if f.chargeErr != nil {
+		return f.chargeErr
+	}
+	if amountSats > f.balance {
+		return auth.ErrSessionBalanceShort
+	}
+	f.balance -= amountSats
+	f.extraCharges = append(f.extraCharges, amountSats)
+
+	return nil
+}
+
+func (f *fakeSessionSettler) SessionChallenge(serviceName string,
+	unitSats int64) (http.Header, error) {
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	challenge := fmt.Sprintf("%s %d", serviceName, unitSats)
+	f.challenges = append(f.challenges, challenge)
+
+	header := make(http.Header)
+	header.Set("WWW-Authenticate", "Payment session "+challenge)
+
+	return header, nil
 }
 
 // acceptingL402Authenticator stands in for an L402 credential that wins
@@ -261,7 +350,12 @@ func TestCheckSessionMeteringAnnotates(t *testing.T) {
 	)
 	r.Header.Set("Accept-Encoding", "gzip")
 
-	annotated := p.checkSessionMetering(r, target)
+	charged, recorded := p.withSessionCharge(httptest.NewRecorder(), r)
+	require.True(t, recorded)
+	annotated, proceed := p.checkSessionMetering(
+		httptest.NewRecorder(), charged, target, "svc",
+	)
+	require.True(t, proceed)
 
 	info, ok := annotated.Context().Value(
 		sessionMeteringContextKey{},
@@ -282,6 +376,143 @@ func TestCheckSessionMeteringAnnotates(t *testing.T) {
 	body, err := io.ReadAll(annotated.Body)
 	require.NoError(t, err)
 	require.Equal(t, `{"model":"gpt-test"}`, string(body))
+}
+
+// TestCheckSessionMeteringRequestsStreamUsage asserts a streaming bearer request
+// asks the upstream to end the stream with its usage, as the L402 metered path
+// does. OpenAI-compatible clients leave that out by default, and a stream
+// without usage settles at its charge whatever it cost.
+func TestCheckSessionMeteringRequestsStreamUsage(t *testing.T) {
+	t.Parallel()
+
+	p := &Proxy{authenticator: newFakeSessionSettler()}
+	target := newSessionService(newFakeSessionPricer())
+
+	r := httptest.NewRequest(
+		http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"gpt-test","stream":true}`),
+	)
+	r.Header.Set("Content-Type", "application/json")
+
+	r, recorded := p.withSessionCharge(httptest.NewRecorder(), r)
+	require.True(t, recorded)
+	annotated, proceed := p.checkSessionMetering(
+		httptest.NewRecorder(), r, target, "svc",
+	)
+	require.True(t, proceed)
+
+	const want = `{"model":"gpt-test","stream":true,` +
+		`"stream_options":{"include_usage":true}}`
+
+	body, err := io.ReadAll(annotated.Body)
+	require.NoError(t, err)
+	require.JSONEq(t, want, string(body))
+	require.EqualValues(t, len(body), annotated.ContentLength)
+
+	// The settlement prices the request the backend received.
+	info, ok := annotated.Context().Value(
+		sessionMeteringContextKey{},
+	).(*sessionMeteringInfo)
+	require.True(t, ok)
+	require.Contains(t, info.requestText, `"include_usage":true`)
+}
+
+// failingBody is a request body whose read fails.
+type failingBody struct{}
+
+func (failingBody) Read([]byte) (int, error) {
+	return 0, errors.New("connection reset")
+}
+
+// TestCheckSessionMeteringUnreadableBody asserts a bearer request whose body
+// cannot be read is refused with 400 and gets its charge back, since the
+// backend never serves it, even after the client has gone away.
+func TestCheckSessionMeteringUnreadableBody(t *testing.T) {
+	t.Parallel()
+
+	settler := newFakeSessionSettler()
+	p := &Proxy{authenticator: settler}
+	target := newSessionService(newFakeSessionPricer())
+
+	r := httptest.NewRequest(
+		http.MethodPost, "/v1/chat/completions", io.NopCloser(
+			failingBody{},
+		),
+	)
+	r.Header.Set("Content-Type", "application/json")
+
+	// A body usually fails to read because the client went away, and the
+	// server has canceled the request context by then.
+	ctx, cancel := context.WithCancel(r.Context())
+	cancel()
+	r = r.WithContext(ctx)
+
+	r, recorded := p.withSessionCharge(httptest.NewRecorder(), r)
+	require.True(t, recorded)
+	w := httptest.NewRecorder()
+	_, proceed := p.checkSessionMetering(w, r, target, "svc")
+	require.False(t, proceed)
+	require.Equal(t, http.StatusBadRequest, w.Code)
+
+	select {
+	case got := <-settler.settlements:
+		require.Equal(t, settlement{
+			sessionID: settler.sessionID,
+			charged:   settler.charged,
+			actual:    0,
+		}, got)
+
+	default:
+		t.Fatal("charge was not returned")
+	}
+}
+
+// failOnceBody is a request body whose first read fails and which then reads
+// as empty, so a request forwarded after the failure would still reach the
+// backend.
+type failOnceBody struct {
+	failed bool
+}
+
+func (b *failOnceBody) Read([]byte) (int, error) {
+	if b.failed {
+		return 0, io.EOF
+	}
+	b.failed = true
+
+	return 0, errors.New("connection reset")
+}
+
+// TestUnreadableSessionBodyIsNotForwarded asserts a session request refused for
+// an unreadable body never reaches the backend after its charge is returned.
+func TestUnreadableSessionBodyIsNotForwarded(t *testing.T) {
+	// Room for a second settlement, so a refund made twice shows.
+	settler := newFakeSessionSettler()
+	settler.settlements = make(chan settlement, 2)
+	target := &Service{
+		Auth:       "on",
+		AuthScheme: auth.AuthSchemeMPP,
+	}
+	p, received := newPublicAuthProxy(t, target, settler)
+	target.DynamicPrice.Enabled = true
+	target.pricer = newFakeSessionPricer()
+
+	req := httptest.NewRequest(
+		http.MethodPost, "http://proxy/v1/chat/completions",
+		io.NopCloser(&failOnceBody{}),
+	)
+	req.Header.Set("Content-Type", "application/json")
+
+	w := httptest.NewRecorder()
+	p.ServeHTTP(w, req)
+	require.Equal(t, http.StatusBadRequest, w.Code)
+
+	select {
+	case <-received:
+		t.Fatal("refused request reached the backend")
+	default:
+	}
+	require.Len(t, settler.settlements, 1)
 }
 
 // TestL402AuthenticationSkipsSessionMetering verifies that an attached MPP
@@ -345,23 +576,37 @@ func TestCheckSessionMeteringSkips(t *testing.T) {
 			target := newSessionService(newFakeSessionPricer())
 			tc.setup(p, target, settler)
 
+			const streaming = `{"model":"m","stream":true}`
 			r := httptest.NewRequest(
-				http.MethodPost, "/v1/chat/completions", nil,
+				http.MethodPost, "/v1/chat/completions",
+				strings.NewReader(streaming),
 			)
+			r.Header.Set("Content-Type", "application/json")
 			r.Header.Set("Accept-Encoding", "gzip")
 
-			annotated := p.checkSessionMetering(r, target)
+			charged, recorded := p.withSessionCharge(
+				httptest.NewRecorder(), r,
+			)
+			require.True(t, recorded)
+			annotated, proceed := p.checkSessionMetering(
+				httptest.NewRecorder(), charged, target, "svc",
+			)
+			require.True(t, proceed)
 
 			_, ok := annotated.Context().Value(
 				sessionMeteringContextKey{},
 			).(*sessionMeteringInfo)
 			require.False(t, ok)
 
-			// An untouched request keeps its encoding preference.
+			// An untouched request keeps its encoding preference
+			// and its body.
 			require.Equal(
 				t, "gzip",
 				annotated.Header.Get("Accept-Encoding"),
 			)
+			body, err := io.ReadAll(annotated.Body)
+			require.NoError(t, err)
+			require.Equal(t, streaming, string(body))
 		})
 	}
 }
@@ -424,7 +669,7 @@ func TestSessionSettlementOnCompletedResponse(t *testing.T) {
 	t.Parallel()
 
 	fake := newFakeSessionPricer()
-	fake.cost = 19
+	fake.cost = 4
 
 	settler := newFakeSessionSettler()
 	res := sessionResponse(
@@ -450,8 +695,63 @@ func TestSessionSettlementOnCompletedResponse(t *testing.T) {
 	require.Equal(t, settlement{
 		sessionID: "session-abc",
 		charged:   7,
-		actual:    19,
+		actual:    4,
 	}, got)
+}
+
+// TestSessionSettlementAboveCharge asserts a request that cost more than it was
+// charged before it was served is settled at its cost. The charge is the most
+// the quote could bound, and the rest comes out of the session's free balance,
+// since the store adds a shortfall only up to the deposit.
+func TestSessionSettlementAboveCharge(t *testing.T) {
+	t.Parallel()
+
+	fake := newFakeSessionPricer()
+	fake.cost = 19
+
+	settler := newFakeSessionSettler()
+	res := sessionResponse(
+		t, sessionInfo(fake, settler), http.StatusOK,
+		"data: {\"usage\":{\"total_tokens\":40}}\n\ndata: [DONE]\n\n",
+	)
+
+	attachSessionObserver(res)
+	_, err := io.ReadAll(res.Body)
+	require.NoError(t, err)
+	require.NoError(t, res.Body.Close())
+
+	requireSettlement(t, fake)
+	require.Equal(t, settlement{
+		sessionID: "session-abc",
+		charged:   7,
+		actual:    19,
+	}, requireReconciliation(t, settler))
+}
+
+// TestSessionSettlementNegativeCost asserts a pricer that costs a request below
+// zero leaves its charge standing, as one that cannot cost it does, so it
+// never gets back more than it was charged.
+func TestSessionSettlementNegativeCost(t *testing.T) {
+	t.Parallel()
+
+	fake := newFakeSessionPricer()
+	fake.cost = -5
+
+	settler := newFakeSessionSettler()
+	res := sessionResponse(
+		t, sessionInfo(fake, settler), http.StatusOK,
+		"data: {\"usage\":{\"total_tokens\":40}}\n\ndata: [DONE]\n\n",
+	)
+
+	attachSessionObserver(res)
+	_, err := io.ReadAll(res.Body)
+	require.NoError(t, err)
+	require.NoError(t, res.Body.Close())
+
+	requireSettlement(t, fake)
+	require.Never(t, func() bool {
+		return len(settler.settlements) > 0
+	}, 100*time.Millisecond, 10*time.Millisecond)
 }
 
 // TestSessionSettlementOnAbortedResponse asserts a client that hangs up

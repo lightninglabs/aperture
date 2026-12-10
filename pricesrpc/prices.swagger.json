@@ -116,7 +116,7 @@
     },
     "/v1/aperture/session/quote": {
       "post": {
-        "summary": "QuoteSession prices a single request drawn against a prepaid MPP session\nbalance. GetPrice quotes a whole one-shot purchase, which for a metered\npricer is a token bundle; this quotes the estimated cost of the one\nrequest in hand. That estimate is what a session challenge advertises as\nits per-unit amount and what aperture deducts from the session balance\nbefore proxying.",
+        "summary": "QuoteSession prices a single request drawn against a prepaid MPP session\nbalance. GetPrice quotes a whole one-shot purchase, which for a metered\npricer is a token bundle; this quotes the most the one request in hand\ncan cost. A session challenge advertises the quote as its per-unit\namount, and aperture holds it against the session balance before\nproxying, charging more than the challenge it was paid with if needed.",
         "operationId": "Prices_QuoteSession",
         "responses": {
           "200": {
@@ -149,7 +149,7 @@
     },
     "/v1/aperture/session/settle": {
       "post": {
-        "summary": "SettleSession costs a response that was served against a session balance\nand returns what the request should actually have cost, derived from the\ncaptured response excerpt in the same way ReportUsage derives a debit.\nAperture already deducted an estimate before proxying, so it reconciles\nthe difference against the session's balance. Unlike ReportUsage, the\nbalance itself lives in aperture rather than in the pricer: the pricer\ncosts, aperture holds and moves the funds.",
+        "summary": "SettleSession costs a response that was served against a session balance\nand returns what the request should actually have cost, derived from the\ncaptured response excerpt in the same way ReportUsage derives a debit.\nAperture already deducted at least the request's quote before proxying,\nso it reconciles the difference against the session's balance. Unlike\nReportUsage, the balance itself lives in aperture rather than in the pricer:\nthe pricer costs, aperture holds and moves the funds.",
         "operationId": "Prices_SettleSession",
         "responses": {
           "200": {
@@ -335,6 +335,10 @@
         "session_id": {
           "type": "string",
           "description": "The session the request will be served against. Empty when the quote is\nfor a fresh challenge, which is minted before any session exists."
+        },
+        "request_fields": {
+          "$ref": "#/definitions/pricesrpcRequestFields",
+          "description": "The pricing fields of the request body, read by aperture from the\nwhole body. When set, the pricer must price from them rather than from\nhttp_request_text, which holds only a prefix of a large body.\n\nAperture sets them for every session request whose body is a JSON\nobject it could read, and sets them empty for a request with no\nbody. A pricer that prices from them should refuse a\nrequest with a session_id and no fields, since its body is not one\nthe pricer can bound."
         }
       }
     },
@@ -344,12 +348,17 @@
         "unit_price_sats": {
           "type": "string",
           "format": "int64",
-          "description": "The estimated cost in satoshis of serving one request of this shape.\nThis is the per-unit amount a session challenge advertises and the\namount deducted from the session balance before proxying."
+          "description": "The most serving this request can cost, in satoshis. This is the\nper-unit amount a session challenge advertises and the amount held\nagainst the session balance before proxying."
         },
         "deposit_sats": {
           "type": "string",
           "format": "int64",
           "description": "The deposit in satoshis to ask for when opening a fresh session. Zero\nleaves the deposit to aperture's configured deposit multiplier."
+        },
+        "max_tokens": {
+          "type": "string",
+          "format": "int64",
+          "description": "The output tokens per choice that unit_price_sats covers when the\nrequest sets no output limit. Aperture sets it as the limit in the\nfield the backend reads before forwarding, so the backend cannot\ngenerate more than was paid for. Zero if the request sets its own."
         }
       }
     },
@@ -417,6 +426,31 @@
         }
       }
     },
+    "pricesrpcRequestFields": {
+      "type": "object",
+      "properties": {
+        "model": {
+          "type": "string",
+          "description": "The model the request asks for."
+        },
+        "max_tokens": {
+          "type": "string",
+          "format": "int64",
+          "description": "The largest of max_tokens, max_completion_tokens and\nmax_output_tokens, or zero if the body sets none of them."
+        },
+        "n": {
+          "type": "string",
+          "format": "int64",
+          "description": "The number of choices to generate, the larger of n and llama.cpp's\nn_cmpl, or zero if the body sets neither."
+        },
+        "body_bytes": {
+          "type": "string",
+          "format": "int64",
+          "description": "The size of the whole request body in bytes."
+        }
+      },
+      "description": "RequestFields are the fields of a JSON request body that its cost depends\non, read by aperture from the whole body."
+    },
     "pricesrpcSettleSessionRequest": {
       "type": "object",
       "properties": {
@@ -457,11 +491,15 @@
         "estimate_sats": {
           "type": "string",
           "format": "int64",
-          "description": "The estimate in satoshis aperture already deducted from the session\nbalance before proxying this request."
+          "description": "The amount in satoshis aperture already deducted from the session\nbalance before proxying this request."
         },
         "http_request_text": {
           "type": "string",
           "description": "The full HTTP request serialized as text. A session books no model the\nway an L402 token bundle does, so the request is echoed back here for\nthe pricer to resolve the model it must be costed at."
+        },
+        "request_fields": {
+          "$ref": "#/definitions/pricesrpcRequestFields",
+          "description": "The pricing fields of the request body, read by aperture from the\nwhole body. When set, the pricer must resolve the model from them\nrather than from http_request_text."
         }
       }
     },
@@ -471,7 +509,7 @@
         "cost_sats": {
           "type": "string",
           "format": "int64",
-          "description": "What the request actually cost, in satoshis. Aperture reconciles this\nagainst the estimate it already deducted, charging the shortfall or\ngiving back the excess."
+          "description": "What the request actually cost, in satoshis. Aperture reconciles this\nagainst the amount it already deducted, charging the shortfall out of\nthe session's free balance or giving back the excess."
         }
       }
     },

@@ -1,6 +1,7 @@
 package pricer
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -8,12 +9,15 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/lightninglabs/aperture/pricesrpc"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 )
 
 // TestConfigValidate exercises the dynamic pricer configuration checks,
-// including the metered-but-disabled misconfiguration and the UsageTailBytes
-// bound.
+// including the metered-but-disabled misconfiguration, the UsageTailBytes
+// bound and the output limit field.
 func TestConfigValidate(t *testing.T) {
 	t.Parallel()
 
@@ -45,6 +49,19 @@ func TestConfigValidate(t *testing.T) {
 			UsageTailBytes: MaxUsageTailBytes + 1,
 		},
 		wantErr: "exceeds the maximum",
+	}, {
+		name: "max_tokens output limit field",
+		cfg:  Config{Enabled: true, OutputLimitField: "max_tokens"},
+	}, {
+		name: "max_completion_tokens output limit field",
+		cfg: Config{
+			Enabled:          true,
+			OutputLimitField: "max_completion_tokens",
+		},
+	}, {
+		name:    "unknown output limit field",
+		cfg:     Config{Enabled: true, OutputLimitField: "max_token"},
+		wantErr: "outputlimitfield must be",
 	}}
 
 	for _, tc := range testCases {
@@ -231,4 +248,80 @@ func TestDumpRequestDeclaresBodySize(t *testing.T) {
 		t, reqText, fmt.Sprintf("Content-Length: %d\r\n", len(body)),
 	)
 	require.Less(t, len(reqText), maxPricerBodyBytes+1024)
+}
+
+// recordingPricesClient records the session requests a GRPCPricer sends.
+type recordingPricesClient struct {
+	pricesrpc.PricesClient
+
+	quote  *pricesrpc.QuoteSessionRequest
+	settle *pricesrpc.SettleSessionRequest
+}
+
+func (c *recordingPricesClient) QuoteSession(_ context.Context,
+	req *pricesrpc.QuoteSessionRequest,
+	_ ...grpc.CallOption) (*pricesrpc.QuoteSessionResponse, error) {
+
+	c.quote = req
+
+	return &pricesrpc.QuoteSessionResponse{
+		UnitPriceSats: 21,
+		MaxTokens:     4096,
+	}, nil
+}
+
+func (c *recordingPricesClient) SettleSession(_ context.Context,
+	req *pricesrpc.SettleSessionRequest,
+	_ ...grpc.CallOption) (*pricesrpc.SettleSessionResponse, error) {
+
+	c.settle = req
+
+	return &pricesrpc.SettleSessionResponse{CostSats: 8}, nil
+}
+
+// TestSessionRequestFields checks that the session RPCs carry the request
+// fields aperture read from the whole body, and none when it read none, and
+// that a quote's max_tokens comes back.
+func TestSessionRequestFields(t *testing.T) {
+	client := &recordingPricesClient{}
+	p := GRPCPricer{rpcClient: client}
+	fields := &RequestFields{
+		Model:     "gpt-test",
+		MaxTokens: 100,
+		N:         2,
+		BodyBytes: 70_000,
+	}
+	want := &pricesrpc.RequestFields{
+		Model:     "gpt-test",
+		MaxTokens: 100,
+		N:         2,
+		BodyBytes: 70_000,
+	}
+
+	r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	quote, err := p.QuoteSession(
+		context.Background(), r, "session-1", "llm", fields,
+	)
+	require.NoError(t, err)
+	require.EqualValues(t, 21, quote.UnitPriceSats)
+	require.EqualValues(t, 4096, quote.MaxTokens)
+	require.True(t, proto.Equal(want, client.quote.RequestFields))
+
+	_, err = p.QuoteSession(context.Background(), r, "", "llm", nil)
+	require.NoError(t, err)
+	require.Nil(t, client.quote.RequestFields)
+
+	cost, err := p.SettleSession(context.Background(), &SessionUsage{
+		SessionID: "session-1",
+		Fields:    fields,
+	})
+	require.NoError(t, err)
+	require.EqualValues(t, 8, cost)
+	require.True(t, proto.Equal(want, client.settle.RequestFields))
+
+	_, err = p.SettleSession(context.Background(), &SessionUsage{
+		SessionID: "session-1",
+	})
+	require.NoError(t, err)
+	require.Nil(t, client.settle.RequestFields)
 }
