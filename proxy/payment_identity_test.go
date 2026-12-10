@@ -28,8 +28,8 @@ func (paymentAuthenticator) Accept(header *http.Header, _ string) bool {
 	return err == nil
 }
 
-func (paymentAuthenticator) FreshChallengeHeader(_ string,
-	_ int64) (http.Header, error) {
+func (paymentAuthenticator) FreshChallengeHeader(_ context.Context,
+	_ string, _ int64) (http.Header, error) {
 
 	return http.Header{}, nil
 }

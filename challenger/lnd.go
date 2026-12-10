@@ -2,6 +2,7 @@ package challenger
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -12,6 +13,7 @@ import (
 	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lntypes"
 	"github.com/lightningnetwork/lnd/queue"
+	"google.golang.org/grpc/metadata"
 )
 
 // LndChallengerOption is a functional option that can be used to modify the
@@ -72,6 +74,10 @@ type LndChallenger struct {
 	// invoices. Settlement is then inferred from verified credentials
 	// rather than observed from an invoice stream.
 	untracked bool
+
+	// invoiceTimeout bounds how long NewChallenge waits for lnd. Zero means
+	// the client's own bound, or defaultAddInvoiceTimeout.
+	invoiceTimeout time.Duration
 
 	// verifiedMtx guards verified.
 	verifiedMtx sync.Mutex
@@ -1006,12 +1012,25 @@ func (l *LndChallenger) Stop() {
 	}
 }
 
+// defaultAddInvoiceTimeout bounds how long a challenge waits for lnd to add
+// its invoice.
+const defaultAddInvoiceTimeout = 10 * time.Second
+
+// boundedInvoiceClient is an invoice client that bounds its own invoice
+// requests. Its bound replaces defaultAddInvoiceTimeout, so a backend that
+// needs longer to mint, such as a Wavelength wallet, keeps it, unless the
+// context given to NewChallenge ends first.
+type boundedInvoiceClient interface {
+	// AddInvoiceTimeout returns how long the client waits for an invoice.
+	AddInvoiceTimeout() time.Duration
+}
+
 // NewChallenge creates a new L402 payment challenge, returning a payment
 // request (invoice) and the corresponding payment hash.
 //
 // NOTE: This is part of the mint.Challenger interface.
-func (l *LndChallenger) NewChallenge(price int64) (string, lntypes.Hash,
-	error) {
+func (l *LndChallenger) NewChallenge(ctx context.Context,
+	price int64) (string, lntypes.Hash, error) {
 
 	// Obtain a new invoice from lnd first. We need to know the payment hash
 	// so we can add it as a caveat to the macaroon.
@@ -1021,10 +1040,43 @@ func (l *LndChallenger) NewChallenge(price int64) (string, lntypes.Hash,
 		return "", lntypes.ZeroHash, err
 	}
 
-	ctx := l.clientCtx()
-	response, err := l.client.AddInvoice(ctx, invoice)
+	// Bound the wait for lnd, so a challenge fails instead of holding its
+	// request while lnd does not answer.
+	timeout := l.invoiceTimeout
+	if timeout <= 0 {
+		timeout = defaultAddInvoiceTimeout
+
+		bounded, ok := l.client.(boundedInvoiceClient)
+		if ok && bounded.AddInvoiceTimeout() > 0 {
+			timeout = bounded.AddInvoiceTimeout()
+		}
+	}
+	invoiceCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	// Keep the metadata the client sends with each call, such as the LNC
+	// macaroon.
+	if md, ok := metadata.FromOutgoingContext(l.clientCtx()); ok {
+		invoiceCtx = metadata.NewOutgoingContext(invoiceCtx, md)
+	}
+
+	response, err := l.client.AddInvoice(invoiceCtx, invoice)
 	if err != nil {
-		log.Errorf("Error adding invoice: %v", err)
+		// A requester that left is not an lnd failure.
+		if errors.Is(ctx.Err(), context.Canceled) {
+			log.Debugf("Invoice request cancelled: %v", err)
+		} else {
+			log.Errorf("Error adding invoice: %v", err)
+		}
+
+		// lnd reports its deadline as a gRPC status, which does not
+		// match context.DeadlineExceeded. Say so, so a caller minting
+		// several schemes does not wait on the same backend again.
+		if errors.Is(invoiceCtx.Err(), context.DeadlineExceeded) {
+			err = fmt.Errorf("no invoice within %v: %w (%v)",
+				timeout, context.DeadlineExceeded, err)
+		}
+
 		return "", lntypes.ZeroHash, err
 	}
 

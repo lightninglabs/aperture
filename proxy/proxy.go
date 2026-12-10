@@ -120,6 +120,14 @@ type Proxy struct {
 	// is nil when no limit is configured.
 	challengeLimiter *RateLimiter
 
+	// challengeSlots bounds how many challenges are minted at once. It is
+	// nil when there is no bound.
+	challengeSlots chan struct{}
+
+	// challengeTimeout bounds how long one challenge takes. Zero means
+	// defaultChallengeTimeout.
+	challengeTimeout time.Duration
+
 	// priorityLocalServices are checked before proxy service matching.
 	// Use this for local endpoints that must not be intercepted by
 	// broad proxy path patterns.
@@ -1606,16 +1614,37 @@ func mergeCorsList(header http.Header, field string, entries ...string) {
 // freshChallengeHeader mints a challenge quoting the given set of prices,
 // falling back to the single-price interface for an authenticator that has no
 // use for more than the one-shot charge price.
-func (p *Proxy) freshChallengeHeader(serviceName string,
+func (p *Proxy) freshChallengeHeader(ctx context.Context, serviceName string,
 	prices auth.ChallengePrices) (http.Header, error) {
 
 	if priced, ok := p.authenticator.(auth.PricedChallenger); ok {
 		return priced.FreshChallengeHeaderWithPrices(
-			serviceName, prices,
+			ctx, serviceName, prices,
 		)
 	}
 
-	return p.authenticator.FreshChallengeHeader(serviceName, prices.Charge)
+	return p.authenticator.FreshChallengeHeader(
+		ctx, serviceName, prices.Charge,
+	)
+}
+
+// defaultChallengeTimeout bounds how long one challenge holds its slot,
+// including its invoices, the secret and transaction writes and the pricer
+// calls. Revoking the secret of a failed mint or recording a minted one can
+// add up to 5s. It is above lnd's 10s AddInvoice deadline and below the
+// default 30s write timeout. A Wavelength wallet's own 30s bound is cut to it.
+const defaultChallengeTimeout = 25 * time.Second
+
+// abortIfRequestDone aborts a request whose challenge failed because its
+// client left, instead of logging an error and writing a response nobody
+// reads.
+func abortIfRequestDone(r *http.Request, err error) {
+	if r.Context().Err() == nil {
+		return
+	}
+
+	log.Debugf("Request context done while minting challenge: %v", err)
+	panic(http.ErrAbortHandler)
 }
 
 // handlePaymentRequired returns fresh challenge header fields and status code
@@ -1623,14 +1652,58 @@ func (p *Proxy) freshChallengeHeader(serviceName string,
 func (p *Proxy) handlePaymentRequired(w http.ResponseWriter, r *http.Request,
 	target *Service, serviceName string, servicePrice int64) {
 
+	// A request whose context is already done gets no challenge, so no
+	// invoice is minted for a client that is gone. A client that leaves
+	// during the mint cancels the calls still in flight, but invoices
+	// already added stay. Go's HTTP/1.x server also ends the context
+	// when a client closes only its sending side after its request.
+	// Such a client can therefore get no response instead of a 402.
+	// Aborting, instead of returning, prevents an empty 200 response.
+	if r.Context().Err() != nil {
+		log.Debugf("Request context done, minting no challenge")
+		panic(http.ErrAbortHandler)
+	}
+
+	remoteIP := p.clientIP(r)
+	prefixLog := NewIPPrefixLog(log, remoteIP)
+
+	// Bound how many challenges are minted at once, so challenges from
+	// many networks cannot pile up work on the invoice backend. This comes
+	// before the per-network limit, so a refused request does not use up
+	// its network's challenges, and it writes nothing.
+	if slots := p.challengeSlots; slots != nil {
+		select {
+		case slots <- struct{}{}:
+			defer func() { <-slots }()
+
+		default:
+			prefixLog.Debugf("Too many challenges in progress, " +
+				"refusing a new one")
+			addCorsHeaders(w.Header())
+			sendRetryAfterResponse(
+				w, r, time.Second,
+				"too many challenges in progress",
+			)
+
+			return
+		}
+	}
+
+	// Give the challenge one deadline, so a store, pricer or invoice
+	// backend that does not answer cannot hold its slot for long.
+	timeout := p.challengeTimeout
+	if timeout <= 0 {
+		timeout = defaultChallengeTimeout
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	defer cancel()
+
 	// Every challenge mints invoices before anyone has paid, so bound how
 	// many one client network can request before touching the invoice
 	// backend. Some backends cap their unpaid invoices, and a flood of
 	// challenges would then fail for every client until the invoices
 	// expire.
 	if p.challengeLimiter != nil {
-		remoteIP := p.clientIP(r)
-		prefixLog := NewIPPrefixLog(log, remoteIP)
 		key := ExtractRateLimitKey(r, remoteIP, false)
 		allowed, retryAfter := p.challengeLimiter.Allow(r, key)
 		if !allowed {
@@ -1649,10 +1722,11 @@ func (p *Proxy) handlePaymentRequired(w http.ResponseWriter, r *http.Request,
 	// session intent quotes what one request drawn against a prepaid
 	// balance costs. Quote both, so a session's per-unit amount is not the
 	// price of a bundle.
-	prices := quoteSessionPrices(r, target, servicePrice)
+	prices := quoteSessionPrices(ctx, r, target, servicePrice)
 
-	header, err := p.freshChallengeHeader(serviceName, prices)
+	header, err := p.freshChallengeHeader(ctx, serviceName, prices)
 	if err != nil {
+		abortIfRequestDone(r, err)
 		log.Errorf("Error creating new challenge header: %v", err)
 		sendDirectResponse(
 			w, r, http.StatusInternalServerError,
@@ -1666,7 +1740,9 @@ func (p *Proxy) handlePaymentRequired(w http.ResponseWriter, r *http.Request,
 	// the one honoring the purchased balance. If it cannot be notified,
 	// the challenge must not be sent, as the client would pay for a
 	// bundle the pricer will not honor.
-	if err := notifyChallengeMinted(r, target, header, servicePrice); err != nil {
+	err = notifyChallengeMinted(ctx, r, target, header, servicePrice)
+	if err != nil {
+		abortIfRequestDone(r, err)
 		log.Errorf("Error notifying pricer of minted challenge: %v",
 			err)
 		sendPricerError(w, r, err, "challenge failure")

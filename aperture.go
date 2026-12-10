@@ -2102,6 +2102,8 @@ func createProxy(cfg *Config, services []*proxy.Service,
 			"the reverse proxy.")
 	}
 
+	prxy.SetMaxConcurrentChallenges(cfg.MaxConcurrentChallenges)
+
 	err = prxy.SetChallengeRateLimit(cfg.ChallengeRateLimit)
 
 	return prxy, proxyCleanup, err

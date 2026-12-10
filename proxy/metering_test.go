@@ -130,8 +130,8 @@ func (a *fakeChallengeAuth) Accept(_ *http.Header, _ string) bool {
 	return false
 }
 
-func (a *fakeChallengeAuth) FreshChallengeHeader(_ string,
-	_ int64) (http.Header, error) {
+func (a *fakeChallengeAuth) FreshChallengeHeader(_ context.Context,
+	_ string, _ int64) (http.Header, error) {
 
 	macBytes, err := a.mac.MarshalBinary()
 	require.NoError(a.t, err)
@@ -253,7 +253,9 @@ func TestChallengeHeaderTokenID(t *testing.T) {
 	mac, wantTokenID := newTestMacaroon(t)
 
 	auth := &fakeChallengeAuth{t: t, mac: mac}
-	header, err := auth.FreshChallengeHeader("inference", 42)
+	header, err := auth.FreshChallengeHeader(
+		context.Background(), "inference", 42,
+	)
 	require.NoError(t, err)
 
 	tokenID, err := l402TokenIDFromChallengeHeader(header)

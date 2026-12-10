@@ -1,6 +1,7 @@
 package challenger
 
 import (
+	"context"
 	"fmt"
 	"time"
 
@@ -62,10 +63,10 @@ func (l *LNCChallenger) Stop() {
 // request (invoice) and the corresponding payment hash.
 //
 // NOTE: This is part of the mint.Challenger interface.
-func (l *LNCChallenger) NewChallenge(price int64) (string, lntypes.Hash,
-	error) {
+func (l *LNCChallenger) NewChallenge(ctx context.Context,
+	price int64) (string, lntypes.Hash, error) {
 
-	return l.lndChallenger.NewChallenge(price)
+	return l.lndChallenger.NewChallenge(ctx, price)
 }
 
 // VerifyInvoiceStatus checks that an invoice identified by a payment

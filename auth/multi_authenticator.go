@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -107,12 +108,12 @@ func schemeMatches(a Authenticator, scheme string) bool {
 // client choose which scheme to use.
 //
 // NOTE: This is part of the Authenticator interface.
-func (m *MultiAuthenticator) FreshChallengeHeader(serviceName string,
-	servicePrice int64) (http.Header, error) {
+func (m *MultiAuthenticator) FreshChallengeHeader(ctx context.Context,
+	serviceName string, servicePrice int64) (http.Header, error) {
 
-	return m.FreshChallengeHeaderWithPrices(serviceName, ChallengePrices{
-		Charge: servicePrice,
-	})
+	return m.FreshChallengeHeaderWithPrices(
+		ctx, serviceName, ChallengePrices{Charge: servicePrice},
+	)
 }
 
 // FreshChallengeHeaderWithPrices returns merged challenge headers from all
@@ -121,7 +122,8 @@ func (m *MultiAuthenticator) FreshChallengeHeader(serviceName string,
 // through the plain FreshChallengeHeader, exactly as before.
 //
 // NOTE: This is part of the PricedChallenger interface.
-func (m *MultiAuthenticator) FreshChallengeHeaderWithPrices(serviceName string,
+func (m *MultiAuthenticator) FreshChallengeHeaderWithPrices(
+	ctx context.Context, serviceName string,
 	prices ChallengePrices) (http.Header, error) {
 
 	merged := make(http.Header)
@@ -135,17 +137,30 @@ func (m *MultiAuthenticator) FreshChallengeHeaderWithPrices(serviceName string,
 
 		if priced, ok := auth.(PricedChallenger); ok {
 			header, err = priced.FreshChallengeHeaderWithPrices(
-				serviceName, prices,
+				ctx, serviceName, prices,
 			)
 		} else {
 			header, err = auth.FreshChallengeHeader(
-				serviceName, prices.Charge,
+				ctx, serviceName, prices.Charge,
 			)
 		}
 		if err != nil {
+			// A requester that left needs no other scheme's
+			// challenge either.
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return nil, err
+			}
+
 			log.Errorf("MultiAuth: challenge generation "+
 				"failed for authenticator: %v", err)
 			numErrors++
+
+			// The schemes share one invoice backend, so the next
+			// one would only wait on it as long again.
+			if errors.Is(err, context.DeadlineExceeded) {
+				break
+			}
+
 			continue
 		}
 

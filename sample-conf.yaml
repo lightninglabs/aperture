@@ -185,6 +185,12 @@ challengeratelimit:
   # Defaults to requests if not set.
   burst: 10
 
+# The most 402 challenges minted at once, whatever network they come from. A
+# challenge waits for lnd to add its invoice, so this bounds the work many
+# networks together can put on lnd. A request over the bound gets 429 with
+# Retry-After and mints nothing. Set to 0 to remove the bound.
+maxconcurrentchallenges: 32
+
 # Reverse proxies in front of aperture, as IPs or CIDRs. The X-Forwarded-For
 # header of a request from one of them names the real client, and is read from
 # right to left because the proxy appends the address it saw last. The client

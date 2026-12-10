@@ -86,7 +86,7 @@ func (p *Proxy) sessionSettler() (auth.SessionSettler, bool) {
 // challenge quoted before this seam existed. Only a real failure is worth
 // logging loudly; an Unimplemented reply is the expected shape of an older
 // pricer and is left at debug.
-func quoteSessionPrices(r *http.Request, target *Service,
+func quoteSessionPrices(ctx context.Context, r *http.Request, target *Service,
 	charge int64) auth.ChallengePrices {
 
 	prices := auth.ChallengePrices{Charge: charge}
@@ -96,7 +96,7 @@ func quoteSessionPrices(r *http.Request, target *Service,
 		return prices
 	}
 
-	quote, err := sp.QuoteSession(r.Context(), r, "", target.Name)
+	quote, err := sp.QuoteSession(ctx, r, "", target.Name)
 	switch {
 	case status.Code(err) == codes.Unimplemented:
 		log.Debugf("Pricer for service %s does not quote sessions, "+

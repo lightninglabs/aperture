@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
 
@@ -92,19 +93,23 @@ const (
 // complete.
 //
 // NOTE: This is part of the Authenticator interface.
-func (l *L402Authenticator) FreshChallengeHeader(serviceName string,
-	servicePrice int64) (http.Header, error) {
+func (l *L402Authenticator) FreshChallengeHeader(ctx context.Context,
+	serviceName string, servicePrice int64) (http.Header, error) {
 
 	service := l402.Service{
 		Name:  serviceName,
 		Tier:  l402.BaseTier,
 		Price: servicePrice,
 	}
-	mac, paymentRequest, err := l.minter.MintL402(
-		context.Background(), service,
-	)
+	mac, paymentRequest, err := l.minter.MintL402(ctx, service)
 	if err != nil {
-		log.Errorf("Error minting L402: %v", err)
+		// A requester that left is not a mint failure.
+		if errors.Is(ctx.Err(), context.Canceled) {
+			log.Debugf("L402 mint cancelled: %v", err)
+		} else {
+			log.Errorf("Error minting L402: %v", err)
+		}
+
 		return nil, err
 	}
 	macBytes, err := mac.MarshalBinary()

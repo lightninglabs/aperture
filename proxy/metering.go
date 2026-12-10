@@ -429,8 +429,8 @@ func (p *Proxy) checkMeteredAccess(w http.ResponseWriter, r *http.Request,
 // purchased balance. It returns an error if the pricer could not be notified,
 // in which case the challenge must not be sent to the client: the client
 // would pay for a bundle the pricer will not honor.
-func notifyChallengeMinted(r *http.Request, target *Service,
-	header http.Header, price int64) error {
+func notifyChallengeMinted(ctx context.Context, r *http.Request,
+	target *Service, header http.Header, price int64) error {
 
 	mp, ok := target.meteredPricer()
 	if !ok {
@@ -442,7 +442,7 @@ func notifyChallengeMinted(r *http.Request, target *Service,
 		return err
 	}
 
-	err = mp.ChallengeMinted(r.Context(), r, tokenID, target.Name, price)
+	err = mp.ChallengeMinted(ctx, r, tokenID, target.Name, price)
 	if err != nil {
 		return fmt.Errorf("error notifying pricer of minted "+
 			"challenge for token %s: %w", tokenID, err)
@@ -455,8 +455,7 @@ func notifyChallengeMinted(r *http.Request, target *Service,
 	// bundle that gets drawn down; the sibling bookings are never
 	// activated and expire unused, which the pricer already handles.
 	for _, hash := range mppChargeHashesFromChallengeHeader(header) {
-		err = mp.ChallengeMinted(r.Context(), r, hash, target.Name,
-			price)
+		err = mp.ChallengeMinted(ctx, r, hash, target.Name, price)
 		if err != nil {
 			return fmt.Errorf("error notifying pricer of minted "+
 				"payment challenge for token %s: %w", hash,

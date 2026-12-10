@@ -27,7 +27,8 @@ type Authenticator interface {
 
 	// FreshChallengeHeader returns a header containing a challenge for the
 	// user to complete.
-	FreshChallengeHeader(string, int64) (http.Header, error)
+	FreshChallengeHeader(context.Context, string, int64) (http.Header,
+		error)
 }
 
 // Minter is an entity that is able to mint and verify L402s for a set of
@@ -226,8 +227,8 @@ type ChallengePrices struct {
 type PricedChallenger interface {
 	// FreshChallengeHeaderWithPrices returns a challenge header quoting the
 	// given set of prices.
-	FreshChallengeHeaderWithPrices(serviceName string,
-		prices ChallengePrices) (http.Header, error)
+	FreshChallengeHeaderWithPrices(ctx context.Context,
+		serviceName string, prices ChallengePrices) (http.Header, error)
 }
 
 // SessionSettler is an optional interface an Authenticator implements when it
