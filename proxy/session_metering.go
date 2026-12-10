@@ -96,7 +96,7 @@ func quoteSessionPrices(r *http.Request, target *Service,
 		return prices
 	}
 
-	quote, err := sp.QuoteSession(r.Context(), r, "", target.Name)
+	quote, err := sp.QuoteSession(r.Context(), r, "", target.Name, nil)
 	switch {
 	case status.Code(err) == codes.Unimplemented:
 		log.Debugf("Pricer for service %s does not quote sessions, "+

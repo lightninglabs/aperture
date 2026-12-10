@@ -3,21 +3,63 @@ package pricer
 import (
 	"context"
 	"net/http"
+
+	"github.com/lightninglabs/aperture/pricesrpc"
 )
 
 // SessionQuote is the pricer's answer for a request that will be, or was,
 // served against a prepaid MPP session balance.
 type SessionQuote struct {
-	// UnitPriceSats is the estimated cost in satoshis of serving one
-	// request of this shape. It is the per-unit amount a session challenge
-	// advertises and the amount deducted from the session balance before
-	// the request is proxied.
+	// UnitPriceSats is the most serving the request can cost, in
+	// satoshis. It is the per-unit amount a session challenge advertises
+	// and the amount held against the session balance before the request
+	// is proxied.
 	UnitPriceSats int64
 
 	// DepositSats is the deposit in satoshis to ask for when opening a
 	// fresh session. Zero leaves the deposit to aperture's configured
 	// deposit multiplier.
 	DepositSats int64
+
+	// MaxTokens is the number of output tokens per choice UnitPriceSats
+	// covers when the request sets no max_tokens. Aperture sets it as the
+	// request's max_tokens before forwarding, so the backend cannot
+	// generate more than was paid for. Zero if the request sets its own.
+	MaxTokens int64
+}
+
+// RequestFields are the fields of a JSON request body that its cost depends
+// on, read by aperture from the whole body. The serialized request a pricer
+// gets holds only a prefix of a large body, so a pricer given these must price
+// from them instead.
+type RequestFields struct {
+	// Model is the model the request asks for.
+	Model string
+
+	// MaxTokens is the largest of max_tokens and max_completion_tokens, or
+	// zero if the body sets neither.
+	MaxTokens int64
+
+	// N is the number of choices to generate, or zero if the body does not
+	// set it.
+	N int64
+
+	// BodyBytes is the size of the whole request body in bytes.
+	BodyBytes int64
+}
+
+// toRPC returns the fields as their RPC message, or nil for nil fields.
+func (f *RequestFields) toRPC() *pricesrpc.RequestFields {
+	if f == nil {
+		return nil
+	}
+
+	return &pricesrpc.RequestFields{
+		Model:     f.Model,
+		MaxTokens: f.MaxTokens,
+		N:         f.N,
+		BodyBytes: f.BodyBytes,
+	}
 }
 
 // SessionUsage describes a response that was served against a session balance,
@@ -60,6 +102,10 @@ type SessionUsage struct {
 	// pricer needs the request back to know which model's rates to cost
 	// the response at.
 	RequestText string
+
+	// Fields are the pricing fields aperture read from the whole request
+	// body, or nil if it did not read them.
+	Fields *RequestFields
 }
 
 // SessionPricer is an optional interface a Pricer can implement to price
@@ -76,14 +122,16 @@ type SessionUsage struct {
 type SessionPricer interface {
 	Pricer
 
-	// QuoteSession returns the estimated cost of serving the given request
-	// against a session. The session ID is empty when the quote is for a
-	// fresh challenge, which is minted before any session exists.
+	// QuoteSession returns the most serving the given request against a
+	// session can cost. The session ID is empty when the quote is for a
+	// fresh challenge, which is minted before any session exists. Fields,
+	// if not nil, are the pricing fields aperture read from the whole
+	// request body.
 	QuoteSession(ctx context.Context, req *http.Request, sessionID string,
-		serviceName string) (*SessionQuote, error)
+		serviceName string, fields *RequestFields) (*SessionQuote, error)
 
 	// SettleSession costs a completed response and returns what the
 	// request should actually have cost in satoshis. Aperture reconciles
-	// that against the estimate it already deducted.
+	// that against the amount it already deducted.
 	SettleSession(ctx context.Context, usage *SessionUsage) (int64, error)
 }
