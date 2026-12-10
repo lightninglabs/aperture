@@ -153,8 +153,8 @@ func TestBearerSessionID(t *testing.T) {
 		Preimage:  hex.EncodeToString(preimage[:]),
 	})
 
-	gotID, charged, ok := auth.BearerSessionID(ctx, &bearer)
-	require.True(t, ok)
+	gotID, charged, err := auth.BearerSessionID(ctx, &bearer)
+	require.NoError(t, err)
 	require.Equal(t, sessionID, gotID)
 
 	// The amount is the one the server minted into the challenge, which is
@@ -162,8 +162,8 @@ func TestBearerSessionID(t *testing.T) {
 	require.Equal(t, int64(2), charged)
 
 	// An open credential is not a draw-down and must not be settled.
-	_, _, ok = auth.BearerSessionID(ctx, &open)
-	require.False(t, ok)
+	_, _, err = auth.BearerSessionID(ctx, &open)
+	require.ErrorIs(t, err, ErrNoSessionBearer)
 
 	// Neither is a close.
 	closeCred := buildSessionCredential(t, challenge, &mpp.SessionPayload{
@@ -171,13 +171,51 @@ func TestBearerSessionID(t *testing.T) {
 		SessionID: sessionID,
 		Preimage:  hex.EncodeToString(preimage[:]),
 	})
-	_, _, ok = auth.BearerSessionID(ctx, &closeCred)
-	require.False(t, ok)
+	_, _, err = auth.BearerSessionID(ctx, &closeCred)
+	require.ErrorIs(t, err, ErrNoSessionBearer)
 
 	// And neither is a header carrying no MPP credential at all.
 	empty := make(http.Header)
-	_, _, ok = auth.BearerSessionID(ctx, &empty)
-	require.False(t, ok)
+	_, _, err = auth.BearerSessionID(ctx, &empty)
+	require.ErrorIs(t, err, ErrNoSessionBearer)
+}
+
+// TestBearerSessionIDStoreFailure asserts that a bearer credential this server
+// minted, whose session cannot be read, is reported as a failure and not as no
+// credential, so the proxy refuses the request instead of serving it with no
+// record of its charge.
+func TestBearerSessionIDStoreFailure(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	auth, store, _, hmacSecret := newTestSessionAuth(t)
+	preimage, paymentHash := testPreimageAndHash(t)
+
+	auth.checker.(*mockInvoiceChecker).settledHashes[paymentHash] = true
+
+	challenge, sessionID := buildSessionChallenge(
+		t, hmacSecret, paymentHash, 300,
+	)
+	open := buildSessionCredential(t, challenge, &mpp.SessionPayload{
+		Action:        mpp.SessionActionOpen,
+		Preimage:      hex.EncodeToString(preimage[:]),
+		ReturnInvoice: testReturnInvoice(t, paymentHash),
+	})
+	require.True(t, auth.Accept(&open, "test-service"))
+
+	storeDown := errors.New("session store down")
+	store.mu.Lock()
+	store.getErr = storeDown
+	store.mu.Unlock()
+
+	bearer := buildSessionCredential(t, challenge, &mpp.SessionPayload{
+		Action:    mpp.SessionActionBearer,
+		SessionID: sessionID,
+		Preimage:  hex.EncodeToString(preimage[:]),
+	})
+	_, _, err := auth.BearerSessionID(ctx, &bearer)
+	require.ErrorIs(t, err, storeDown)
+	require.NotErrorIs(t, err, ErrNoSessionBearer)
 }
 
 // TestBearerSessionIDRefusesUnprovenCredentials asserts that the settlement
@@ -217,8 +255,11 @@ func TestBearerSessionIDRefusesUnprovenCredentials(t *testing.T) {
 		SessionID: victimSession,
 		Preimage:  hex.EncodeToString(wrongPreimage[:]),
 	})
-	_, _, ok := auth.BearerSessionID(ctx, &forged)
-	require.False(t, ok)
+	// The credential is a session bearer this server minted, so it is not
+	// mistaken for no credential: the proxy refuses the request.
+	_, _, err := auth.BearerSessionID(ctx, &forged)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrNoSessionBearer)
 
 	// Neither can a credential whose challenge this server never minted,
 	// which is what carries the amount already deducted.
@@ -232,11 +273,11 @@ func TestBearerSessionIDRefusesUnprovenCredentials(t *testing.T) {
 		SessionID: victimSession,
 		Preimage:  hex.EncodeToString(victimPreimage[:]),
 	})
-	_, _, ok = auth.BearerSessionID(ctx, &unsignedCred)
-	require.False(t, ok)
+	_, _, err = auth.BearerSessionID(ctx, &unsignedCred)
+	require.ErrorIs(t, err, ErrNoSessionBearer)
 
 	// And a closed session settles nothing further.
-	_, err := store.CloseSessionAndGetBalance(ctx, victimSession)
+	_, err = store.CloseSessionAndGetBalance(ctx, victimSession)
 	require.NoError(t, err)
 
 	legit := buildSessionCredential(t, challenge, &mpp.SessionPayload{
@@ -244,8 +285,9 @@ func TestBearerSessionIDRefusesUnprovenCredentials(t *testing.T) {
 		SessionID: victimSession,
 		Preimage:  hex.EncodeToString(victimPreimage[:]),
 	})
-	_, _, ok = auth.BearerSessionID(ctx, &legit)
-	require.False(t, ok)
+	_, _, err = auth.BearerSessionID(ctx, &legit)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrNoSessionBearer)
 }
 
 // TestSettleSessionRequest asserts post-hoc reconciliation moves the balance in
@@ -309,9 +351,9 @@ func TestSettleSessionRequest(t *testing.T) {
 
 // TestSettleSessionRequestOverdraw asserts that a request costing more than the
 // session had left settles to the whole balance rather than failing or going
-// negative. This is the bounded loss post-hoc reconciliation accepts on
-// purpose: the service has already been rendered, so the seller absorbs the
-// difference on at most one in-flight request.
+// negative. The proxy charges a request the most its quote can bound before
+// serving it, so this is only reached by a cost the quote could not see, and
+// the seller absorbs what the deposit cannot cover.
 func TestSettleSessionRequestOverdraw(t *testing.T) {
 	t.Parallel()
 
@@ -499,4 +541,62 @@ func TestSessionRefundInFlightIsNotClaimedSuccessful(t *testing.T) {
 	require.EqualValues(t, 200, refund)
 	require.Equal(t, mpp.RefundStatusFailed, status)
 	require.NotEqual(t, mpp.RefundStatusSucceeded, status)
+}
+
+// TestSessionChallengeQuotesUnit asserts the top-up challenge the proxy sends a
+// session that cannot cover a request quotes that request's most as the unit,
+// and holds one session challenge only.
+func TestSessionChallengeQuotesUnit(t *testing.T) {
+	t.Parallel()
+
+	auth, _, _, _ := newTestSessionAuth(t)
+
+	header, err := auth.SessionChallenge("svc/v1/chat/completions", 50)
+	require.NoError(t, err)
+	require.Len(t, header.Values("WWW-Authenticate"), 1)
+
+	amount, deposit := decodeSessionChallengeAmounts(t, header)
+	require.EqualValues(t, 50, amount)
+	require.EqualValues(t, 50*auth.depositMultiplier, deposit)
+}
+
+// TestChargeSessionRequest asserts an extra charge comes off the session
+// balance only when the balance covers it, and that a short balance is told
+// apart from other failures.
+func TestChargeSessionRequest(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	auth, store, _, hmacSecret := newTestSessionAuth(t)
+	preimage, paymentHash := testPreimageAndHash(t)
+
+	auth.checker.(*mockInvoiceChecker).settledHashes[paymentHash] = true
+
+	challenge, sessionID := buildSessionChallenge(
+		t, hmacSecret, paymentHash, 300,
+	)
+	open := buildSessionCredential(t, challenge, &mpp.SessionPayload{
+		Action:        mpp.SessionActionOpen,
+		Preimage:      hex.EncodeToString(preimage[:]),
+		ReturnInvoice: testReturnInvoice(t, paymentHash),
+	})
+	require.True(t, auth.Accept(&open, "test-service"))
+
+	session, err := store.GetSession(ctx, sessionID)
+	require.NoError(t, err)
+	balance := session.DepositSats - session.SpentSats
+
+	require.NoError(t, auth.ChargeSessionRequest(ctx, sessionID, 40))
+
+	err = auth.ChargeSessionRequest(ctx, sessionID, balance-40+1)
+	require.ErrorIs(t, err, ErrSessionBalanceShort)
+
+	session, err = store.GetSession(ctx, sessionID)
+	require.NoError(t, err)
+	require.Equal(t, session.DepositSats-balance+40, session.SpentSats)
+
+	// The whole of what is left can be charged.
+	require.NoError(t, auth.ChargeSessionRequest(
+		ctx, sessionID, balance-40,
+	))
 }

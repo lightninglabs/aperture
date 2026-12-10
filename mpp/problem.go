@@ -71,3 +71,17 @@ func PaymentRequiredProblem() []byte {
 	data, _ := json.Marshal(p)
 	return data
 }
+
+// InsufficientBalanceProblem returns the Problem Details body for a 402 whose
+// session balance cannot cover the request.
+func InsufficientBalanceProblem() []byte {
+	p := ProblemDetails{
+		Type:   ProblemLightningInsufficient,
+		Title:  "Insufficient Balance",
+		Status: 402,
+		Detail: "The session balance cannot cover this request. Top " +
+			"up the session and retry.",
+	}
+	data, _ := json.Marshal(p)
+	return data
+}

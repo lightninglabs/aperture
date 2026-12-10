@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"testing"
@@ -182,19 +183,25 @@ type mockSettlerAuth struct {
 	sessionID string
 	charged   int64
 	knows     bool
+	lookupErr error
 
 	settledFor string
+	chargedFor string
 }
 
 var _ SessionSettler = (*mockSettlerAuth)(nil)
 
 func (m *mockSettlerAuth) BearerSessionID(_ context.Context,
-	_ *http.Header) (string, int64, bool) {
+	_ *http.Header) (string, int64, error) {
+
+	if m.lookupErr != nil {
+		return "", 0, m.lookupErr
+	}
 	if !m.knows {
-		return "", 0, false
+		return "", 0, ErrNoSessionBearer
 	}
 
-	return m.sessionID, m.charged, true
+	return m.sessionID, m.charged, nil
 }
 
 func (m *mockSettlerAuth) SettleSessionRequest(_ context.Context,
@@ -247,6 +254,26 @@ func TestMultiAuthenticatorPriceFanOut(t *testing.T) {
 	require.Equal(t, ChallengePrices{Charge: 900}, priced.gotPrices)
 }
 
+func (m *mockSettlerAuth) ChargeSessionRequest(_ context.Context,
+	sessionID string, _ int64) error {
+
+	if !m.knows || sessionID != m.sessionID {
+		return ErrSessionBalanceShort
+	}
+	m.chargedFor = sessionID
+
+	return nil
+}
+
+func (m *mockSettlerAuth) SessionChallenge(serviceName string,
+	_ int64) (http.Header, error) {
+
+	header := make(http.Header)
+	header.Set("WWW-Authenticate", "session "+m.sessionID+" "+serviceName)
+
+	return header, nil
+}
+
 // TestMultiAuthenticatorSessionFanOut verifies that the session seam finds the
 // one authenticator holding the balance and ignores the rest.
 func TestMultiAuthenticatorSessionFanOut(t *testing.T) {
@@ -261,10 +288,10 @@ func TestMultiAuthenticatorSessionFanOut(t *testing.T) {
 	multi := NewMultiAuthenticator(plain, stranger, owner)
 
 	header := make(http.Header)
-	sessionID, charged, ok := multi.BearerSessionID(
+	sessionID, charged, err := multi.BearerSessionID(
 		context.Background(), &header,
 	)
-	require.True(t, ok)
+	require.NoError(t, err)
 	require.Equal(t, "session-abc", sessionID)
 	require.EqualValues(t, 7, charged)
 
@@ -280,6 +307,54 @@ func TestMultiAuthenticatorSessionFanOut(t *testing.T) {
 	require.Error(t, multi.SettleSessionRequest(
 		context.Background(), "nobody", 7, 19,
 	))
+
+	// An extra charge reaches the holder in the same way, and a session
+	// nobody holds is reported as one that cannot cover it.
+	require.NoError(t, multi.ChargeSessionRequest(
+		context.Background(), "session-abc", 5,
+	))
+	require.Equal(t, "session-abc", owner.chargedFor)
+	require.Empty(t, stranger.chargedFor)
+	require.ErrorIs(t, multi.ChargeSessionRequest(
+		context.Background(), "nobody", 5,
+	), ErrSessionBalanceShort)
+
+	// The session challenge comes from the first session authenticator.
+	challenge, err := multi.SessionChallenge("svc", 9)
+	require.NoError(t, err)
+	require.Equal(
+		t, "session other svc", challenge.Get("WWW-Authenticate"),
+	)
+}
+
+// TestMultiAuthenticatorSessionLookupFailure verifies that a credential one
+// settler minted but could not check is reported as a failure, not as no
+// credential, so the proxy refuses the request rather than serving it with no
+// record of its charge.
+func TestMultiAuthenticatorSessionLookupFailure(t *testing.T) {
+	storeDown := errors.New("session store down")
+	stranger := &mockSettlerAuth{sessionID: "other", knows: false}
+	failing := &mockSettlerAuth{lookupErr: storeDown}
+
+	header := make(http.Header)
+	for _, multi := range []*MultiAuthenticator{
+		NewMultiAuthenticator(failing, stranger),
+		NewMultiAuthenticator(stranger, failing),
+	} {
+		_, _, err := multi.BearerSessionID(
+			context.Background(), &header,
+		)
+		require.ErrorIs(t, err, storeDown)
+	}
+
+	// A settler that does recognize the credential still wins.
+	owner := &mockSettlerAuth{sessionID: "session-abc", knows: true}
+	multi := NewMultiAuthenticator(failing, owner)
+	sessionID, _, err := multi.BearerSessionID(
+		context.Background(), &header,
+	)
+	require.NoError(t, err)
+	require.Equal(t, "session-abc", sessionID)
 }
 
 // TestMultiAuthenticatorNoSettlers verifies that a stack with no session
@@ -288,10 +363,15 @@ func TestMultiAuthenticatorNoSettlers(t *testing.T) {
 	multi := NewMultiAuthenticator(&mockAuthenticator{})
 
 	header := make(http.Header)
-	_, _, ok := multi.BearerSessionID(context.Background(), &header)
-	require.False(t, ok)
+	_, _, err := multi.BearerSessionID(context.Background(), &header)
+	require.ErrorIs(t, err, ErrNoSessionBearer)
 
 	require.Error(t, multi.SettleSessionRequest(
 		context.Background(), "session-abc", 7, 19,
 	))
+	require.Error(t, multi.ChargeSessionRequest(
+		context.Background(), "session-abc", 5,
+	))
+	_, err = multi.SessionChallenge("svc", 9)
+	require.Error(t, err)
 }

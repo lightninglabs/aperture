@@ -159,7 +159,7 @@ func TestMPPSessionRejectsInsufficientBalance(t *testing.T) {
 
 	// One satoshi past it is not.
 	err := store.DeductSessionBalance(ctx, session.SessionID, 1)
-	require.ErrorContains(t, err, "insufficient balance")
+	require.ErrorIs(t, err, auth.ErrSessionBalanceShort)
 
 	got, err := store.GetSession(ctx, session.SessionID)
 	require.NoError(t, err)

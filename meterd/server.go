@@ -502,11 +502,6 @@ func (s *Server) denyAuthorization(tokenID, model,
 	}
 }
 
-// requestEstimate returns the completion part of a request's estimate.
-func (s *Server) requestEstimate(httpRequestText string) int64 {
-	return s.completionEstimate(maxTokensFromRequestText(httpRequestText))
-}
-
 // completionEstimate returns max_tokens, or the configured default if unset.
 func (s *Server) completionEstimate(maxTokens int64) int64 {
 	if maxTokens > 0 {

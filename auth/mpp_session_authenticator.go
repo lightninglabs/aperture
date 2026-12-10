@@ -27,6 +27,14 @@ const (
 	// defaultIdleTimeout is the default idle timeout for sessions.
 	defaultIdleTimeout = 5 * time.Minute
 
+	// defaultCloseWait bounds how long a close waits for the session's
+	// requests to settle.
+	defaultCloseWait = 5 * time.Second
+
+	// closeWriteTimeout bounds the store write that closes a session once
+	// the close has waited for its requests.
+	closeWriteTimeout = 10 * time.Second
+
 	// sessionStatusOpen is the status string for an open session.
 	sessionStatusOpen = "open"
 )
@@ -71,7 +79,18 @@ type MPPSessionAuthenticator struct {
 	// capacity is reached, preventing leaks if ReceiptHeader is never
 	// called (e.g., connection drops).
 	closeResults *lru.Cache[string, *closeResult]
+
+	// requests counts each session's charged requests that are still in
+	// flight, so a close can wait for them to settle.
+	requests *sessionRequests
+
+	// closeWait bounds how long a close waits for the session's requests
+	// to settle.
+	closeWait time.Duration
 }
+
+// A close waits for the session's charged requests to settle.
+var _ SessionRequestTracker = (*MPPSessionAuthenticator)(nil)
 
 // closeResult stores the outcome of a session close for receipt generation.
 type closeResult struct {
@@ -141,6 +160,8 @@ func NewMPPSessionAuthenticator(
 		closeResults: lru.NewCache[string, *closeResult](
 			maxCloseResults,
 		),
+		requests:  newSessionRequests(),
+		closeWait: defaultCloseWait,
 	}
 }
 
@@ -414,6 +435,22 @@ func (a *MPPSessionAuthenticator) handleBearer(ctx context.Context,
 		return false
 	}
 
+	// Count the request before charging it. A close that starts later
+	// waits for it to settle. One that started earlier refuses it here, or
+	// has closed the session already, and the store charges only open
+	// sessions.
+	if !a.requests.begin(payload.SessionID) {
+		log.Debugf("MPP Session: Session %s is closing",
+			payload.SessionID)
+		return false
+	}
+	charged := false
+	defer func() {
+		if !charged {
+			a.requests.end(payload.SessionID)
+		}
+	}()
+
 	if err := a.sessionStore.DeductSessionBalance(
 		ctx, payload.SessionID, price,
 	); err != nil {
@@ -424,6 +461,11 @@ func (a *MPPSessionAuthenticator) handleBearer(ctx context.Context,
 
 	log.Tracef("MPP Session: Bearer accepted for session %s "+
 		"(deducted %d sats)", payload.SessionID, price)
+
+	// The request stays counted until the proxy reports it done through
+	// EndSessionRequest.
+	charged = true
+
 	return true
 }
 
@@ -635,16 +677,48 @@ func (a *MPPSessionAuthenticator) handleClose(ctx context.Context,
 		return false
 	}
 
+	// The session store only settles open sessions, so the cost of a
+	// request still in flight when the session closes would never count
+	// toward the refund. Stop the session's requests, refuse new ones, and
+	// wait a bounded time for the stopped ones to settle.
+	drained, ok := a.requests.startClose(payload.SessionID)
+	if !ok {
+		log.Debugf("MPP Session: Session %s is already closing",
+			payload.SessionID)
+		return false
+	}
+	closed := false
+	defer func() {
+		a.requests.finishClose(payload.SessionID, closed)
+	}()
+
+	wait := time.NewTimer(a.closeWait)
+	select {
+	case <-drained:
+	case <-wait.C:
+		log.Warnf("MPP Session: Closing session %s with requests "+
+			"that did not settle within %v, their settlements "+
+			"will not count", payload.SessionID, a.closeWait)
+	}
+	wait.Stop()
+
 	// Atomically close the session and get the remaining balance. This
 	// prevents the TOCTOU race where a concurrent bearer request could
-	// deduct balance between a separate GetSession and CloseSession.
+	// deduct balance between a separate GetSession and CloseSession. The
+	// wait may have used up most of Accept's context, so the close gets
+	// its own deadline.
+	closeCtx, cancel := context.WithTimeout(
+		context.WithoutCancel(ctx), closeWriteTimeout,
+	)
+	defer cancel()
 	refundSats, err := a.sessionStore.CloseSessionAndGetBalance(
-		ctx, payload.SessionID,
+		closeCtx, payload.SessionID,
 	)
 	if err != nil {
 		log.Errorf("MPP Session: Failed to close session: %v", err)
 		return false
 	}
+	closed = true
 
 	// A session closed with nothing left needs no refund and gets no
 	// attempt, which the spec spells "skipped". Caching it up front also
@@ -1012,45 +1086,11 @@ func (a *MPPSessionAuthenticator) verifyReceiptCredential(cred *mpp.Credential,
 //
 // NOTE: This is part of the SessionSettler interface.
 func (a *MPPSessionAuthenticator) BearerSessionID(ctx context.Context,
-	header *http.Header) (string, int64, bool) {
+	header *http.Header) (string, int64, error) {
 
-	cred, err := mpp.ParseCredential(header)
-	if err != nil {
-		return "", 0, false
-	}
-
-	if cred.Challenge.Method != mpp.MethodLightning ||
-		cred.Challenge.Intent != mpp.IntentSession {
-
-		return "", 0, false
-	}
-
-	// The challenge has to be one this server minted, since the amount that
-	// was deducted is read out of it.
-	params := cred.Challenge.ToChallengeParams()
-	if !mpp.VerifyChallengeID(a.hmacSecret, params, cred.Challenge.ID) {
-		return "", 0, false
-	}
-
-	var payload mpp.SessionPayload
-	if err := json.Unmarshal(cred.Payload, &payload); err != nil {
-		return "", 0, false
-	}
-
-	if payload.Action != mpp.SessionActionBearer ||
-		payload.SessionID == "" || payload.Preimage == "" {
-
-		return "", 0, false
-	}
-
-	var sessReq mpp.SessionRequest
-	if err := mpp.DecodeRequest(cred.Challenge.Request, &sessReq); err != nil {
-		return "", 0, false
-	}
-
-	charged, err := strconv.ParseInt(sessReq.Amount, 10, 64)
-	if err != nil || charged < 0 {
-		return "", 0, false
+	payload, charged, ok := a.parseBearer(header)
+	if !ok {
+		return "", 0, ErrNoSessionBearer
 	}
 
 	// The session ID rides in the payload, which the challenge HMAC does
@@ -1058,28 +1098,112 @@ func (a *MPPSessionAuthenticator) BearerSessionID(ctx context.Context,
 	// credential to that session. It is the same proof handleBearer
 	// demands.
 	session, err := a.sessionStore.GetSession(ctx, payload.SessionID)
-	if err != nil || session.Status != sessionStatusOpen {
-		return "", 0, false
+	if err != nil {
+		return "", 0, fmt.Errorf("unable to look up session %s: %w",
+			payload.SessionID, err)
+	}
+	if session.Status != sessionStatusOpen {
+		return "", 0, fmt.Errorf("session %s is %s", payload.SessionID,
+			session.Status)
 	}
 
 	preimage, err := lntypes.MakePreimageFromStr(payload.Preimage)
 	if err != nil || !preimage.Matches(session.PaymentHash) {
-		return "", 0, false
+		return "", 0, fmt.Errorf("bearer preimage does not match "+
+			"session %s", payload.SessionID)
 	}
 
-	return payload.SessionID, charged, true
+	return payload.SessionID, charged, nil
 }
 
-// SettleSessionRequest reconciles a request that was charged chargedSats at
-// bearer time against the actualSats its completed response turned out to cost.
+// parseBearer parses a bearer credential this server minted the challenge for,
+// and returns its payload and the amount its challenge quoted. It reads no
+// state, so it does not prove the credential belongs to the session it names.
+func (a *MPPSessionAuthenticator) parseBearer(
+	header *http.Header) (*mpp.SessionPayload, int64, bool) {
+
+	cred, err := mpp.ParseCredential(header)
+	if err != nil {
+		return nil, 0, false
+	}
+
+	if cred.Challenge.Method != mpp.MethodLightning ||
+		cred.Challenge.Intent != mpp.IntentSession {
+
+		return nil, 0, false
+	}
+
+	// The challenge has to be one this server minted, since the amount that
+	// was deducted is read out of it.
+	params := cred.Challenge.ToChallengeParams()
+	if !mpp.VerifyChallengeID(a.hmacSecret, params, cred.Challenge.ID) {
+		return nil, 0, false
+	}
+
+	var payload mpp.SessionPayload
+	if err := json.Unmarshal(cred.Payload, &payload); err != nil {
+		return nil, 0, false
+	}
+
+	if payload.Action != mpp.SessionActionBearer ||
+		payload.SessionID == "" || payload.Preimage == "" {
+
+		return nil, 0, false
+	}
+
+	var sessReq mpp.SessionRequest
+	if err := mpp.DecodeRequest(cred.Challenge.Request, &sessReq); err != nil {
+		return nil, 0, false
+	}
+
+	charged, err := strconv.ParseInt(sessReq.Amount, 10, 64)
+	if err != nil || charged < 0 {
+		return nil, 0, false
+	}
+
+	return &payload, charged, true
+}
+
+// BearerSessionRequest returns the session a bearer credential names, without
+// reading the session store. It is meant for a request the authenticator has
+// accepted, and so counted against that session, so the request can be
+// reported done even if BearerSessionID cannot look the session up.
 //
-// This is the second half of post-hoc reconciliation, which is the accounting
-// model sessions use deliberately. The alternative, reserving a worst case at
-// request time and releasing the remainder, never overspends but makes the
-// buyer's displayed balance lurch downward for the length of every request.
-// Reconciling instead leaves the balance transiently optimistic between the
-// start of a request and the end of its response, and the most that optimism
-// can cost the seller is the difference on a single in-flight request.
+// NOTE: This is part of the SessionRequestTracker interface.
+func (a *MPPSessionAuthenticator) BearerSessionRequest(
+	header *http.Header) (string, bool) {
+
+	payload, _, ok := a.parseBearer(header)
+	if !ok {
+		return "", false
+	}
+
+	return payload.SessionID, true
+}
+
+// SessionStopped returns a channel that is closed when a close of the session
+// starts.
+//
+// NOTE: This is part of the SessionRequestTracker interface.
+func (a *MPPSessionAuthenticator) SessionStopped(
+	sessionID string) <-chan struct{} {
+
+	return a.requests.stopped(sessionID)
+}
+
+// EndSessionRequest reports that a charged request of the session is done.
+//
+// NOTE: This is part of the SessionRequestTracker interface.
+func (a *MPPSessionAuthenticator) EndSessionRequest(sessionID string) {
+	a.requests.end(sessionID)
+}
+
+// SettleSessionRequest reconciles a request that was charged chargedSats
+// against the actualSats its completed response turned out to cost.
+//
+// The proxy charges a metered request the most it can cost before forwarding
+// it, so a settlement only gives back what the request did not use. A
+// settlement above the charge is clamped to the deposit by the store.
 //
 // NOTE: This is part of the SessionSettler interface.
 func (a *MPPSessionAuthenticator) SettleSessionRequest(ctx context.Context,
@@ -1101,6 +1225,41 @@ func (a *MPPSessionAuthenticator) SettleSessionRequest(ctx context.Context,
 		actualSats, spent)
 
 	return nil
+}
+
+// ChargeSessionRequest deducts amountSats more from the session balance for a
+// request its bearer credential already charged, atomically and only if the
+// balance covers it. The proxy calls it when the request costs more than the
+// challenge the credential echoed.
+//
+// NOTE: This is part of the SessionSettler interface.
+func (a *MPPSessionAuthenticator) ChargeSessionRequest(ctx context.Context,
+	sessionID string, amountSats int64) error {
+
+	err := a.sessionStore.DeductSessionBalance(ctx, sessionID, amountSats)
+	if err != nil {
+		return fmt.Errorf("unable to charge session %s %d sats: %w",
+			sessionID, amountSats, err)
+	}
+
+	log.Debugf("MPP Session: Charged session %s %d sats more for a "+
+		"request", sessionID, amountSats)
+
+	return nil
+}
+
+// SessionChallenge returns a challenge header holding only a session challenge
+// that quotes unitSats per request. It is what a client whose session cannot
+// cover a request gets, to top the session up with.
+//
+// NOTE: This is part of the SessionSettler interface.
+func (a *MPPSessionAuthenticator) SessionChallenge(serviceName string,
+	unitSats int64) (http.Header, error) {
+
+	return a.FreshChallengeHeaderWithPrices(serviceName, ChallengePrices{
+		Charge:      unitSats,
+		SessionUnit: unitSats,
+	})
 }
 
 // networkToChainParams converts a network name string to the corresponding
