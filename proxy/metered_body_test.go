@@ -365,3 +365,439 @@ func TestCheckMeteredAccessLimitsCompletion(t *testing.T) {
 		require.EqualValues(t, len(body), r.ContentLength)
 	})
 }
+
+// TestCheckCompletionCount checks which prompt and best_of values a body may
+// have on a path ending in /completions, and that other endpoints are left
+// alone.
+func TestCheckCompletionCount(t *testing.T) {
+	t.Parallel()
+
+	const (
+		chat        = "/v1/chat/completions"
+		completions = "/v1/completions"
+	)
+
+	// Padding longer than the prefix the pricer is sent.
+	pad := strings.Repeat("a", 2*pricer.MaxPricerBodyBytes)
+
+	testCases := []struct {
+		name string
+		path string
+		body string
+		want error
+	}{{
+		name: "string prompt",
+		body: `{"model":"m","prompt":"hi"}`,
+	}, {
+		name: "no prompt",
+		body: `{"model":"m"}`,
+	}, {
+		name: "null prompt",
+		body: `{"model":"m","prompt":null}`,
+	}, {
+		name: "array of one string",
+		body: `{"model":"m","prompt":["hi"]}`,
+	}, {
+		name: "array of tokens",
+		body: `{"model":"m","prompt":[1, 2 ,3]}`,
+	}, {
+		name: "array of one token array",
+		body: `{"model":"m","prompt":[ [1,2,3] ]}`,
+	}, {
+		name: "empty array",
+		body: `{"model":"m","prompt":[]}`,
+	}, {
+		name: "array of two strings",
+		body: `{"model":"m","prompt":["a","b"]}`,
+		want: errPromptBatch,
+	}, {
+		name: "array of two strings with whitespace",
+		body: `{"model":"m","prompt": [ "a" , "b" ] }`,
+		want: errPromptBatch,
+	}, {
+		name: "array of two token arrays",
+		body: `{"model":"m","prompt":[[1,2],[3]]}`,
+		want: errPromptBatch,
+	}, {
+		name: "array of two empty arrays",
+		body: `{"model":"m","prompt":[[],[]]}`,
+		want: errPromptBatch,
+	}, {
+		name: "string and token array",
+		body: `{"model":"m","prompt":["a",[1]]}`,
+		want: errPromptElements,
+	}, {
+		name: "token and string",
+		body: `{"model":"m","prompt":[1,"a"]}`,
+		want: errPromptElements,
+	}, {
+		name: "token and token array",
+		body: `{"model":"m","prompt":[1,[2]]}`,
+		want: errPromptElements,
+	}, {
+		name: "array of an object",
+		body: `{"model":"m","prompt":[{"text":"a"}]}`,
+		want: errPromptElements,
+	}, {
+		name: "array of null",
+		body: `{"model":"m","prompt":[null]}`,
+		want: errPromptElements,
+	}, {
+		name: "array of a fraction",
+		body: `{"model":"m","prompt":[1.5]}`,
+		want: errPromptElements,
+	}, {
+		name: "one array of strings",
+		body: `{"model":"m","prompt":[["a","b"]]}`,
+		want: errPromptElements,
+	}, {
+		name: "one array of arrays",
+		body: `{"model":"m","prompt":[[[1],[2]]]}`,
+		want: errPromptElements,
+	}, {
+		name: "case variant of prompt",
+		body: `{"model":"m","Prompt":"hi"}`,
+		want: errCountFieldCase,
+	}, {
+		name: "case variant of prompt with an array",
+		body: `{"model":"m","PROMPT":["a","b"]}`,
+		want: errCountFieldCase,
+	}, {
+		name: "case variant of best_of",
+		body: `{"model":"m","prompt":"hi","BEST_OF":1}`,
+		want: errCountFieldCase,
+	}, {
+		name: "unicode case variant of best_of",
+		body: "{\"model\":\"m\",\"beſt_of\":1}",
+		want: errCountFieldCase,
+	}, {
+		name: "best_of of 1 without n",
+		body: `{"model":"m","prompt":"hi","best_of":1}`,
+	}, {
+		name: "best_of of 0 without n",
+		body: `{"model":"m","prompt":"hi","best_of":0}`,
+	}, {
+		name: "null best_of",
+		body: `{"model":"m","prompt":"hi","best_of":null}`,
+	}, {
+		name: "best_of equal to n",
+		body: `{"model":"m","prompt":"hi","n":3,"best_of":3}`,
+	}, {
+		name: "best_of below n",
+		body: `{"model":"m","prompt":"hi","best_of":2,"n":3}`,
+	}, {
+		name: "best_of above an absent n",
+		body: `{"model":"m","prompt":"hi","best_of":2}`,
+		want: errBestOf,
+	}, {
+		name: "best_of above n",
+		body: `{"model":"m","prompt":"hi","n":3,"best_of":4}`,
+		want: errBestOf,
+	}, {
+		name: "best_of above an n of 0",
+		body: `{"model":"m","prompt":"hi","n":0,"best_of":2}`,
+		want: errBestOf,
+	}, {
+		name: "best_of above a null n",
+		body: `{"model":"m","prompt":"hi","n":null,"best_of":2}`,
+		want: errBestOf,
+	}, {
+		name: "best_of of 1 with an n of 0",
+		body: `{"model":"m","prompt":"hi","n":0,"best_of":1}`,
+	}, {
+		name: "fractional best_of",
+		body: `{"model":"m","prompt":"hi","n":3,"best_of":2.0}`,
+		want: errBestOf,
+	}, {
+		name: "exponent best_of",
+		body: `{"model":"m","prompt":"hi","n":3,"best_of":1e0}`,
+		want: errBestOf,
+	}, {
+		name: "string best_of",
+		body: `{"model":"m","prompt":"hi","n":3,"best_of":"2"}`,
+		want: errBestOf,
+	}, {
+		name: "best_of past the int64 range",
+		body: `{"model":"m","best_of":99999999999999999999}`,
+		want: errBestOf,
+	}, {
+		name: "prompt array past the prefix",
+		body: `{"model":"m","pad":"` + pad + `","prompt":["a","b"]}`,
+		want: errPromptBatch,
+	}, {
+		name: "best_of past the prefix",
+		body: `{"model":"m","prompt":"` + pad + `","best_of":20}`,
+		want: errBestOf,
+	}, {
+		name: "long string prompt",
+		body: `{"model":"m","prompt":"` + pad + `","best_of":1}`,
+	}, {
+		name: "path with a trailing slash",
+		path: completions + "/",
+		body: `{"model":"m","prompt":["a","b"]}`,
+		want: errPromptBatch,
+	}, {
+		name: "path under a prefix",
+		path: "/openai/v1/completions",
+		body: `{"model":"m","best_of":2}`,
+		want: errBestOf,
+	}, {
+		name: "not a JSON object",
+		body: `["a","b"]`,
+	}, {
+		name: "chat completions with a prompt array",
+		path: chat,
+		body: `{"model":"m","prompt":["a","b"]}`,
+		want: errPromptBatch,
+	}, {
+		name: "chat completions with best_of",
+		path: chat,
+		body: `{"model":"m","messages":[],"best_of":5}`,
+		want: errBestOf,
+	}, {
+		name: "chat completions with a case variant",
+		path: chat,
+		body: `{"model":"m","Prompt":"hi"}`,
+		want: errCountFieldCase,
+	}, {
+		name: "chat completions without either field",
+		path: chat,
+		body: `{"model":"m","messages":[],"n":3}`,
+	}, {
+		name: "a model segment named chat",
+		path: "/openai/deployments/chat/completions",
+		body: `{"prompt":["a","b"]}`,
+		want: errPromptBatch,
+	}, {
+		name: "path in another case",
+		path: "/V1/Completions",
+		body: `{"model":"m","prompt":["a","b"]}`,
+		want: errPromptBatch,
+	}, {
+		name: "path with two trailing slashes",
+		path: completions + "//",
+		body: `{"model":"m","best_of":2}`,
+		want: errBestOf,
+	}, {
+		name: "path that only contains completions",
+		path: "/v1/completions/extra",
+		body: `{"model":"m","prompt":["a","b"]}`,
+	}, {
+		name: "image endpoint with a prompt array",
+		path: "/v1/images/generations",
+		body: `{"model":"m","prompt":["a","b"],"best_of":5}`,
+	}, {
+		name: "n longer than an int64",
+		body: `{"model":"m","n":99999999999999999999,"best_of":5}`,
+		want: errBestOf,
+	}, {
+		name: "fractional n",
+		body: `{"model":"m","n":2.0,"best_of":2}`,
+		want: errBestOf,
+	}, {
+		name: "path that is only the suffix",
+		path: "/completions",
+		body: `{"model":"m","best_of":2}`,
+		want: errBestOf,
+	}, {
+		name: "path ending in a longer word",
+		path: "/v1/xcompletions",
+		body: `{"model":"m","prompt":["a","b"]}`,
+	}, {
+		name: "two strings split by a tab, a line feed and a return",
+		body: "{\"model\":\"m\",\"prompt\":[\t\"a\"\n,\r\"b\"]}",
+		want: errPromptBatch,
+	}, {
+		name: "tokens split by a tab, a line feed and a return",
+		body: "{\"model\":\"m\",\"prompt\":[\t0\n,\r9]}",
+	}, {
+		name: "token array with whitespace",
+		body: `{"model":"m","prompt":[[1, 2 ]]}`,
+	}, {
+		name: "negative tokens",
+		body: `{"model":"m","prompt":[-1, 0, 10, 9]}`,
+	}, {
+		name: "negative token in a token array",
+		body: `{"model":"m","prompt":[[-1,0,9]]}`,
+	}, {
+		name: "token of 19 digits",
+		body: `{"model":"m","prompt":[1234567890123456789]}`,
+	}, {
+		name: "negative token of 19 digits",
+		body: `{"model":"m","prompt":[-1234567890123456789]}`,
+	}, {
+		name: "path shorter than the suffix",
+		path: "/v1",
+		body: `{"model":"m","prompt":["a","b"]}`,
+	}, {
+		name: "long token prompt",
+		body: `{"model":"m","prompt":[` +
+			strings.Repeat("1, ", 50_000) + `2]}`,
+	}, {
+		name: "one string with escaped quotes and a comma",
+		body: `{"model":"m","prompt":["a\",\"b"]}`,
+	}, {
+		name: "fraction in a token array",
+		body: `{"model":"m","prompt":[[1,2.5]]}`,
+		want: errPromptElements,
+	}, {
+		name: "token longer than an int64",
+		body: `{"model":"m","prompt":[12345678901234567890]}`,
+		want: errPromptElements,
+	}, {
+		name: "image endpoint with a string prompt",
+		path: "/v1/images/generations",
+		body: `{"model":"m","prompt":"a cat","n":2}`,
+	}, {
+		name: "responses endpoint with a prompt object",
+		path: "/v1/responses",
+		body: `{"model":"m","prompt":{"id":"p"},"input":"hi"}`,
+	}, {
+		name: "embeddings endpoint with an input array",
+		path: "/v1/embeddings",
+		body: `{"model":"m","input":["a","b"]}`,
+	}}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			path := tc.path
+			if path == "" {
+				path = completions
+			}
+
+			err := checkCompletionCount([]byte(tc.body), path)
+			if tc.want == nil {
+				require.NoError(t, err)
+
+				return
+			}
+			require.ErrorIs(t, err, tc.want)
+		})
+	}
+}
+
+// TestCheckMeteredAccessRefusesCompletionBatches checks that a legacy
+// completions request for more completions than its n is answered 400 before
+// the pricer is asked or the request is forwarded, including when the field
+// sits past the prefix the pricer sees, and that the same body is served on
+// another endpoint.
+func TestCheckMeteredAccessRefusesCompletionBatches(t *testing.T) {
+	t.Parallel()
+
+	mac, _ := newTestMacaroon(t)
+
+	// Padding longer than the prefix the pricer is sent.
+	pad := strings.Repeat("a", 2*pricer.MaxPricerBodyBytes)
+
+	check := func(t *testing.T, path, body string) (*http.Request, bool,
+		*httptest.ResponseRecorder, int32) {
+
+		t.Helper()
+
+		fake := newFakeMeteredPricer()
+		fake.authorizeResult = &pricer.AuthorizeResult{Allowed: true}
+		counting := &countingMeteredPricer{fakeMeteredPricer: fake}
+		svc := newMeteredService(fake)
+		svc.pricer = counting
+
+		r := httptest.NewRequest(
+			http.MethodPost, path, strings.NewReader(body),
+		)
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Authorization", authHeaderForMacaroon(t, mac))
+
+		w := httptest.NewRecorder()
+		r, proceed := (&Proxy{}).checkMeteredAccess(
+			w, r, svc, "inference",
+		)
+
+		return r, proceed, w, counting.authorized.Load()
+	}
+
+	refused := []struct {
+		name string
+		body string
+		want completionCountError
+	}{{
+		name: "prompt array",
+		body: `{"model":"m","prompt":["a","b"],"max_tokens":5}`,
+		want: errPromptBatch,
+	}, {
+		name: "prompt array past the prefix",
+		body: `{"model":"m","pad":"` + pad + `","prompt":[[1],[2]]}`,
+		want: errPromptBatch,
+	}, {
+		name: "mixed prompt array",
+		body: `{"model":"m","prompt":["a",1]}`,
+		want: errPromptElements,
+	}, {
+		name: "best_of above n",
+		body: `{"model":"m","prompt":"hi","n":2,"best_of":3}`,
+		want: errBestOf,
+	}, {
+		name: "best_of past the prefix",
+		body: `{"model":"m","prompt":"` + pad + `","best_of":20}`,
+		want: errBestOf,
+	}, {
+		name: "case variant",
+		body: `{"model":"m","prompt":"hi","Best_Of":20}`,
+		want: errCountFieldCase,
+	}}
+	for _, tc := range refused {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, proceed, w, authorized := check(
+				t, "/v1/completions", tc.body,
+			)
+			require.False(t, proceed)
+			require.Equal(t, http.StatusBadRequest, w.Code)
+			require.Contains(t, w.Body.String(), tc.want.Error())
+			require.Zero(t, authorized)
+
+			// A browser client can read the refusal.
+			require.NotEmpty(t, w.Header().Get(
+				"Access-Control-Allow-Origin",
+			))
+		})
+	}
+
+	allowed := []struct {
+		name string
+		path string
+		body string
+	}{{
+		name: "one prompt with best_of equal to n",
+		path: "/v1/completions",
+		body: `{"model":"m","max_tokens":5,"prompt":["hi"],"n":2,` +
+			`"best_of":2}`,
+	}, {
+		name: "token prompt",
+		path: "/v1/completions",
+		body: `{"model":"m","max_tokens":5,"prompt":[1,2,3]}`,
+	}, {
+		name: "string prompt on an image endpoint",
+		path: "/v1/images/generations",
+		body: `{"model":"m","prompt":"a cat"}`,
+	}, {
+		name: "prompt array on another endpoint",
+		path: "/v1/responses",
+		body: `{"model":"m","max_tokens":5,"prompt":["a","b"],` +
+			`"best_of":3}`,
+	}}
+	for _, tc := range allowed {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			r, proceed, _, authorized := check(t, tc.path, tc.body)
+			require.True(t, proceed)
+			require.EqualValues(t, 1, authorized)
+
+			got, err := io.ReadAll(r.Body)
+			require.NoError(t, err)
+			require.Equal(t, tc.body, string(got))
+		})
+	}
+}

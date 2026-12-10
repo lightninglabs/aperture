@@ -178,6 +178,22 @@ session request with a `Content-Encoding` other than `identity`, whose body
 it cannot check. A session request refused this way keeps the estimate it was
 charged.
 
+The reservation, the settle estimate and the completion limit count `n`
+choices, so a metered request may not ask for more completions than its `n`.
+On a path ending in `/completions`, chat completions included, aperture
+answers 400 to a request whose JSON object body has:
+
+- a `prompt` that is an array of more than one string or of more than one
+  token array. A string, an array of one string, an array of integer tokens
+  and an array of one token array are each one prompt and are served. An
+  array of mixed or other elements is answered 400 too.
+- a `best_of` above `n`, or above 1 when `n` is absent or no integer above
+  1, or a `best_of` that is neither an integer nor `null`.
+- a case variant of `prompt` or `best_of`, such as `Prompt`.
+
+The whole body is checked, not only the first 64 KiB. Other paths are left
+alone, since some take a `prompt` field of their own.
+
 When a bundle is spent, `AuthorizeRequest` refuses the request with the price
 of the next bundle and aperture mints a fresh 402. If the bundle still has a
 balance but in-flight reservations leave too little for this request, it sets

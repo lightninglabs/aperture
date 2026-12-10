@@ -332,11 +332,24 @@ func (p *Proxy) checkMeteredAccess(w http.ResponseWriter, r *http.Request,
 	}
 
 	// Refuse a body the backend could read differently from the pricer,
-	// and ask the upstream to end a stream with its usage, so the pricer
-	// can debit what was served rather than an estimate. This runs before
-	// authorization so the pricer sizes the body the backend receives.
+	// or one that asks a completions endpoint for more completions
+	// than its n, and ask the upstream to end a stream with its usage, so
+	// the pricer can debit what was served rather than an estimate. This
+	// runs before authorization so the pricer sizes the body the backend
+	// receives.
+	var countErr completionCountError
 	body, err := prepareMeteredBody(r)
 	switch {
+	case errors.As(err, &countErr):
+		log.Debugf("Refusing metered request for token %s: %v",
+			tokenID, err)
+		addCorsHeaders(w.Header())
+		sendDirectResponse(
+			w, r, http.StatusBadRequest, countErr.Error(),
+		)
+
+		return r, false
+
 	case errors.Is(err, errAmbiguousBody):
 		log.Debugf("Refusing metered request for token %s: %v",
 			tokenID, err)

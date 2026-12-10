@@ -36,6 +36,32 @@ const ambiguousBodyMessage = "malformed, ambiguous or content-encoded " +
 var bodyTooLargeMessage = fmt.Sprintf("request body over %d bytes",
 	maxStreamUsageBodyBytes)
 
+// completionCountError is the refusal of a completions request whose
+// body asks the backend for more completions than its n. Its text is the
+// response to the client.
+type completionCountError string
+
+// Error returns the response to the client.
+func (e completionCountError) Error() string {
+	return string(e)
+}
+
+// The refusals of checkCompletionCount.
+const (
+	errPromptBatch completionCountError = "prompt must be one prompt on " +
+		"a metered request, not an array of prompts"
+
+	errPromptElements completionCountError = "prompt array must hold " +
+		"one string, one token array or integer tokens on a metered " +
+		"request"
+
+	errBestOf completionCountError = "best_of must be an integer no " +
+		"larger than n on a metered request"
+
+	errCountFieldCase completionCountError = "prompt and best_of must " +
+		"be spelled in lower case on a metered request"
+)
+
 // The top-level request body fields a pricer reads. They mirror the fields
 // meterd prices by.
 const (
@@ -52,6 +78,20 @@ var pricedFieldNames = map[string]string{
 	foldKey(fieldMaxTokens):           fieldMaxTokens,
 	foldKey(fieldMaxCompletionTokens): fieldMaxCompletionTokens,
 	foldKey(fieldN):                   fieldN,
+}
+
+// The top-level fields of a completions body that set how many
+// completions the backend generates besides n.
+const (
+	fieldPrompt = "prompt"
+	fieldBestOf = "best_of"
+)
+
+// countFieldNames maps the case folded form of each field checked by
+// checkCompletionCount to its exact name.
+var countFieldNames = map[string]string{
+	foldKey(fieldPrompt): fieldPrompt,
+	foldKey(fieldBestOf): fieldBestOf,
 }
 
 // meteredBody is a metered request's body read in full, kept so it can be
@@ -185,8 +225,212 @@ func foldKey(key string) string {
 	return b.String()
 }
 
+// isCompletionsPath reports whether path ends in /completions, as the chat
+// and the legacy completions endpoints do. Trailing slashes and case are
+// ignored, since a backend may route without regard to either.
+func isCompletionsPath(path string) bool {
+	const suffix = "/completions"
+
+	endpoint := strings.TrimRight(path, "/")
+	if len(endpoint) < len(suffix) {
+		return false
+	}
+
+	return strings.EqualFold(endpoint[len(endpoint)-len(suffix):], suffix)
+}
+
+// checkCompletionCount refuses a JSON object body sent to a completions
+// endpoint that asks the backend for more completions than its n. The pricer
+// reserves, settles and limits a request by n choices, so the two other
+// fields that can ask for completions, prompt and best_of, are held to one
+// prompt and to n. The body must have passed checkBodyKeys, so each key
+// appears once.
+//
+// A prompt may be a string, an array of one string, an array of integer
+// tokens, or an array of one such token array. Any other array is refused,
+// since a backend would refuse it or read it its own way. A best_of may be
+// null or an integer up to n, with an n that is absent or no integer above 1
+// read as 1. A case variant of either key is refused, as a backend may match
+// keys without regard to case.
+//
+// Every path ending in /completions is checked, chat completions included:
+// a chat request has no use for either field, and a path alone does not say
+// which of the two endpoints a backend serves on it. Other endpoints are left
+// alone, since some take a prompt of their own. The whole body is checked,
+// not only the prefix the pricer is sent.
+func checkCompletionCount(body []byte, path string) error {
+	if !isCompletionsPath(path) {
+		return nil
+	}
+
+	fields, ok := topLevelFields(body)
+	if !ok {
+		return nil
+	}
+
+	for _, m := range fields.members {
+		name, ok := countFieldNames[foldKey(m.key)]
+		if ok && name != m.key {
+			return errCountFieldCase
+		}
+	}
+
+	if span, ok := fields.spans[fieldPrompt]; ok {
+		err := checkPrompt(body[span.start:span.end])
+		if err != nil {
+			return err
+		}
+	}
+
+	span, ok := fields.spans[fieldBestOf]
+	if !ok {
+		return nil
+	}
+
+	raw := string(body[span.start:span.end])
+	if raw == "null" {
+		return nil
+	}
+
+	// An n the pricer would refuse or read as one choice counts as 1.
+	choices := int64(1)
+	if span, ok := fields.spans[fieldN]; ok {
+		n, err := strconv.ParseInt(
+			string(body[span.start:span.end]), 10, 64,
+		)
+		if err == nil && n > 1 {
+			choices = n
+		}
+	}
+
+	bestOf, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || bestOf > choices {
+		return errBestOf
+	}
+
+	return nil
+}
+
+// checkPrompt refuses a prompt value that is an array of more than one
+// prompt, or an array a backend would not read as one prompt. A value that is
+// not an array is left to the backend. The value must be valid JSON.
+//
+// The array is scanned in place and the scan stops at the first element that
+// settles the answer, so a prompt of many tokens costs no allocation.
+func checkPrompt(value []byte) error {
+	if len(value) == 0 || value[0] != '[' {
+		return nil
+	}
+
+	var texts, arrays, tokens int
+	for i := 1; i < len(value); {
+		var ok bool
+		switch c := value[i]; {
+		case c == ']':
+			return nil
+
+		case c == ',' || isJSONSpace(c):
+			i++
+
+			continue
+
+		case c == '"':
+			texts++
+			i = stringEnd(value, i)
+
+		// The one array must itself be a prompt given as its tokens.
+		case c == '[':
+			arrays++
+			if i, ok = tokenArrayEnd(value, i); !ok {
+				return errPromptElements
+			}
+
+		// An array of integers is one prompt, given as its tokens.
+		default:
+			tokens++
+			if i, ok = integerEnd(value, i); !ok {
+				return errPromptElements
+			}
+		}
+
+		switch {
+		case tokens > 0 && texts+arrays > 0, texts > 0 && arrays > 0:
+			return errPromptElements
+
+		case texts > 1 || arrays > 1:
+			return errPromptBatch
+		}
+	}
+
+	return errPromptElements
+}
+
+// isJSONSpace reports whether c is JSON whitespace.
+func isJSONSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+// stringEnd returns the index just past the JSON string that opens at start.
+func stringEnd(value []byte, start int) int {
+	for i := start + 1; i < len(value); i++ {
+		switch value[i] {
+		case '\\':
+			i++
+
+		case '"':
+			return i + 1
+		}
+	}
+
+	return len(value)
+}
+
+// integerEnd returns the index just past the run of digits at start, with an
+// optional sign, and false if there is none or it is too long for an integer.
+// What follows a number that is not an integer, a fraction or an exponent, is
+// no start of a value, so the caller refuses it at its next step.
+func integerEnd(value []byte, start int) (int, bool) {
+	i := start
+	if i < len(value) && value[i] == '-' {
+		i++
+	}
+
+	digits := i
+	for i < len(value) && value[i] >= '0' && value[i] <= '9' {
+		i++
+	}
+
+	return i, i > digits && i-digits <= maxIntegerDigits
+}
+
+// maxIntegerDigits is the most digits an int64 has. No token id is longer.
+const maxIntegerDigits = 19
+
+// tokenArrayEnd returns the index just past the JSON array that opens at
+// start, and false unless every element of it is an integer.
+func tokenArrayEnd(value []byte, start int) (int, bool) {
+	for i := start + 1; i < len(value); {
+		switch c := value[i]; {
+		case c == ']':
+			return i + 1, true
+
+		case c == ',' || isJSONSpace(c):
+			i++
+
+		default:
+			var ok bool
+			if i, ok = integerEnd(value, i); !ok {
+				return i, false
+			}
+		}
+	}
+
+	return len(value), false
+}
+
 // prepareMeteredBody reads a metered request's body and prepares it for the
-// pricer and the backend. It refuses a body that is ambiguous, moves the
+// pricer and the backend. It refuses a body that is ambiguous or that asks a
+// completions endpoint for more completions than its n, moves the
 // fields the pricer reads ahead of the prefix it is sent, and asks a stream
 // for its usage. It returns nil for a request without a body.
 //
@@ -203,6 +447,10 @@ func prepareMeteredBody(r *http.Request) (*meteredBody, error) {
 	}
 
 	if err := checkBodyKeys(body.data); err != nil {
+		return nil, err
+	}
+
+	if err := checkCompletionCount(body.data, r.URL.Path); err != nil {
 		return nil, err
 	}
 
