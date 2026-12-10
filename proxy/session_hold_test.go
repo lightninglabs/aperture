@@ -717,6 +717,16 @@ func TestSessionRequestUnpricedInput(t *testing.T) {
 		"repeated nested url": `{"model":"gpt-test","messages":[` +
 			`{"content":[{"image_url":{"url":"https://x/a.png",` +
 			`"url":"data:image/png;base64,AAAA"}}]}]}`,
+		"compaction trigger": `{"model":"gpt-test","stream":true,` +
+			`"input":[{"role":"user","content":"hi"},` +
+			`{"type":"compaction_trigger"}]}`,
+		"compaction trigger in other case": `{"model":"gpt-test",` +
+			`"input":[{"TYPE":"Compaction_Trigger"}]}`,
+		"context management": `{"model":"gpt-test",` +
+			`"context_management":[{"type":"compaction",` +
+			`"compact_threshold":1000}]}`,
+		"prediction": `{"model":"gpt-test","max_tokens":1,` +
+			`"prediction":{"type":"content","content":"x"}}`,
 		"file_id list": `{"model":"gpt-test","attachments":` +
 			`[{"file_id":["file-a","file-b"]}]}`,
 		"previous response after input": `{"model":"gpt-test",` +
@@ -768,6 +778,9 @@ func TestSessionRequestUnpricedInput(t *testing.T) {
 			`{"url":"data:image/png;base64,AAAA"}},` +
 			`{"type":"image_url","image_url":` +
 			`{"url":"data:image/png;base64,BBBB"}}]}]}`,
+		"nested prediction and null prediction": `{"model":` +
+			`"gpt-test","prediction":null,"metadata":` +
+			`{"prediction":"x","context_management":"y"}}`,
 		"file_id schema property": `{"model":"gpt-test","tools":[` +
 			`{"type":"function","function":{"parameters":` +
 			`{"properties":{"file_id":{"type":"string"}}}}}]}`,
