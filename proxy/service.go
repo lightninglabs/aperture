@@ -71,9 +71,9 @@ type Service struct {
 	Auth auth.Level `long:"auth" description:"required authentication"`
 
 	// AuthScheme specifies which payment authentication scheme(s) to use
-	// for this service. Valid values are "l402" (default), "mpp", or
-	// "l402+mpp". An empty value defaults to "l402" for backwards
-	// compatibility with existing deployments.
+	// for this service. Valid values are "l402", "mpp", or "l402+mpp". An
+	// empty value offers and accepts every enabled scheme, which is only
+	// L402 unless MPP is enabled.
 	AuthScheme string `long:"authscheme" description:"Payment auth scheme: l402, mpp, or l402+mpp"`
 
 	// HostRegexp is a regular expression that is tested against the 'Host'
@@ -295,6 +295,23 @@ func prepareServices(services []*Service) error {
 		}
 
 		service.Auth = authLevel
+
+		// Schemes match by substring, so a value outside this set
+		// could match the wrong authenticators, or none, and every
+		// challenge for the service would fail.
+		scheme := strings.ToLower(service.AuthScheme)
+		switch scheme {
+		case "", auth.AuthSchemeL402, auth.AuthSchemeMPP,
+			auth.AuthSchemeL402MPP:
+
+			service.AuthScheme = scheme
+
+		default:
+			return fmt.Errorf("service %q: invalid authscheme %q, "+
+				"want %s, %s or %s", service.Name,
+				service.AuthScheme, auth.AuthSchemeL402,
+				auth.AuthSchemeMPP, auth.AuthSchemeL402MPP)
+		}
 
 		// Each freebie enabled service gets its own store.
 		if service.Auth.IsFreebie() {

@@ -1235,6 +1235,9 @@ func (p *Proxy) UpdateServices(services []*Service) error {
 		if service.Price != prepared[i].Price {
 			service.Price = prepared[i].Price
 		}
+		if service.AuthScheme != prepared[i].AuthScheme {
+			service.AuthScheme = prepared[i].AuthScheme
+		}
 	}
 	services = prepared
 
@@ -1613,9 +1616,16 @@ func mergeCorsList(header http.Header, field string, entries ...string) {
 
 // freshChallengeHeader mints a challenge quoting the given set of prices,
 // falling back to the single-price interface for an authenticator that has no
-// use for more than the one-shot charge price.
-func (p *Proxy) freshChallengeHeader(ctx context.Context, serviceName string,
-	prices auth.ChallengePrices) (http.Header, error) {
+// use for more than the one-shot charge price. A MultiAuthenticator only offers
+// the schemes the service accepts.
+func (p *Proxy) freshChallengeHeader(ctx context.Context, target *Service,
+	serviceName string, prices auth.ChallengePrices) (http.Header, error) {
+
+	if multi, ok := p.authenticator.(*auth.MultiAuthenticator); ok {
+		return multi.FreshChallengeHeaderForScheme(
+			ctx, serviceName, prices, target.AuthScheme,
+		)
+	}
 
 	if priced, ok := p.authenticator.(auth.PricedChallenger); ok {
 		return priced.FreshChallengeHeaderWithPrices(
@@ -1724,7 +1734,7 @@ func (p *Proxy) handlePaymentRequired(w http.ResponseWriter, r *http.Request,
 	// price of a bundle.
 	prices := quoteSessionPrices(ctx, r, target, servicePrice)
 
-	header, err := p.freshChallengeHeader(ctx, serviceName, prices)
+	header, err := p.freshChallengeHeader(ctx, target, serviceName, prices)
 	if err != nil {
 		abortIfRequestDone(r, err)
 		log.Errorf("Error creating new challenge header: %v", err)
