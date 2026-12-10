@@ -694,8 +694,8 @@ type RequestFields struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// The model the request asks for.
 	Model string `protobuf:"bytes,1,opt,name=model,proto3" json:"model,omitempty"`
-	// The largest of max_tokens and max_completion_tokens, or zero if the
-	// body sets neither.
+	// The largest of max_tokens, max_completion_tokens and
+	// max_output_tokens, or zero if the body sets none of them.
 	MaxTokens int64 `protobuf:"varint,2,opt,name=max_tokens,json=maxTokens,proto3" json:"max_tokens,omitempty"`
 	// The number of choices to generate, the larger of n and llama.cpp's
 	// n_cmpl, or zero if the body sets neither.
@@ -774,9 +774,9 @@ type QuoteSessionResponse struct {
 	// leaves the deposit to aperture's configured deposit multiplier.
 	DepositSats int64 `protobuf:"varint,2,opt,name=deposit_sats,json=depositSats,proto3" json:"deposit_sats,omitempty"`
 	// The output tokens per choice that unit_price_sats covers when the
-	// request sets no max_tokens. Aperture sets it as the request's
-	// max_tokens before forwarding, so the backend cannot generate more than
-	// was paid for. Zero if the request sets its own.
+	// request sets no output limit. Aperture sets it as the limit in the
+	// field the backend reads before forwarding, so the backend cannot
+	// generate more than was paid for. Zero if the request sets its own.
 	MaxTokens     int64 `protobuf:"varint,3,opt,name=max_tokens,json=maxTokens,proto3" json:"max_tokens,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

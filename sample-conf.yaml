@@ -378,6 +378,15 @@ services:
       # usage reports in metered mode. Defaults to 16384.
       # usagetailbytes: 16384
 
+      # The request body field that limits the output on a chat completions
+      # path. Aperture sets it to the output limit an MPP session request was
+      # charged for. max_completion_tokens (the default) suits OpenAI, vLLM
+      # and current llama.cpp. Set max_tokens for a backend that reads only
+      # that field, such as Ollama or an older llama.cpp build; OpenAI's
+      # reasoning models refuse it. A backend that reads neither gets no
+      # limit.
+      # outputlimitfield: max_completion_tokens
+
   - name: "service2"
     hostregexp: "service2.com:8083"
     pathregexp: '^/.*$'

@@ -18,7 +18,7 @@ import (
 // size at PromptBytesPerToken bytes per token and priced at the full input
 // rate, and the completion by max_tokens for each of n choices at the output
 // rate. A request that sets no max_tokens is quoted at EstimatedTokens, which
-// is returned so aperture can set it as the request's max_tokens and the
+// is returned so aperture can set it as the request's output limit and the
 // backend cannot generate more than was paid for.
 //
 // Nothing is booked or reserved here. The session's balance lives in aperture,

@@ -22,9 +22,10 @@ type SessionQuote struct {
 	DepositSats int64
 
 	// MaxTokens is the number of output tokens per choice UnitPriceSats
-	// covers when the request sets no max_tokens. Aperture sets it as the
-	// request's max_tokens before forwarding, so the backend cannot
-	// generate more than was paid for. Zero if the request sets its own.
+	// covers when the request sets no output limit. Aperture sets it as
+	// the limit in the field the backend reads before forwarding, so the
+	// backend cannot generate more than was paid for. Zero if the request
+	// sets its own.
 	MaxTokens int64
 }
 
@@ -36,8 +37,8 @@ type RequestFields struct {
 	// Model is the model the request asks for.
 	Model string
 
-	// MaxTokens is the largest of max_tokens and max_completion_tokens, or
-	// zero if the body sets neither.
+	// MaxTokens is the largest of max_tokens, max_completion_tokens and
+	// max_output_tokens, or zero if the body sets none of them.
 	MaxTokens int64
 
 	// N is the number of choices to generate, or zero if the body does not

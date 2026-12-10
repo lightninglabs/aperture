@@ -253,10 +253,10 @@ is consulted twice per request rather than asked to keep state:
 
 The bearer credential pays the amount of the challenge it echoes, which is
 not a price for the request it is sent with. So aperture quotes every bearer
-request itself, from the fields its cost depends on (`model`,
-`max_tokens`, `max_completion_tokens` and `n`) read from the whole body,
-whatever its `Content-Type`, and charges the session whatever the quote
-exceeds the challenge. If the balance cannot cover that, the request gets its
+request itself, from the fields its cost depends on (`model`, `max_tokens`,
+`max_completion_tokens`, `max_output_tokens` and `n`) read from the whole
+body, whatever its `Content-Type`, and charges the session whatever the
+quote exceeds the challenge. If the balance cannot cover that, the request gets its
 charge back and a 402 with the `insufficient-balance` problem and a fresh
 session challenge that quotes the request, to top up with. A price server
 without the session RPCs is asked its `GetPrice` for the request instead.
@@ -271,11 +271,37 @@ priced as `n`. A body that is not a JSON object, or is a form, is passed to
 the price server without fields, and meterd refuses it with a 400. A
 content-encoded body gets a 415.
 
+The backend must not generate more than the quote covers. So before
+forwarding a session request, aperture sets the output limit it was charged
+for in the field the backend reads on that path. That limit is the largest
+one the body sets, or else meterd's `estimatedtokens`, which is then a hard
+limit on the output, reasoning included. The field is `max_output_tokens` on
+`/responses`, `max_tokens` on `/messages` and `/completions`, and on
+`/chat/completions` the one the service's `dynamicprice.outputlimitfield`
+names:
+
+- `max_completion_tokens`, the default, suits OpenAI (including its reasoning
+  models), vLLM and current llama.cpp. A body that sets `max_tokens` instead
+  keeps it, since these backends read that field too, apart from the
+  reasoning models, which refuse it.
+- `max_tokens` suits a backend that reads only that field, such as Ollama or
+  an older llama.cpp build. OpenAI's reasoning models refuse it.
+
+A backend that reads neither field gets no limit, and neither does a request
+to any other path, so expose only these paths on a session service. A limit
+the body already sets in a field the backend reads is left as it is. A price
+server without the session RPCs quotes no limit, so a request that sets none
+is forwarded without one.
+
 The quote bounds the prompt by the body's size, so a session request can only
 use inputs the body holds. A body that refers to an input the backend fetches
 or looks up itself gets a 400: a URL other than a `data:` URL under a `url` or
 `*_url` field (a remote image, audio, video or file, or an MCP server), a
-`file_id`, or a top-level `previous_response_id` or `conversation`. Only
+`file_id`, or a top-level `previous_response_id` or `conversation`. So does a
+body that asks for output the output limit does not bound: a top-level
+`context_management` or a `compaction_trigger` input item, which have the
+backend summarize the conversation in a generation of its own, and a
+top-level `prediction`, whose rejected tokens are billed as output. Only
 expose paths whose request bodies the quote understands, which are the
 OpenAI-compatible ones. A native API that nests its limits, such as Ollama's
 `options.num_predict`, is not priced correctly.
@@ -419,7 +445,8 @@ idle window described above) and the authenticator flags `enablempp` and
 
 On the meterd side: `bundletokens` (bundle size), `estimatedtokens` (the
 completion part of the reservation, of a session quote, and of the settle
-estimate for a stream without usage, when a request names no `max_tokens`),
+estimate for a stream without usage, when a request names no `max_tokens`;
+on a session request it is also the output limit aperture sets),
 `promptbytespertoken` (body bytes per prompt token in the reservation and in a
 session quote, default 1; does not bound images), `reservationttl` (how long a reservation is
 held before it is presumed leaked),

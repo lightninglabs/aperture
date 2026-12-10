@@ -214,8 +214,8 @@ message RequestFields {
     // The model the request asks for.
     string model = 1;
 
-    // The largest of max_tokens and max_completion_tokens, or zero if the
-    // body sets neither.
+    // The largest of max_tokens, max_completion_tokens and
+    // max_output_tokens, or zero if the body sets none of them.
     int64 max_tokens = 2;
 
     // The number of choices to generate, the larger of n and llama.cpp's
@@ -237,9 +237,9 @@ message QuoteSessionResponse {
     int64 deposit_sats = 2;
 
     // The output tokens per choice that unit_price_sats covers when the
-    // request sets no max_tokens. Aperture sets it as the request's
-    // max_tokens before forwarding, so the backend cannot generate more than
-    // was paid for. Zero if the request sets its own.
+    // request sets no output limit. Aperture sets it as the limit in the
+    // field the backend reads before forwarding, so the backend cannot
+    // generate more than was paid for. Zero if the request sets its own.
     int64 max_tokens = 3;
 }
 

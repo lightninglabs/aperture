@@ -24,6 +24,9 @@ type fakeSessionPricer struct {
 	quote    *pricer.SessionQuote
 	quoteErr error
 
+	// price, if set, is the GetPrice answer in place of the default.
+	price int64
+
 	// quotedFields are the request fields of the last quote.
 	quotedFields *pricer.RequestFields
 
@@ -47,6 +50,10 @@ func newFakeSessionPricer() *fakeSessionPricer {
 
 func (f *fakeSessionPricer) GetPrice(_ context.Context,
 	_ *http.Request) (int64, error) {
+
+	if f.price != 0 {
+		return f.price, nil
+	}
 
 	return 11_500, nil
 }

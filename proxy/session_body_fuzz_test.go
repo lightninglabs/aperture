@@ -19,7 +19,14 @@ func referenceUnpricedInput(v any, key string, topLevel bool) bool {
 	}
 	if v != nil && topLevel &&
 		(strings.EqualFold(key, "previous_response_id") ||
-			strings.EqualFold(key, "conversation")) {
+			strings.EqualFold(key, "conversation") ||
+			strings.EqualFold(key, "context_management") ||
+			strings.EqualFold(key, "prediction")) {
+
+		return true
+	}
+	if s, ok := v.(string); ok && strings.EqualFold(key, "type") &&
+		strings.EqualFold(s, "compaction_trigger") {
 
 		return true
 	}
@@ -62,6 +69,10 @@ func FuzzUnpricedInput(f *testing.F) {
 		`{"metadata":{"conversation":"c"},"url":["data:x",{"u":1}]}`,
 		`{"previou\u017f_response_id":"r"}`,
 		`{"properties":{"file_id":{"type":"string"}},"file_id":[1]}`,
+		`{"input":[{"type":"message"},{"type":"compaction_trigger"}]}`,
+		`{"input":[{"TYPE":"Compaction_Trigger"}]}`,
+		`{"context_management":[{"type":"compaction"}],"prediction":null}`,
+		`{"metadata":{"prediction":"x","type":"Compaction_Trigger"}}`,
 	}
 	for _, seed := range seeds {
 		f.Add(seed)

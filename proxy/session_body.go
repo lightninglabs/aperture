@@ -34,14 +34,15 @@ var (
 // a way the quote does not count, which are refused unless they leave it as
 // priced.
 var sessionCostFields = []string{
-	"model", "max_tokens", "max_completion_tokens", "n", "n_cmpl",
-	"best_of", "n_predict", "prompt",
+	"model", fieldMaxTokens, fieldMaxCompletionTokens, fieldMaxOutputTokens,
+	"n", "n_cmpl", "best_of", "n_predict", "prompt",
 }
 
 // readSessionBody reads the body of a session request whole, asks a streaming
 // upstream to report its usage, and returns the fields the request's cost
-// depends on. The pricer only gets a prefix of the body, so it prices from
-// these instead, and they are read from the bytes the backend receives.
+// depends on, with the JSON body as it will be forwarded. The pricer only gets
+// a prefix of the body, so it prices from these instead, and they are read
+// from the bytes the backend receives.
 //
 // Any body that is a JSON object is read as one, whatever its Content-Type
 // says, since a backend may parse it as JSON all the same. The body is put
@@ -55,16 +56,18 @@ var sessionCostFields = []string{
 // letter case, is refused. Parsers differ on which occurrence wins and whether
 // case matters, so the backend could read a different model or limit than the
 // one priced.
-func readSessionBody(r *http.Request) (*pricer.RequestFields, error) {
+func readSessionBody(r *http.Request) (*pricer.RequestFields, []byte,
+	error) {
+
 	if r.Body == nil || r.Body == http.NoBody {
-		return &pricer.RequestFields{}, nil
+		return &pricer.RequestFields{}, nil, nil
 	}
 
 	for _, value := range r.Header.Values("Content-Encoding") {
 		for _, enc := range strings.Split(value, ",") {
 			enc = strings.TrimSpace(enc)
 			if enc != "" && !strings.EqualFold(enc, "identity") {
-				return nil, errSessionBodyEncoded
+				return nil, nil, errSessionBodyEncoded
 			}
 		}
 	}
@@ -81,12 +84,12 @@ func readSessionBody(r *http.Request) (*pricer.RequestFields, error) {
 		if strings.Contains(mediaType, "x-www-form-urlencoded") ||
 			strings.Contains(mediaType, "multipart/") {
 
-			return nil, nil
+			return nil, nil, nil
 		}
 	}
 
 	if r.ContentLength > maxStreamUsageBodyBytes {
-		return nil, errSessionBodyTooLarge
+		return nil, nil, errSessionBodyTooLarge
 	}
 
 	original := r.Body
@@ -95,57 +98,63 @@ func readSessionBody(r *http.Request) (*pricer.RequestFields, error) {
 	)
 	_ = original.Close()
 	if err != nil {
-		return nil, fmt.Errorf("unable to read request body: %w", err)
+		return nil, nil, fmt.Errorf("unable to read request body: %w", err)
 	}
 	if len(body) > maxStreamUsageBodyBytes {
-		return nil, errSessionBodyTooLarge
+		return nil, nil, errSessionBodyTooLarge
 	}
 
 	restore := func(body []byte) {
-		r.Body = io.NopCloser(bytes.NewReader(body))
-		r.ContentLength = int64(len(body))
-		r.TransferEncoding = nil
-		r.Header.Set("Content-Length", strconv.Itoa(len(body)))
+		setRequestBody(r, body)
 	}
 
 	if len(body) == 0 {
 		restore(body)
 
-		return &pricer.RequestFields{}, nil
+		return &pricer.RequestFields{}, nil, nil
 	}
 
 	fields, ok := topLevelFields(body)
 	if !ok {
 		restore(body)
 
-		return nil, nil
+		return nil, nil, nil
 	}
 	if fields.repeated {
-		return nil, errSessionBodyInvalid
+		return nil, nil, errSessionBodyInvalid
 	}
 	for key := range fields.spans {
 		for _, name := range sessionCostFields {
 			if key != name && strings.EqualFold(key, name) {
-				return nil, errSessionBodyInvalid
+				return nil, nil, errSessionBodyInvalid
 			}
 		}
 	}
 
 	if field, ok := unpricedInput(body); ok {
-		return nil, fmt.Errorf("%w: %s refers to an input the quote "+
+		return nil, nil, fmt.Errorf("%w: %s refers to an input the quote "+
 			"cannot see", errSessionBodyInvalid, field)
 	}
 
 	priced, err := pricingFields(body, fields)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	body = withStreamUsage(body)
 	priced.BodyBytes = int64(len(body))
 	restore(body)
 
-	return priced, nil
+	return priced, body, nil
+}
+
+// setRequestBody replaces a request's body with one held in memory, with a
+// matching length.
+func setRequestBody(r *http.Request, body []byte) {
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	r.ContentLength = int64(len(body))
+	r.TransferEncoding = nil
+	r.Header.Set("Content-Length", strconv.Itoa(len(body)))
 }
 
 // pricingFields reads the fields a request's cost depends on out of its body.
@@ -192,15 +201,19 @@ func pricingFields(body []byte,
 		}
 	}
 
-	maxTokens, err := integer("max_tokens")
+	maxTokens, err := integer(fieldMaxTokens)
 	if err != nil {
 		return nil, err
 	}
-	maxCompletion, err := integer("max_completion_tokens")
+	maxCompletion, err := integer(fieldMaxCompletionTokens)
 	if err != nil {
 		return nil, err
 	}
-	priced.MaxTokens = max(maxTokens, maxCompletion)
+	maxOutput, err := integer(fieldMaxOutputTokens)
+	if err != nil {
+		return nil, err
+	}
+	priced.MaxTokens = max(maxTokens, maxCompletion, maxOutput)
 
 	// llama.cpp reads its number of completions from n_cmpl if set, and
 	// from n otherwise.
@@ -273,17 +286,23 @@ func promptCount(raw []byte, ok bool) (int, error) {
 // bounds the prompt by the body's size, and such an input costs tokens the
 // body does not hold: a URL other than a data URL under a url or *_url field,
 // such as a remote image, a stored file by file_id, or a previous response or
-// conversation at the top level. Field names are matched in any letter case,
-// and every occurrence of a repeated nested field is checked. It does not
-// catch every such input, and docs/metering.md lists the known gaps. A body
-// it cannot walk is reported as holding one.
+// conversation at the top level. It also reports a body that asks for output
+// the output limit does not bound: context management or a compaction_trigger
+// item, which have the backend summarize the conversation, and a prediction.
+// Field names are matched in any letter case, and every occurrence of a
+// repeated nested field is checked. It does not catch every such input, and
+// docs/metering.md lists the known gaps. A body it cannot walk is reported as
+// holding one.
 func unpricedInput(body []byte) (string, bool) {
 	const unreadable = "the body"
 
 	// A field holds an unpriced input if it is a top-level previous
-	// response or conversation with any value but null, or a file ID with
-	// a scalar value. An object under file_id, such as a property in a
-	// tool's schema, is walked instead.
+	// response, conversation, context management or prediction with any
+	// value but null, or a file ID with a scalar value. An object under
+	// file_id, such as a property in a tool's schema, is walked instead.
+	// Context management asks the backend to summarize the conversation in
+	// a generation the output limit does not bound, and the tokens of a
+	// prediction the backend rejects are billed as output beyond it.
 	referenceField := func(key string, topLevel bool,
 		tok json.Token) bool {
 
@@ -295,9 +314,26 @@ func unpricedInput(body []byte) (string, bool) {
 			return !isDelim
 		}
 
-		return topLevel && (strings.EqualFold(key,
-			"previous_response_id") ||
-			strings.EqualFold(key, "conversation"))
+		if !topLevel {
+			return false
+		}
+		for _, name := range []string{
+			"previous_response_id", "conversation",
+			"context_management", "prediction",
+		} {
+			if strings.EqualFold(key, name) {
+				return true
+			}
+		}
+
+		return false
+	}
+
+	// An input item of type compaction_trigger asks the backend to
+	// summarize the conversation as above.
+	compactionItem := func(key, value string) bool {
+		return strings.EqualFold(key, "type") &&
+			strings.EqualFold(value, "compaction_trigger")
 	}
 	urlField := func(key string) bool {
 		key = strings.ToLower(key)
@@ -348,6 +384,9 @@ func unpricedInput(body []byte) (string, bool) {
 			) {
 
 				return key, true
+			}
+			if isString && compactionItem(key, s) {
+				return s, true
 			}
 
 			return "", false

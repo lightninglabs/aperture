@@ -16,8 +16,8 @@ import (
 )
 
 // TestConfigValidate exercises the dynamic pricer configuration checks,
-// including the metered-but-disabled misconfiguration and the UsageTailBytes
-// bound.
+// including the metered-but-disabled misconfiguration, the UsageTailBytes
+// bound and the output limit field.
 func TestConfigValidate(t *testing.T) {
 	t.Parallel()
 
@@ -49,6 +49,19 @@ func TestConfigValidate(t *testing.T) {
 			UsageTailBytes: MaxUsageTailBytes + 1,
 		},
 		wantErr: "exceeds the maximum",
+	}, {
+		name: "max_tokens output limit field",
+		cfg:  Config{Enabled: true, OutputLimitField: "max_tokens"},
+	}, {
+		name: "max_completion_tokens output limit field",
+		cfg: Config{
+			Enabled:          true,
+			OutputLimitField: "max_completion_tokens",
+		},
+	}, {
+		name:    "unknown output limit field",
+		cfg:     Config{Enabled: true, OutputLimitField: "max_token"},
+		wantErr: "outputlimitfield must be",
 	}}
 
 	for _, tc := range testCases {

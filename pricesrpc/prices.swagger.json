@@ -358,7 +358,7 @@
         "max_tokens": {
           "type": "string",
           "format": "int64",
-          "description": "The output tokens per choice that unit_price_sats covers when the\nrequest sets no max_tokens. Aperture sets it as the request's\nmax_tokens before forwarding, so the backend cannot generate more than\nwas paid for. Zero if the request sets its own."
+          "description": "The output tokens per choice that unit_price_sats covers when the\nrequest sets no output limit. Aperture sets it as the limit in the\nfield the backend reads before forwarding, so the backend cannot\ngenerate more than was paid for. Zero if the request sets its own."
         }
       }
     },
@@ -436,7 +436,7 @@
         "max_tokens": {
           "type": "string",
           "format": "int64",
-          "description": "The largest of max_tokens and max_completion_tokens, or zero if the\nbody sets neither."
+          "description": "The largest of max_tokens, max_completion_tokens and\nmax_output_tokens, or zero if the body sets none of them."
         },
         "n": {
           "type": "string",

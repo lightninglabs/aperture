@@ -47,7 +47,27 @@ type Config struct {
 	// UsageTailBytes is the maximum number of trailing response body bytes
 	// captured for usage reports. Defaults to 16384 if unset.
 	UsageTailBytes int `long:"usagetailbytes" description:"Maximum number of trailing response body bytes captured for usage reports"`
+
+	// OutputLimitField is the request body field that holds the output
+	// limit on a chat completions path, which aperture sets to the limit
+	// a session request was charged for. Backends differ: OpenAI's
+	// reasoning models refuse max_tokens, and Ollama and older llama.cpp
+	// builds read only max_tokens. Defaults to max_completion_tokens.
+	OutputLimitField string `long:"outputlimitfield" description:"Request body field that limits the output on a chat completions path: max_completion_tokens (default) or max_tokens"`
 }
+
+// The request body fields that can hold the output limit on a chat
+// completions path.
+const (
+	// OutputLimitMaxCompletionTokens is read by OpenAI, including its
+	// reasoning models, vLLM and current llama.cpp.
+	OutputLimitMaxCompletionTokens = "max_completion_tokens"
+
+	// OutputLimitMaxTokens is read by vLLM, llama.cpp and Ollama, and
+	// refused by OpenAI's reasoning models. Ollama and older llama.cpp
+	// builds read only this one.
+	OutputLimitMaxTokens = "max_tokens"
+)
 
 // DefaultUsageTailBytes is the default cap for the trailing response body
 // bytes captured for usage reports.
@@ -75,6 +95,15 @@ func (c *Config) Validate() error {
 	if c.UsageTailBytes > MaxUsageTailBytes {
 		return fmt.Errorf("dynamicprice.usagetailbytes %d exceeds the "+
 			"maximum of %d", c.UsageTailBytes, MaxUsageTailBytes)
+	}
+
+	switch c.OutputLimitField {
+	case "", OutputLimitMaxCompletionTokens, OutputLimitMaxTokens:
+
+	default:
+		return fmt.Errorf("dynamicprice.outputlimitfield must be %s or "+
+			"%s, got %q", OutputLimitMaxCompletionTokens,
+			OutputLimitMaxTokens, c.OutputLimitField)
 	}
 
 	return nil

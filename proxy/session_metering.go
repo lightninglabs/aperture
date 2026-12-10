@@ -361,7 +361,7 @@ func (p *Proxy) checkSessionMetering(w http.ResponseWriter, r *http.Request,
 	// cost depends on from the whole body here. This also asks a streaming
 	// upstream to end with its usage, which OpenAI-compatible clients do
 	// not do by default, so there is usage to settle against.
-	fields, err := readSessionBody(r)
+	fields, body, err := readSessionBody(r)
 	switch {
 	case errors.Is(err, errSessionBodyEncoded):
 		w.Header().Set("Accept-Encoding", "identity")
@@ -397,7 +397,9 @@ func (p *Proxy) checkSessionMetering(w http.ResponseWriter, r *http.Request,
 		return r, false
 	}
 
-	maxSats, err := quoteSessionRequest(r, target, sp, sessionID, fields)
+	maxSats, quotedLimit, err := quoteSessionRequest(
+		r, target, sp, sessionID, fields,
+	)
 	if err != nil {
 		log.Errorf("Unable to price session %s request: %v", sessionID,
 			err)
@@ -410,6 +412,10 @@ func (p *Proxy) checkSessionMetering(w http.ResponseWriter, r *http.Request,
 	if !p.chargeSessionRequest(w, r, charge, resourceName, maxSats) {
 		return r, false
 	}
+
+	// The backend must not generate more than was charged for, so the
+	// field it reads its output limit from has to hold one.
+	limitSessionOutput(r, target, fields, body, quotedLimit)
 
 	// Serializing the request also buffers and restores its body, so this
 	// has to happen before the request is handed to the backend. A failure
@@ -445,38 +451,39 @@ func (p *Proxy) checkSessionMetering(w http.ResponseWriter, r *http.Request,
 	return r.WithContext(ctx), true
 }
 
-// quoteSessionRequest asks the pricer the most a session request can cost. A
-// pricer without the session RPCs is asked its price for the request instead,
-// which is what it charges for that request as a one-shot purchase.
+// quoteSessionRequest asks the pricer the most a session request can cost, and
+// the output limit per choice that covers when the request sets none. A pricer
+// without the session RPCs is asked its price for the request instead, which
+// is what it charges for that request as a one-shot purchase, with no limit.
 func quoteSessionRequest(r *http.Request, target *Service,
 	sp pricer.SessionPricer, sessionID string,
-	fields *pricer.RequestFields) (int64, error) {
+	fields *pricer.RequestFields) (int64, int64, error) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), sessionQuoteTimeout)
 	defer cancel()
 
-	var price int64
+	var price, limit int64
 	quote, err := sp.QuoteSession(ctx, r, sessionID, target.Name, fields)
 	switch {
 	case status.Code(err) == codes.Unimplemented:
 		price, err = target.pricer.GetPrice(ctx, r)
 		if err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 
 	case err != nil:
-		return 0, err
+		return 0, 0, err
 
 	default:
-		price = quote.UnitPriceSats
+		price, limit = quote.UnitPriceSats, quote.MaxTokens
 	}
 
 	if price < 0 {
-		return 0, fmt.Errorf("pricer quoted a negative price of %d "+
+		return 0, 0, fmt.Errorf("pricer quoted a negative price of %d "+
 			"sats", price)
 	}
 
-	return price, nil
+	return price, max(limit, 0), nil
 }
 
 // chargeSessionRequest charges the session whatever the most a request can
