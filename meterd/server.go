@@ -357,8 +357,9 @@ func (s *Server) ChallengeMinted(_ context.Context,
 // without a round trip through GetPrice. A request whose model does not match
 // the bundle's booked model is also denied, so a cheap-model bundle cannot be
 // spent on an expensive model. Business logic denials are never errors. The
-// one client error is a request whose model cannot be read (InvalidArgument);
-// any other error is an internal failure.
+// client errors (InvalidArgument) are a request whose model cannot be read and
+// one against a bundle that names no model; any other error is an internal
+// failure.
 func (s *Server) AuthorizeRequest(_ context.Context,
 	req *pricesrpc.AuthorizeRequestRequest) (
 	*pricesrpc.AuthorizeRequestResponse, error) {
@@ -387,28 +388,33 @@ func (s *Server) AuthorizeRequest(_ context.Context,
 				"unable to determine the request model")
 		}
 
-		if requested != "" {
-			resolved, _, err := s.rates.ResolveModel(requested)
-			switch {
-			case err != nil:
-				return s.denyAuthorization(
-					req.TokenId, requested,
-					fmt.Sprintf("unknown request model "+
-						"%q", requested),
-				), nil
+		// A request that names no model is served whatever model the
+		// backend picks, which need not be the bundle's or the default
+		// model, so it is refused rather than matched.
+		if requested == "" {
+			return nil, status.Error(codes.InvalidArgument,
+				"the request names no model")
+		}
 
-			case resolved != booked.Model:
-				// Quote a bundle for the model the client
-				// actually asked for, so the fresh challenge
-				// lets them buy what they want rather than
-				// re-buying the cheap bundle.
-				return s.denyAuthorization(
-					req.TokenId, resolved,
-					fmt.Sprintf("request model %q does "+
-						"not match bundle model %q",
-						resolved, booked.Model),
-				), nil
-			}
+		resolved, _, err := s.rates.ResolveModel(requested)
+		switch {
+		case err != nil:
+			return s.denyAuthorization(
+				req.TokenId, requested,
+				fmt.Sprintf("unknown request model %q",
+					requested),
+			), nil
+
+		case resolved != booked.Model:
+			// Quote a bundle for the model the client actually
+			// asked for, so the fresh challenge lets them buy what
+			// they want rather than re-buying the cheap bundle.
+			return s.denyAuthorization(
+				req.TokenId, resolved,
+				fmt.Sprintf("request model %q does not match "+
+					"bundle model %q", resolved,
+					booked.Model),
+			), nil
 		}
 
 		ceiling = s.rates.BundleTokens(booked.Model)

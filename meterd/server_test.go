@@ -715,6 +715,95 @@ func TestServerModelResolution(t *testing.T) {
 	require.Contains(t, authResp.Reason, "unknown request model")
 }
 
+// TestServerRequiresModelOnBundle verifies that a request against a bundle
+// must name a model, even when the default model is the bundle's: the backend
+// serves a request without one at a model of its own choosing.
+func TestServerRequiresModelOnBundle(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	client := newTestClient(t, testConfig(""))
+
+	const tokenID = "beef"
+	_, err := client.ChallengeMinted(ctx, &pricesrpc.ChallengeMintedRequest{
+		Path:            "/v1/chat/completions",
+		HttpRequestText: chatRequestText("gpt-test"),
+		TokenId:         tokenID,
+		PriceSats:       1500,
+		ServiceName:     "llm",
+	})
+	require.NoError(t, err)
+
+	for _, reqText := range []string{
+		"GET /v1/chat/completions HTTP/1.1\r\nHost: x\r\n\r\n",
+		chatRequestTextRaw(`{"messages":[]}`),
+		chatRequestTextRaw(`{"model":null,"messages":[]}`),
+		chatRequestTextRaw(`{"model":"","messages":[]}`),
+	} {
+		_, err := client.AuthorizeRequest(
+			ctx, &pricesrpc.AuthorizeRequestRequest{
+				Path:            "/v1/chat/completions",
+				HttpRequestText: reqText,
+				TokenId:         tokenID,
+				ServiceName:     "llm",
+			},
+		)
+		require.Equal(t, codes.InvalidArgument, status.Code(err))
+		require.Equal(
+			t, "the request names no model",
+			status.Convert(err).Message(),
+		)
+	}
+
+	// A request naming the bundle's model is admitted.
+	authResp, err := client.AuthorizeRequest(
+		ctx, &pricesrpc.AuthorizeRequestRequest{
+			Path:            "/v1/chat/completions",
+			HttpRequestText: chatRequestText("gpt-test"),
+			TokenId:         tokenID,
+			ServiceName:     "llm",
+		},
+	)
+	require.NoError(t, err)
+	require.True(t, authResp.Allowed)
+}
+
+// TestServerRefusesModelKeyVariants verifies that a request whose model key
+// differs from "model" only in letter case is not matched against a bundle: a
+// backend reading the exact key would see no model, or another one.
+func TestServerRefusesModelKeyVariants(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	client := newTestClient(t, testConfig(""))
+
+	const tokenID = "cafe01"
+	_, err := client.ChallengeMinted(ctx, &pricesrpc.ChallengeMintedRequest{
+		Path:            "/v1/chat/completions",
+		HttpRequestText: chatRequestText("gpt-test"),
+		TokenId:         tokenID,
+		PriceSats:       1500,
+		ServiceName:     "llm",
+	})
+	require.NoError(t, err)
+
+	for _, body := range []string{
+		`{"Model":"gpt-test","messages":[]}`,
+		`{"model":"gpt-expensive","MODEL":"gpt-test","messages":[]}`,
+	} {
+		resp, err := client.AuthorizeRequest(
+			ctx, &pricesrpc.AuthorizeRequestRequest{
+				Path:            "/v1/chat/completions",
+				HttpRequestText: chatRequestTextRaw(body),
+				TokenId:         tokenID,
+				ServiceName:     "llm",
+			},
+		)
+		require.Equal(t, codes.InvalidArgument, status.Code(err), body)
+		require.False(t, resp.GetAllowed())
+	}
+}
+
 // TestServerReservationEcho verifies that an allowed authorization carries
 // the reserved estimate and that echoing it back in the usage report
 // releases the exact reservation, so mismatched estimates leave no residue

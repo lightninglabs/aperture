@@ -241,6 +241,11 @@ Changes that need attention when upgrading from an earlier version:
 * `postgres.requireSSL`, from the old sample config, was never read, so
   aperture connected to postgres without SSL. Startup now fails on it; use
   `postgres.requiressl`, which requires SSL when set to `true`.
+* On a metered service, meterd now refuses a request against a bundle that
+  names no model with a 400, `the request names no model`, also when
+  `defaultmodel` is set. Clients must send `model` in the JSON body. Serve
+  endpoints that take no model, such as `GET /v1/models`, from
+  `authwhitelistpaths`. MPP session requests still use `defaultmodel`.
 
 ## Admin API
 

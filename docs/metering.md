@@ -113,6 +113,16 @@ From then on, every authenticated request runs the same loop:
    as the previous one finishes finds that reservation already released;
    only retries of a failed report run in the background.
 
+`AuthorizeRequest` also holds the request to the bundle's model. A request
+for another model is refused with a quote for a bundle of that model. A
+request that names no model (no body, no `model` key, or an empty or null one)
+gets a 400, `the request names no model`, even when `defaultmodel` is the
+bundle's model: the backend serves such a request with a model of its own
+choosing. For bundles, `defaultmodel` only prices the 402 for a request
+without a model. Session requests are priced by `QuoteSession` and
+`SettleSession`, which still price a request without a model at
+`defaultmodel`.
+
 A usage report can be lost (aperture gives up retrying, or restarts mid
 request), which would hold its reservation until meterd restarts. So a
 reservation is dropped after `reservationttl` (default 30 minutes, negative to

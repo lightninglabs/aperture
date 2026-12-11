@@ -99,7 +99,8 @@ type Config struct {
 
 	// DefaultModel is the model used to price requests whose model is
 	// missing or not present in the models map. When empty, such requests
-	// cannot be priced.
+	// cannot be priced. A request against a bundle must name its model
+	// whatever this is set to.
 	DefaultModel string `yaml:"defaultmodel" long:"defaultmodel" description:"Model to price requests with an unknown or missing model as"`
 
 	// EstimatedTokens is the per-request token estimate reserved on
