@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -184,32 +185,61 @@ func hasPaymentSchemeHeader(header *http.Header) bool {
 // the proof of payment itself; the authenticator has already checked the two
 // agree.
 //
+// It also returns the amount in satoshis the credential paid, read from the
+// echoed challenge request. The challenge ID is an HMAC over that request,
+// and the authenticator checked it, so the amount is the one aperture minted
+// the invoice for. An amount that cannot be read is returned as zero, which
+// only tells the pricer the amount is unknown.
+//
 // A session credential yields errNoMeteredCredential: sessions have their own
 // draw-down accounting through the session pricer and must not be double
 // metered here.
-func mppChargeTokenIDFromAuthHeader(header *http.Header) (string, error) {
+func mppChargeTokenIDFromAuthHeader(header *http.Header) (string, int64,
+	error) {
+
 	cred, err := mpp.ParseCredential(header)
 	if err != nil {
-		return "", fmt.Errorf("parsing payment credential: %w", err)
+		return "", 0, fmt.Errorf("parsing payment credential: %w", err)
 	}
 
 	if cred.Challenge.Intent != mpp.IntentCharge {
-		return "", fmt.Errorf("%w: payment intent %q has its own "+
+		return "", 0, fmt.Errorf("%w: payment intent %q has its own "+
 			"accounting", errNoMeteredCredential,
 			cred.Challenge.Intent)
 	}
 
 	var payload mpp.ChargePayload
 	if err := json.Unmarshal(cred.Payload, &payload); err != nil {
-		return "", fmt.Errorf("decoding charge payload: %w", err)
+		return "", 0, fmt.Errorf("decoding charge payload: %w", err)
 	}
 
 	preimage, err := lntypes.MakePreimageFromStr(payload.Preimage)
 	if err != nil {
-		return "", fmt.Errorf("invalid charge preimage: %w", err)
+		return "", 0, fmt.Errorf("invalid charge preimage: %w", err)
 	}
 
-	return preimage.Hash().String(), nil
+	return preimage.Hash().String(),
+		chargeAmountSats(cred.Challenge.Request), nil
+}
+
+// chargeAmountSats returns the amount in satoshis of an encoded charge
+// request, or zero if it names none in satoshis.
+func chargeAmountSats(encoded string) int64 {
+	var req mpp.ChargeRequest
+	if err := mpp.DecodeRequest(encoded, &req); err != nil {
+		return 0
+	}
+
+	if req.Currency != mpp.CurrencySat {
+		return 0
+	}
+
+	amount, err := strconv.ParseInt(req.Amount, 10, 64)
+	if err != nil || amount <= 0 {
+		return 0
+	}
+
+	return amount
 }
 
 // hasL402CredentialForm reports whether the request presents an L402
@@ -243,10 +273,15 @@ func hasL402CredentialForm(header *http.Header) bool {
 // metering. A Payment credential is consulted next, so a request that
 // genuinely authenticated through the Payment door is metered under it even
 // when a stray unparseable L402 header rides along.
-func meteringTokenIDFromAuthHeader(header *http.Header) (string, error) {
+//
+// The second value is the amount the credential paid, when the credential
+// names it: a Payment charge does, an L402 does not and reports zero.
+func meteringTokenIDFromAuthHeader(header *http.Header) (string, int64,
+	error) {
+
 	tokenID, l402Err := l402TokenIDFromAuthHeader(header)
 	if l402Err == nil {
-		return tokenID, nil
+		return tokenID, 0, nil
 	}
 
 	if hasPaymentSchemeHeader(header) {
@@ -254,11 +289,11 @@ func meteringTokenIDFromAuthHeader(header *http.Header) (string, error) {
 	}
 
 	if hasL402CredentialForm(header) {
-		return "", fmt.Errorf("unparseable L402 credential: %w",
+		return "", 0, fmt.Errorf("unparseable L402 credential: %w",
 			l402Err)
 	}
 
-	return "", errNoMeteredCredential
+	return "", 0, errNoMeteredCredential
 }
 
 // l402TokenIDFromChallengeHeader extracts the L402 token ID from the macaroon
@@ -313,7 +348,7 @@ func (p *Proxy) checkMeteredAccess(w http.ResponseWriter, r *http.Request,
 	// credential are metered through the pricer. Requests authenticated
 	// through other schemes (for example MPP sessions) have their own
 	// draw-down accounting.
-	tokenID, err := meteringTokenIDFromAuthHeader(&r.Header)
+	tokenID, paidSats, err := meteringTokenIDFromAuthHeader(&r.Header)
 	switch {
 	// A request with no meterable credential at all simply is not metered
 	// here and passes through.
@@ -350,7 +385,7 @@ func (p *Proxy) checkMeteredAccess(w http.ResponseWriter, r *http.Request,
 	}
 
 	result, err := mp.AuthorizeRequest(
-		r.Context(), r, tokenID, target.Name,
+		r.Context(), r, tokenID, target.Name, paidSats,
 	)
 	if err != nil {
 		log.Errorf("Error authorizing metered request for token "+

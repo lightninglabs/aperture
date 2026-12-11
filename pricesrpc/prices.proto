@@ -98,6 +98,17 @@ message AuthorizeRequestRequest {
 
     // The name of the aperture service the request is for.
     string service_name = 4;
+
+    // The amount in satoshis the request's credential paid, when aperture
+    // can read it from the verified credential, or zero when it cannot. A
+    // Payment charge credential names its amount in the challenge it
+    // answers; an L402 does not. Aperture has verified the payment, so a
+    // pricer that has no bundle for the token, for example because the
+    // booking expired before the payment arrived, may book one worth this
+    // amount rather than refuse the request. It may do so only if it never
+    // forgets a bundle a request has used, or a credential whose bundle is
+    // spent would be booked a fresh one.
+    int64 paid_sats = 5;
 }
 
 message AuthorizeRequestResponse {

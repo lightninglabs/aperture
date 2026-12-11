@@ -395,6 +395,13 @@ func (s *JSONStore) ReservationsExpire() bool {
 	return s.cfg.ReservationTTL > 0
 }
 
+// KeepsUsedBundles reports whether the store keeps every bundle a request has
+// used. It does when it persists to a state file, since it only ever deletes
+// bundles no request has used. Without one, a restart forgets them all.
+func (s *JSONStore) KeepsUsedBundles() bool {
+	return s.cfg.StatePath != ""
+}
+
 // Get returns a copy of the token's bundle.
 func (s *JSONStore) Get(tokenID string) (Bundle, bool) {
 	s.mtx.Lock()

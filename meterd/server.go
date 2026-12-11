@@ -34,6 +34,20 @@ const (
 	// cannot trip a ResourceExhausted error on the metering path.
 	maxRecvMsgSize = 32 * 1024 * 1024
 
+	// maxAuthorizeAttempts bounds how often AuthorizeRequest decides a
+	// request again because its bundle changed under it. A bundle changes
+	// at most once, since the one a reservation lands on is marked used
+	// and stays, so the second attempt already sees it.
+	maxAuthorizeAttempts = 3
+
+	// paidQuoteTolerancePercent is how far below today's bundle quote a
+	// paid amount may fall and still book a bundle for a token whose
+	// booking is gone. The quote can move with the rates between the
+	// challenge and the first request, as it does when rates follow a
+	// BTC-USD feed, and a payment within this margin still buys at least
+	// that share of a full bundle.
+	paidQuoteTolerancePercent = 10
+
 	// settleBytesPerToken is the request body bytes counted as one prompt
 	// token when settling a response that carries no usage object. Four
 	// is the usual average for English text under byte-level BPE, so the
@@ -354,14 +368,69 @@ func (s *Server) ChallengeMinted(_ context.Context,
 // AuthorizeRequest allows a request through while the token's bundle still
 // has tokens left. Unknown tokens and exhausted bundles are denied together
 // with a quote for the next bundle, so aperture can mint a fresh challenge
-// without a round trip through GetPrice. A request whose model does not match
-// the bundle's booked model is also denied, so a cheap-model bundle cannot be
-// spent on an expensive model. Business logic denials are never errors. The
-// one client error is a request whose model cannot be read (InvalidArgument);
-// any other error is an internal failure.
+// without a round trip through GetPrice. An unknown token whose request names
+// the amount its credential paid is booked a bundle of that value instead, see
+// bookPaidBundle. A request whose model does not match the bundle's booked
+// model is also denied, so a cheap-model bundle cannot be spent on an
+// expensive model. Business logic denials are never errors. The client errors
+// (InvalidArgument) are a request whose model cannot be read and, for a token
+// booked from its paid amount, a model that cannot be priced; any other error
+// is an internal failure.
+//
+// A bundle can change between being read and being reserved against: the
+// janitor can reap an unused booking, and a concurrent request with the same
+// paid credential can book it again for another model. Authorize marks the
+// bundle it reserves against as used, and a used bundle is never deleted, so
+// reading the bundle back after reserving shows which one the reservation is
+// on. If that is not the bundle the request was checked against, or the
+// bundle the request was checked against is gone by the time it reserves, the
+// reservation is released and the request is decided again, which books a
+// paid token's bundle afresh if it now has none.
 func (s *Server) AuthorizeRequest(_ context.Context,
 	req *pricesrpc.AuthorizeRequestRequest) (
 	*pricesrpc.AuthorizeRequestResponse, error) {
+
+	for range maxAuthorizeAttempts {
+		resp, changed, err := s.authorizeOnce(req)
+		if !changed {
+			return resp, err
+		}
+
+		log.Debugf("Bundle of token %s changed while authorizing a "+
+			"request, deciding it again", req.TokenId)
+	}
+
+	return nil, status.Errorf(codes.Internal, "bundle of token %s kept "+
+		"changing while authorizing", req.TokenId)
+}
+
+// sameBundle reports whether two reads of a token's bundle agree on what a
+// request is checked against: whether there is a bundle, and its model.
+func sameBundle(a Bundle, aKnown bool, b Bundle, bKnown bool) bool {
+	if !aKnown || !bKnown {
+		return aKnown == bKnown
+	}
+
+	return a.Model == b.Model
+}
+
+// authorizeOnce makes one AuthorizeRequest decision. It reports changed, with
+// any reservation released, when the bundle it reserved against is not the
+// one it checked the request against.
+func (s *Server) authorizeOnce(req *pricesrpc.AuthorizeRequestRequest) (
+	*pricesrpc.AuthorizeRequestResponse, bool, error) {
+
+	booked, known := s.store.Get(req.TokenId)
+	if !known && req.PaidSats > 0 {
+		var (
+			deny *pricesrpc.AuthorizeRequestResponse
+			err  error
+		)
+		booked, known, deny, err = s.bookPaidBundle(req)
+		if err != nil || deny != nil {
+			return deny, false, err
+		}
+	}
 
 	// A request against a known bundle whose model differs from the one the
 	// bundle was booked with is denied, so a cheap-model bundle cannot be
@@ -369,7 +438,6 @@ func (s *Server) AuthorizeRequest(_ context.Context,
 	// and an unresolvable model fails closed: a model the rate source does
 	// not know cannot be proxied upstream on another model's bundle.
 	ceiling := s.cfg.BundleTokens
-	booked, known := s.store.Get(req.TokenId)
 	if known {
 		requested, determinate := modelFromRequestText(
 			req.HttpRequestText,
@@ -383,7 +451,7 @@ func (s *Server) AuthorizeRequest(_ context.Context,
 		// fresh challenge and the buyer would pay for a bundle whose
 		// ChallengeMinted is about to fail the same way.
 		if !determinate {
-			return nil, status.Error(codes.InvalidArgument,
+			return nil, false, status.Error(codes.InvalidArgument,
 				"unable to determine the request model")
 		}
 
@@ -395,7 +463,7 @@ func (s *Server) AuthorizeRequest(_ context.Context,
 					req.TokenId, requested,
 					fmt.Sprintf("unknown request model "+
 						"%q", requested),
-				), nil
+				), false, nil
 
 			case resolved != booked.Model:
 				// Quote a bundle for the model the client
@@ -407,7 +475,7 @@ func (s *Server) AuthorizeRequest(_ context.Context,
 					fmt.Sprintf("request model %q does "+
 						"not match bundle model %q",
 						resolved, booked.Model),
-				), nil
+				), false, nil
 			}
 		}
 
@@ -421,8 +489,36 @@ func (s *Server) AuthorizeRequest(_ context.Context,
 
 	auth, found, err := s.store.Authorize(req.TokenId, estimate)
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "unable to update "+
-			"bundle state: %v", err)
+		return nil, false, status.Errorf(codes.Internal, "unable to "+
+			"update bundle state: %v", err)
+	}
+
+	// The bundle Authorize found is now marked used, so it stays put and
+	// this read shows which one it was. A bundle read as known that
+	// Authorize did not find was deleted in between, which changes it too.
+	if found || known {
+		changed := !found
+		if found {
+			reserved, ok := s.store.Get(req.TokenId)
+			changed = !sameBundle(booked, known, reserved, ok)
+		}
+
+		if changed {
+			if auth.Admitted && estimate > 0 {
+				err := s.releaseReservation(
+					req.TokenId, estimate,
+				)
+				if err != nil {
+					return nil, false, status.Errorf(
+						codes.Internal, "unable to "+
+							"release reservation: "+
+							"%v", err,
+					)
+				}
+			}
+
+			return nil, true, nil
+		}
 	}
 
 	if found && auth.Admitted {
@@ -439,7 +535,7 @@ func (s *Server) AuthorizeRequest(_ context.Context,
 			Allowed:          true,
 			ReservedEstimate: estimate,
 			SettleEstimate:   settle,
-		}, nil
+		}, false, nil
 	}
 
 	// The token is unknown, its bundle is spent, or in-flight
@@ -476,7 +572,109 @@ func (s *Server) AuthorizeRequest(_ context.Context,
 	resp := s.denyAuthorization(req.TokenId, model, reason)
 	resp.RetryLater = retryLater
 
-	return resp, nil
+	return resp, false, nil
+}
+
+// releaseReservation releases a reservation of the given estimate without
+// debiting anything. A store that keeps a usage ledger is never sent Debit, so
+// it goes through DebitUsage with a record of no usage, as a report that
+// found none does.
+func (s *Server) releaseReservation(tokenID string, estimate int64) error {
+	if ledger, ok := s.store.(UsageLedger); ok {
+		_, _, err := ledger.DebitUsage(
+			tokenID, estimate, UsageRecord{Source: UsageNone},
+		)
+
+		return err
+	}
+
+	_, _, err := s.store.Debit(tokenID, 0, estimate)
+
+	return err
+}
+
+// bookPaidBundle books a bundle for a token the store has no bundle for, when
+// the request names the amount its credential paid. Aperture has verified that
+// payment, so the token is paid even though its booking is gone, for example
+// because the payment or the first request came after the janitor reaped it.
+//
+// The bundle is booked for the model the request names, and only when the
+// paid amount covers a bundle of that model at today's quote, less
+// paidQuoteTolerancePercent for rates that moved since the challenge. A
+// payment that does not cover it is denied with a quote for that model, as a
+// request for another model than a live booking's is, and books nothing, so
+// the buyer can still use it on the model it paid for. Neither the credential
+// nor anything left in the store says which model the challenge was quoted
+// for, so this is what keeps a payment for a cheap model from becoming a small
+// bundle of a dear one, whose first request would be admitted at any size.
+//
+// The bundle is booked at the paid amount and holds the tokens that amount
+// buys of the model at the current rates, rounded down, so it is never worth
+// more than the payment.
+//
+// It books only when the store keeps every bundle a request has used (see
+// BundleKeeper). A store that can forget a used bundle would otherwise sell
+// the same credential a fresh balance again. It returns the token's bundle and
+// whether there is one, or a denial to answer with instead.
+func (s *Server) bookPaidBundle(req *pricesrpc.AuthorizeRequestRequest) (
+	Bundle, bool, *pricesrpc.AuthorizeRequestResponse, error) {
+
+	keeper, ok := s.store.(BundleKeeper)
+	if !ok || !keeper.KeepsUsedBundles() {
+		log.Warnf("Token %s paid %d sats but has no bundle, and the "+
+			"store does not keep used bundles, so none is booked",
+			req.TokenId, req.PaidSats)
+
+		return Bundle{}, false, nil, nil
+	}
+
+	// The buyer has paid, so a model that cannot be read or priced is an
+	// error rather than a denial: a denial would mint a new challenge
+	// for a payment that is already made.
+	requested, determinate := modelFromRequestText(req.HttpRequestText)
+	if !determinate {
+		return Bundle{}, false, nil, status.Error(
+			codes.InvalidArgument,
+			"unable to determine the request model",
+		)
+	}
+
+	model, rates, err := s.rates.ResolveModel(requested)
+	if err != nil {
+		return Bundle{}, false, nil, resolveModelError(requested, err)
+	}
+
+	bundleTokens := s.rates.BundleTokens(model)
+	quote := bundleQuoteSats(bundleTokens, rates)
+	if !paidCoversQuote(req.PaidSats, quote) {
+		return Bundle{}, false, s.denyAuthorization(
+			req.TokenId, model,
+			fmt.Sprintf("paid amount of %d sats does not cover "+
+				"a bundle of model %q at %d sats",
+				req.PaidSats, model, quote),
+		), nil
+	}
+
+	tokens := paidBundleTokens(req.PaidSats, rates, bundleTokens)
+	if tokens <= 0 {
+		return Bundle{}, false, nil, nil
+	}
+
+	created, err := s.store.Book(req.TokenId, model, tokens, req.PaidSats)
+	if err != nil {
+		return Bundle{}, false, nil, status.Errorf(codes.Internal,
+			"unable to book bundle: %v", err)
+	}
+
+	if created {
+		log.Infof("Booked bundle of %d tokens of model %s for %d "+
+			"sats paid by token %s, which had no bundle", tokens,
+			model, req.PaidSats, req.TokenId)
+	}
+
+	booked, known := s.store.Get(req.TokenId)
+
+	return booked, known, nil, nil
 }
 
 // denyAuthorization builds a denial response quoting the price of a fresh
