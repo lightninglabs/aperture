@@ -210,6 +210,26 @@ One consequence deserves emphasis: the credential and the balance are separate
 things joined by a key. Everything below is about what that key is for each
 scheme, because the key is where the schemes differ.
 
+## Which endpoints are metered
+
+Every request a metered service matches is metered unless its path is on the
+service's `authwhitelistpaths`, so the service's `pathregexp` must be an
+allow-list of the endpoints the price server prices and those public ones,
+such as `^/v1/(chat/completions|models)$`, not a catch-all like `^/v1/.*$` in
+front of a full API. The price server bills what it can read. A request
+against a bundle must name its model, and a successful response with a body is
+debited the usage object at the top level of its JSON (for a stream, at the
+top level of a data event), with OpenAI's field names, or else the request's
+settle estimate. So a response whose usage has other field names, is nested
+deeper, falls outside the captured tail or is missing, as on the create call
+of a batch job, settles at the estimate, and so does a JSON body the client
+hung up on before it ended. A complete, successful JSON body without usage
+whose top-level `error` is a non-empty object or string costs nothing. The
+estimate is sized for a text generation, so leave out of `pathregexp` an
+endpoint whose cost it does not track. Put endpoints that serve no tokens,
+like `GET /v1/models`, on `authwhitelistpaths`, where they are served without
+metering and without a credential.
+
 ## How L402 requests are metered
 
 An L402 credential is a macaroon plus the preimage of the invoice the buyer
@@ -298,9 +318,8 @@ is consulted twice per request rather than asked to keep state:
 
 When the tail has no parseable usage, the session settles at the estimate
 rather than at zero. That conservative fallback predates the streaming work
-and is the model the bundle path now follows for an abandoned or completed
-stream that reports no usage. Unlike a session, a bundle is not charged for a
-complete JSON body without usage.
+and is the model the bundle path now follows for any successful response with
+a body and no usage.
 
 ## Streaming
 
@@ -322,14 +341,16 @@ left alone, and so are non-JSON, non-streaming, and unmetered
 requests. Any metered JSON body aperture reads in full
 this way is forwarded with a `Content-Length`, so a chunked upload is sized
 from its real length instead of reserving, and settling at, the whole bundle.
-The captured tail is
-parsed accordingly: the extractor walks the `data:` lines, takes the last
-usage-bearing chunk, and falls back to brace-matching a usage object out of a
-tail that got truncated mid-line. Aperture also strips the client's
-`Accept-Encoding` on metered requests so the observed tail is plaintext; a
-gzip tail would parse as nothing, and nothing would be billed. If a provider's
-final chunk can exceed 16 KiB (large tool-call arguments stacked on top of the
-usage object), raise `usagetailbytes`.
+The captured tail is parsed accordingly: the extractor joins each event's
+`data:` lines, as an SSE client does, and takes the last event with a usage
+object at its top level, reading a first line the tail cut off at the front
+without its `data:` prefix. A last line or event a disconnect cut short counts
+as none. Aperture also strips the client's `Accept-Encoding` on metered
+requests so the observed tail is plaintext; a gzip tail would parse as nothing
+and settle at the estimate. If a provider's final chunk can exceed 16 KiB
+(large tool-call arguments stacked on top of the usage object), raise
+`usagetailbytes`: a usage object outside the tail counts as none, and the
+response settles at the estimate.
 
 The second is what happens when nobody waits for that final chunk. A client
 that disconnects mid-generation takes the usage object with it: the upstream
@@ -356,9 +377,13 @@ the client asked for; an operator who sees this used against them can raise
 `estimatedtokens`. A stream ending in an error event costs nothing, and only
 server-sent event streams are recognized.
 
-A complete JSON body without usage still costs nothing, with a warning:
-upstreams always report usage on a non-streaming generation, so it is a call
-like `GET /v1/models` that serves no tokens.
+A complete JSON body without usage settles at the settle estimate too, with a
+warning, since its upstream or endpoint does not report usage; see Which
+endpoints are metered above. A response with no body, and a complete JSON body
+whose top-level `error` is a non-empty object or string, cost nothing. A JSON
+body cut off by a disconnect is not read for usage or an error, and settles at
+the estimate. So does a JSON body with neither a `Content-Length` nor chunked
+framing, since its end cannot be told from a dropped connection.
 
 One operator note belongs with this: aperture applies its configured
 `writetimeout` to proxied responses as a rolling window rather than a single
@@ -376,6 +401,12 @@ On the aperture side, per service:
 ```yaml
 services:
   - name: "inference"
+    # Only the endpoints the price server prices, and the public ones below.
+    pathregexp: '^/v1/(chat/completions|models)$'
+    # Endpoints that serve no tokens, served unmetered and without a
+    # credential.
+    authwhitelistpaths:
+      - '^/v1/models$'
     # ...
     dynamicprice:
       enabled: true
@@ -389,7 +420,7 @@ idle window described above) and the authenticator flags `enablempp` and
 `enablesessions` for the Payment doors.
 
 On the meterd side: `bundletokens` (bundle size), `estimatedtokens` (the
-completion part of the reservation, and of the settle estimate for a stream
+completion part of the reservation, and of the settle estimate for a response
 without usage, when a request names no `max_tokens`, and the completion limit
 aperture forwards for it),
 `promptbytespertoken` (body bytes per prompt token in the reservation,

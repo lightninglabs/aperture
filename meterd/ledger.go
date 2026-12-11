@@ -26,12 +26,12 @@ const (
 
 	// UsageEstimate means no usage object was found and the response
 	// settled at the authorization's estimate: a stream the client
-	// abandoned, for example.
+	// abandoned, or a successful body without usage, for example.
 	UsageEstimate
 
 	// UsageNone means no usage object was found and nothing was debited:
-	// a model listing, an upstream error, or a body without usage that
-	// does not settle at the estimate.
+	// an empty response, an upstream error, or a stream that ended in an
+	// error event.
 	UsageNone
 )
 

@@ -243,9 +243,10 @@ func attachSessionObserver(res *http.Response) {
 	}
 
 	res.Body = &sessionObservingBody{
-		inner: res.Body,
-		info:  info,
-		tail:  newTailBuffer(info.tailBytes),
+		inner:  res.Body,
+		info:   info,
+		tail:   newTailBuffer(info.tailBytes),
+		framed: bodyIsFramed(res),
 		usage: pricer.SessionUsage{
 			SessionID:       info.sessionID,
 			Path:            info.path,
@@ -268,11 +269,14 @@ type sessionObservingBody struct {
 	tail  *tailBuffer
 	usage pricer.SessionUsage
 
+	// framed is whether EOF means the body is complete. See bodyIsFramed.
+	framed bool
+
 	settleOnce sync.Once
 }
 
 // Read passes through to the wrapped body while capturing the tail. On EOF the
-// request is settled as complete.
+// request is settled, as complete if the body is framed.
 func (b *sessionObservingBody) Read(p []byte) (int, error) {
 	n, err := b.inner.Read(p)
 	if n > 0 {
@@ -280,7 +284,7 @@ func (b *sessionObservingBody) Read(p []byte) (int, error) {
 	}
 
 	if err == io.EOF {
-		b.settle(true)
+		b.settle(b.framed)
 	}
 
 	return n, err

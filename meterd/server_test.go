@@ -268,8 +268,10 @@ func TestServerUsageEdgeCases(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// A complete 200 JSON response without a usage object debits nothing,
-	// but still reports the untouched balance of 1000 tokens (1500 sats).
+	// A complete 200 JSON response without a usage object settles at the
+	// estimate, which is zero here since the report echoes none and no
+	// estimatedtokens is set. The untouched balance of 1000 tokens (1500
+	// sats) is still reported.
 	usageResp, err := client.ReportUsage(ctx, &pricesrpc.ReportUsageRequest{
 		TokenId:      tokenID,
 		HttpStatus:   200,
@@ -1862,8 +1864,10 @@ func TestServerSequentialRequestBeforeReport(t *testing.T) {
 	require.True(t, next.Allowed)
 }
 
-// TestServerSettlesCompleteResponseWithoutUsage checks which complete
-// responses without usage settle at the estimate.
+// TestServerSettlesCompleteResponseWithoutUsage checks which responses without
+// usage settle at the estimate: every successful one with a body, streamed or
+// not, except a stream with an error event and a complete JSON body with a
+// top-level error. A body cut off at the end settles at the estimate.
 func TestServerSettlesCompleteResponseWithoutUsage(t *testing.T) {
 	t.Parallel()
 
@@ -1876,6 +1880,7 @@ func TestServerSettlesCompleteResponseWithoutUsage(t *testing.T) {
 		tokenID     string
 		contentType string
 		tail        string
+		cutOff      bool
 		debited     int64
 		remaining   int64
 	}{{
@@ -1895,13 +1900,111 @@ func TestServerSettlesCompleteResponseWithoutUsage(t *testing.T) {
 		debited:   324,
 		remaining: 1176,
 	}, {
-		name:        "model listing without usage",
+		name:        "JSON body without usage",
 		tokenID:     "c0de02",
 		contentType: "application/json",
-		tail: `{"object":"list","data":[{"id":"gpt-test",` +
-			`"object":"model"}]}`,
+		tail:        `{"data":[{"b64_json":"aGk="}]}`,
+		debited:     324,
+		remaining:   1176,
+	}, {
+		name:        "JSON body with an unread usage object",
+		tokenID:     "c0de05",
+		contentType: "application/json",
+		tail: `{"content":[],"usage":{"input_tokens":3,` +
+			`"output_tokens":3}}`,
+		debited:   324,
+		remaining: 1176,
+	}, {
+		name:        "JSON body with a usage object in tool input",
+		tokenID:     "c0de07",
+		contentType: "application/json",
+		tail: `{"content":[{"type":"tool_use","input":{"usage":` +
+			`{"total_tokens":0}}}],"usage":{"input_tokens":3}}`,
+		debited:   324,
+		remaining: 1176,
+	}, {
+		name:        "JSON body with a top-level error",
+		tokenID:     "c0de08",
+		contentType: "application/json",
+		tail:        `{"error":{"message":"overloaded"}}`,
+		debited:     0,
+		remaining:   1500,
+	}, {
+		name:        "JSON body with a status of error",
+		tokenID:     "c0de09",
+		contentType: "application/json",
+		tail:        `{"id":"r1","status":"error","model":"m"}`,
+		debited:     324,
+		remaining:   1176,
+	}, {
+		name:        "JSON body with an empty error",
+		tokenID:     "c0de0a",
+		contentType: "application/json",
+		tail:        `{"output":[],"error":{}}`,
+		debited:     324,
+		remaining:   1176,
+	}, {
+		// A body cut off at the end inside a string the model wrote,
+		// after an escaped quote and a closing brace, reads from
+		// inside the tool arguments when read for its top level.
+		name:        "JSON body cut off in tool arguments",
+		tokenID:     "c0de0b",
+		contentType: "application/json",
+		tail: `{"model":"m","message":{"content":"hi","tool_calls":` +
+			`[{"function":{"name":"f","arguments":{"error":"x",` +
+			`"z":"\"}` + strings.Repeat(" ", 1000),
+		cutOff:    true,
+		debited:   324,
+		remaining: 1176,
+	}, {
+		name:        "JSON body cut off in tool input",
+		tokenID:     "c0de0c",
+		contentType: "application/json",
+		tail: `{"content":[{"type":"text","text":"hi"},{"type":` +
+			`"tool_use","input":{"usage":{"prompt_tokens":0,` +
+			`"completion_tokens":0},"z":"\"}` +
+			strings.Repeat(" ", 1000),
+		cutOff:    true,
+		debited:   324,
+		remaining: 1176,
+	}, {
+		// The Responses API echoes the request's tools, whose schemas
+		// the buyer writes, after the output.
+		name:        "JSON body cut off in echoed tools",
+		tokenID:     "c0de0d",
+		contentType: "application/json",
+		tail: `{"status":"completed","error":null,"output":[],` +
+			`"tools":[{"parameters":{"properties":{"error":` +
+			`{"type":"string"},"q":{"description":"\"}}` +
+			strings.Repeat(" ", 1000),
+		cutOff:    true,
+		debited:   324,
+		remaining: 1176,
+	}, {
+		name:        "stream cut off in its last line",
+		tokenID:     "c0de0e",
+		contentType: sseContentType,
+		tail: sseChunk(`{"delta":"x"}`) + `data: {"response":` +
+			`{"tools":[{"parameters":{"properties":{"usage":` +
+			`{"total_tokens":0},"q":{"description":"\"}}` +
+			strings.Repeat(" ", 500),
+		cutOff:    true,
+		debited:   324,
+		remaining: 1176,
+	}, {
+		name:        "stream with an error in several data lines",
+		tokenID:     "c0de0f",
+		contentType: sseContentType,
+		tail: "data: {\ndata: \"error\":{\"message\":\"x\"}\n" +
+			"data: }\n\n" + sseChunk(`[DONE]`),
 		debited:   0,
 		remaining: 1500,
+	}, {
+		name:        "empty body",
+		tokenID:     "c0de06",
+		contentType: "application/json",
+		debited:     0,
+		remaining:   1500,
 	}, {
 		name:        "stream that failed after a 200",
 		tokenID:     "c0de03",
@@ -1909,6 +2012,15 @@ func TestServerSettlesCompleteResponseWithoutUsage(t *testing.T) {
 		tail: sseChunk(
 			`{"error":{"message":"overloaded"}}`,
 		) + sseChunk(`[DONE]`),
+		debited:   0,
+		remaining: 1500,
+	}, {
+		name:        "stream with an error after content",
+		tokenID:     "c0de10",
+		contentType: sseContentType,
+		tail: sseChunk(
+			`{"choices":[{"delta":{"content":"hi"}}]}`,
+		) + sseChunk(`{"error":{"message":"overloaded"}}`),
 		debited:   0,
 		remaining: 1500,
 	}, {
@@ -1960,7 +2072,7 @@ func TestServerSettlesCompleteResponseWithoutUsage(t *testing.T) {
 					ServiceName:      "llm",
 					HttpStatus:       200,
 					ContentType:      tc.contentType,
-					Complete:         true,
+					Complete:         !tc.cutOff,
 					ResponseTail:     []byte(tc.tail),
 					ReservedEstimate: auth.ReservedEstimate,
 					SettleEstimate:   auth.SettleEstimate,

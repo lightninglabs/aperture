@@ -3,6 +3,7 @@ package meterd
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/lightninglabs/aperture/pricesrpc"
@@ -207,6 +208,19 @@ func TestSettleSessionFallsBackToEstimate(t *testing.T) {
 			r.ResponseTail = []byte(sseChunk(
 				`{"choices":[{"delta":{"content":"hi"}}]}`,
 			))
+		},
+		wantSat: 42,
+	}, {
+		// A body cut off at the end inside a string in tool input is
+		// not read from inside the tool input.
+		name: "JSON body cut off in tool input",
+		mutate: func(r *pricesrpc.SettleSessionRequest) {
+			r.Complete = false
+			r.ContentType = "application/json"
+			r.ResponseTail = []byte(`{"content":[{"type":` +
+				`"tool_use","input":{"usage":{` +
+				`"prompt_tokens":0,"completion_tokens":0},` +
+				`"z":"\"}` + strings.Repeat(" ", 100))
 		},
 		wantSat: 42,
 	}, {

@@ -116,17 +116,11 @@ func isEventStream(contentType string) bool {
 
 // sseHasError reports whether an SSE tail has an error event, as some
 // upstreams send to fail a generation after answering 200.
-func sseHasError(tail []byte) bool {
-	for _, line := range bytes.Split(tail, []byte("\n")) {
-		line = bytes.TrimSpace(line)
-		if !bytes.HasPrefix(line, []byte("data:")) {
-			continue
-		}
-
+func sseHasError(tail []byte, complete bool) bool {
+	for _, payload := range sseEvents(tail, complete) {
 		var chunk struct {
 			Error json.RawMessage `json:"error"`
 		}
-		payload := bytes.TrimSpace(line[len("data:"):])
 		if err := json.Unmarshal(payload, &chunk); err != nil {
 			continue
 		}
@@ -143,59 +137,40 @@ func sseHasError(tail []byte) bool {
 }
 
 // extractUsage extracts the final usage object from the captured response
-// tail. For SSE streams the data lines are scanned and the last parseable
-// chunk with a non-null usage object wins. For plain JSON bodies, and as a
-// fallback for truncated SSE tails, the last "usage" key in the tail is
-// located and the object following it is brace-matched, since the tail is
-// bounded and may be cut off at the front.
-func extractUsage(contentType string, tail []byte) (usageCounts, bool) {
-	if isEventStream(contentType) {
-		if counts, ok := usageFromSSELines(tail); ok {
-			return counts, ok
-		}
+// tail. Only a usage key at the top level of a response's JSON counts, never
+// one nested in its content, such as tool call arguments the model wrote. For
+// SSE streams that is the top level of a data event, and the last event with
+// usage wins. Otherwise it is the top level of the last JSON value in the
+// tail. The tail is bounded and may be cut off at the front, which the top
+// level is read through. A response cut off at the end, before the upstream
+// finished it, cannot be read that way, so only the events it finished count
+// for a stream, and any other body has no usage unless it is complete.
+func extractUsage(contentType string, tail []byte,
+	complete bool) (usageCounts, bool) {
 
-		// The tail may have been truncated mid-line, so fall back to
-		// scanning for the raw usage object.
-		return usageFromBraceMatch(tail)
+	if isEventStream(contentType) {
+		return usageFromSSEEvents(tail, complete)
 	}
 
-	return usageFromBraceMatch(tail)
+	if !complete {
+		return usageCounts{}, false
+	}
+
+	return topLevelUsage(tail)
 }
 
-// usageFromSSELines scans the SSE data lines in the tail and returns the
-// counts from the last parseable chunk that carries a non-null usage object
-// with token counts.
-func usageFromSSELines(tail []byte) (usageCounts, bool) {
+// usageFromSSEEvents scans the SSE data events in the tail and returns the
+// counts from the last one that has a usage object with token counts at its
+// top level.
+func usageFromSSEEvents(tail []byte, complete bool) (usageCounts, bool) {
 	var (
 		best  usageCounts
 		found bool
 	)
 
-	for _, line := range bytes.Split(tail, []byte("\n")) {
-		line = bytes.TrimSpace(line)
-		if !bytes.HasPrefix(line, []byte("data:")) {
-			continue
-		}
-
-		payload := bytes.TrimSpace(line[len("data:"):])
-		if len(payload) == 0 ||
-			bytes.Equal(payload, []byte("[DONE]")) {
-
-			continue
-		}
-
-		var chunk struct {
-			Usage *usageJSON `json:"usage"`
-		}
-		if err := json.Unmarshal(payload, &chunk); err != nil {
-			// The first line of the tail may be truncated at the
-			// front, and providers may interleave non-JSON
-			// events, so unparseable lines are simply skipped.
-			continue
-		}
-
-		if counts, ok := countsFromUsage(chunk.Usage); ok {
-			// The last usage-bearing chunk wins.
+	for _, payload := range sseEvents(tail, complete) {
+		if counts, ok := topLevelUsage(payload); ok {
+			// The last usage-bearing event wins.
 			best = counts
 			found = true
 		}
@@ -204,86 +179,187 @@ func usageFromSSELines(tail []byte) (usageCounts, bool) {
 	return best, found
 }
 
-// usageFromBraceMatch scans backwards for the last "usage" key in the given
-// bytes and brace-matches the JSON object that follows it. This works on
-// front-truncated tails where the enclosing JSON document can no longer be
-// parsed as a whole. Occurrences whose value is not a parseable object with
-// token counts (for example "usage":null) are skipped, moving to the next
-// earlier occurrence.
-func usageFromBraceMatch(data []byte) (usageCounts, bool) {
-	key := []byte(`"usage"`)
+// sseEvents returns the data of each SSE event in the tail, its data lines
+// joined with newlines as an SSE client joins them. An event ends at a blank
+// line. A stream cut off at the end may have cut its last line and event
+// short, so those count only when the stream is complete.
+//
+// The first line may be the end of a data line whose front the tail cut off,
+// so it is read as data without its prefix, unless it is an event, id or retry
+// field. A first line that is a comment is read as data too, since a cut
+// through a data line's prefix can leave a colon in front of the data. So an
+// error in the first event of a stream that starts with a comment is not seen,
+// and the stream settles at the estimate.
+func sseEvents(tail []byte, complete bool) [][]byte {
+	lines := bytes.Split(tail, []byte("\n"))
 
-	end := len(data)
-	for end > 0 {
-		idx := bytes.LastIndex(data[:end], key)
-		if idx == -1 {
-			return usageCounts{}, false
-		}
-		end = idx
-
-		// Require the match to sit in JSON key position, so an
-		// incidental "usage" substring inside a string value cannot
-		// latch a crafted object. In an object, a key's opening quote
-		// is preceded (ignoring whitespace) by the object's opening
-		// brace or a comma separating it from the previous member.
-		if !keyInObjectPosition(data, idx) {
-			continue
-		}
-
-		obj, ok := jsonObjectAfterKey(data, idx+len(key))
-		if !ok {
-			continue
-		}
-
-		var u usageJSON
-		if err := json.Unmarshal(obj, &u); err != nil {
-			continue
-		}
-
-		if counts, ok := countsFromUsage(&u); ok {
-			return counts, true
-		}
+	// The line after the last newline is unfinished, unless the stream is
+	// complete, which also ends its last event.
+	last := lines[len(lines)-1]
+	lines = lines[:len(lines)-1]
+	if complete {
+		lines = append(lines, last, nil)
 	}
 
-	return usageCounts{}, false
+	var events [][]byte
+	data := make([][]byte, 0, len(lines))
+	for i, line := range lines {
+		line = bytes.TrimSpace(line)
+
+		if len(line) == 0 {
+			if len(data) > 0 {
+				events = append(
+					events, bytes.Join(data, []byte("\n")),
+				)
+				data = data[:0]
+			}
+
+			continue
+		}
+
+		payload, isData := bytes.CutPrefix(line, []byte("data:"))
+		if !isData && (i > 0 || isSSEField(line)) {
+			continue
+		}
+
+		data = append(data, bytes.TrimSpace(payload))
+	}
+
+	return events
 }
 
-// keyInObjectPosition reports whether the key at the given index sits in JSON
-// object-key position: its opening quote is preceded, ignoring whitespace, by
-// the object's opening brace or a comma. A key at the very start of the tail
-// is accepted, since a bounded tail may be front-truncated right up to the
-// key.
-func keyInObjectPosition(data []byte, keyStart int) bool {
-	i := keyStart - 1
-	for i >= 0 {
-		switch data[i] {
-		case ' ', '\t', '\n', '\r':
-			i--
-		case '{', ',':
+// isSSEField reports whether an SSE line is an event, id or retry field.
+func isSSEField(line []byte) bool {
+	for _, field := range []string{"event:", "id:", "retry:"} {
+		if bytes.HasPrefix(line, []byte(field)) {
 			return true
-		default:
-			return false
 		}
 	}
 
-	// The key runs to the front of the (possibly truncated) tail.
-	return true
+	return false
 }
 
-// jsonObjectAfterKey expects a colon followed by an opening brace after the
-// given offset and returns the brace-matched JSON object starting there.
-func jsonObjectAfterKey(data []byte, offset int) ([]byte, bool) {
-	i := skipJSONSpace(data, offset)
-	if i >= len(data) || data[i] != ':' {
-		return nil, false
+// topLevelUsage returns the counts of the usage object at the top level of the
+// JSON object that ends data, if it has token counts.
+func topLevelUsage(data []byte) (usageCounts, bool) {
+	start, ok := topLevelValue(data, "usage")
+	if !ok || start >= len(data) || data[start] != '{' {
+		return usageCounts{}, false
 	}
 
-	i = skipJSONSpace(data, i+1)
-	if i >= len(data) || data[i] != '{' {
-		return nil, false
+	obj, ok := matchJSONObject(data[start:])
+	if !ok {
+		return usageCounts{}, false
 	}
 
-	return matchJSONObject(data[i:])
+	var u usageJSON
+	if err := json.Unmarshal(obj, &u); err != nil {
+		return usageCounts{}, false
+	}
+
+	return countsFromUsage(&u)
+}
+
+// hasTopLevelError reports whether the JSON object that ends data has an
+// error at its top level that says something: a non-empty object or string.
+func hasTopLevelError(data []byte) bool {
+	start, ok := topLevelValue(data, "error")
+	if !ok || start >= len(data) {
+		return false
+	}
+
+	inner := skipJSONSpace(data, start+1)
+	if inner >= len(data) {
+		return false
+	}
+
+	switch data[start] {
+	case '{':
+		return data[inner] != '}'
+
+	case '"':
+		return data[start+1] != '"'
+
+	default:
+		return false
+	}
+}
+
+// topLevelValue finds the last key named key at the top level of the JSON
+// object that ends data, ignoring trailing whitespace, and returns the index
+// its value starts at. The object may be cut off at the front: it is read
+// backwards from its closing brace, counting depth and skipping strings, so a
+// key nested in a value, or inside a string, is never taken for it. Data that
+// does not end with a closing brace has no top level and no key.
+func topLevelValue(data []byte, key string) (int, bool) {
+	i := len(data) - 1
+	for i >= 0 && isJSONSpace(data[i]) {
+		i--
+	}
+	if i < 0 || data[i] != '}' {
+		return 0, false
+	}
+
+	var (
+		depth     int
+		inString  bool
+		stringEnd int
+	)
+	for ; i >= 0; i-- {
+		c := data[i]
+
+		if inString {
+			if c != '"' || quoteEscaped(data, i) {
+				continue
+			}
+			inString = false
+
+			// A string at depth one followed by a colon is a
+			// top-level key.
+			if depth != 1 || string(data[i+1:stringEnd]) != key {
+				continue
+			}
+			colon := skipJSONSpace(data, stringEnd+1)
+			if colon < len(data) && data[colon] == ':' {
+				return skipJSONSpace(data, colon+1), true
+			}
+
+			continue
+		}
+
+		switch c {
+		case '"':
+			inString = true
+			stringEnd = i
+
+		case '}', ']':
+			depth++
+
+		case '{', '[':
+			depth--
+			if depth == 0 {
+				return 0, false
+			}
+		}
+	}
+
+	return 0, false
+}
+
+// quoteEscaped reports whether the quote at index i is escaped, which it is
+// when an odd number of backslashes precede it.
+func quoteEscaped(data []byte, i int) bool {
+	backslashes := 0
+	for j := i - 1; j >= 0 && data[j] == '\\'; j-- {
+		backslashes++
+	}
+
+	return backslashes%2 == 1
+}
+
+// isJSONSpace reports whether c is JSON whitespace.
+func isJSONSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
 }
 
 // skipJSONSpace returns the first index at or after the given offset that

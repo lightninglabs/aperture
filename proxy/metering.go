@@ -436,11 +436,12 @@ func (p *Proxy) checkMeteredAccess(w http.ResponseWriter, r *http.Request,
 
 	// Strip the client's Accept-Encoding so the upstream response is
 	// observed as plaintext. If the client's Accept-Encoding were
-	// forwarded, the backend could return a gzip body, the usage tail
-	// would be compressed bytes with no parseable usage object, and the
-	// bundle would never be debited: unlimited free inference. With the
-	// header removed, Go's http.Transport adds its own Accept-Encoding:
-	// gzip and transparently decompresses, so res.Body yields plaintext.
+	// forwarded, the backend could return a gzip body, and the usage tail
+	// would be compressed bytes with no parseable usage object, so the
+	// response would settle at the estimate rather than its usage. With
+	// the header removed, Go's http.Transport adds its own
+	// Accept-Encoding: gzip and transparently decompresses, so res.Body
+	// yields plaintext.
 	r.Header.Del("Accept-Encoding")
 
 	// The request may proceed. Annotate it so the response modifier
@@ -573,6 +574,7 @@ func attachUsageObserver(res *http.Response) {
 		inner:    res.Body,
 		info:     info,
 		tail:     newTailBuffer(info.tailBytes),
+		framed:   bodyIsFramed(res),
 		schedule: defaultReportSchedule,
 		usage: pricer.Usage{
 			TokenID:          info.tokenID,
@@ -585,6 +587,16 @@ func attachUsageObserver(res *http.Response) {
 			SettleEstimate:   info.settleEstimate,
 		},
 	}
+}
+
+// bodyIsFramed reports whether the end of a response body is known, so that a
+// clean EOF means the backend sent all of it: the body has a length, chunked
+// framing, HTTP/2 framing, or gzip framing the transport checked when it
+// decompressed it. An HTTP/1.x body with none of these ends when the
+// connection closes, which a dropped connection does too.
+func bodyIsFramed(res *http.Response) bool {
+	return res.ContentLength >= 0 || len(res.TransferEncoding) > 0 ||
+		res.ProtoMajor >= 2 || res.Uncompressed
 }
 
 // releaseReservation reports an empty, incomplete usage for a metered request
@@ -628,11 +640,14 @@ type usageObservingBody struct {
 	usage    pricer.Usage
 	schedule reportSchedule
 
+	// framed is whether EOF means the body is complete. See bodyIsFramed.
+	framed bool
+
 	reportOnce sync.Once
 }
 
 // Read passes through to the wrapped body while capturing the tail. On EOF
-// the usage is reported as complete.
+// the usage is reported, as complete if the body is framed.
 func (b *usageObservingBody) Read(p []byte) (int, error) {
 	n, err := b.inner.Read(p)
 	if n > 0 {
@@ -640,7 +655,7 @@ func (b *usageObservingBody) Read(p []byte) (int, error) {
 	}
 
 	if err == io.EOF {
-		b.report(true)
+		b.report(b.framed)
 	}
 
 	return n, err

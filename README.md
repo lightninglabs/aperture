@@ -246,6 +246,12 @@ Changes that need attention when upgrading from an earlier version:
   `defaultmodel` is set. Clients must send `model` in the JSON body. Serve
   endpoints that take no model, such as `GET /v1/models`, from
   `authwhitelistpaths`. MPP session requests still use `defaultmodel`.
+* On a metered service, meterd now settles a successful response with a body
+  at the request's settle estimate when it finds no usage object at the top
+  level of the response, unless a complete JSON body has a top-level `error`.
+  Set the service's `pathregexp` to only the endpoints the price server prices
+  and the ones on `authwhitelistpaths`, and move endpoints that serve no
+  tokens to `authwhitelistpaths`, where they are not metered.
 
 ## Admin API
 

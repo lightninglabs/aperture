@@ -183,15 +183,16 @@ func TestTailBuffer(t *testing.T) {
 func TestUsageObservingBody(t *testing.T) {
 	t.Parallel()
 
-	newBody := func(fake *fakeMeteredPricer,
-		content string) *usageObservingBody {
+	newBody := func(fake *fakeMeteredPricer, content string,
+		framed bool) *usageObservingBody {
 
 		return &usageObservingBody{
 			inner: io.NopCloser(strings.NewReader(content)),
 			info: &meteringInfo{
 				pricer: fake,
 			},
-			tail: newTailBuffer(8),
+			tail:   newTailBuffer(8),
+			framed: framed,
 			usage: pricer.Usage{
 				TokenID:    "token",
 				HTTPStatus: 200,
@@ -215,7 +216,7 @@ func TestUsageObservingBody(t *testing.T) {
 
 	// Reading the body to EOF reports complete usage with the tail.
 	fake := newFakeMeteredPricer()
-	body := newBody(fake, "hello streaming world")
+	body := newBody(fake, "hello streaming world", true)
 	_, err := io.Copy(io.Discard, body)
 	require.NoError(t, err)
 
@@ -233,7 +234,7 @@ func TestUsageObservingBody(t *testing.T) {
 
 	// Closing before EOF reports truncated usage.
 	fake = newFakeMeteredPricer()
-	body = newBody(fake, "hello streaming world")
+	body = newBody(fake, "hello streaming world", true)
 
 	firstBytes := make([]byte, 5)
 	_, err = body.Read(firstBytes)
@@ -243,6 +244,17 @@ func TestUsageObservingBody(t *testing.T) {
 	usage = waitReport(fake)
 	require.False(t, usage.Complete)
 	require.Equal(t, []byte("hello"), usage.ResponseTail)
+
+	// A body with no framing may end early with a clean EOF, so reading
+	// it to EOF reports it incomplete.
+	fake = newFakeMeteredPricer()
+	body = newBody(fake, "hello streaming world", false)
+	_, err = io.Copy(io.Discard, body)
+	require.NoError(t, err)
+
+	usage = waitReport(fake)
+	require.False(t, usage.Complete)
+	require.Equal(t, []byte("ng world"), usage.ResponseTail)
 }
 
 // TestChallengeHeaderTokenID tests that the token ID embedded in a fresh

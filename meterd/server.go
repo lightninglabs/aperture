@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/http"
 	"sync"
 	"time"
 
@@ -600,10 +599,13 @@ func ceilDiv(n, d int64) int64 {
 	return q
 }
 
-// settlesAtEstimate reports whether a successful report without usage settles
-// at the settle estimate: an abandoned response, or a completed stream
-// that left out include_usage. A complete JSON body (like a model listing), a
-// stream ending in an error, and an empty response settle at zero.
+// settlesAtEstimate reports whether a report without usage settles at the
+// settle estimate: any successful response with a body, complete or not,
+// streamed or not. A stream with an error event, a complete JSON body with an
+// error at its top level, an empty response and an unsuccessful status settle
+// at zero. A body cut off at the end cannot be read for its top level, so it
+// settles at the estimate. An endpoint that serves no tokens, like a model
+// listing, belongs on aperture's authwhitelistpaths, where it is not metered.
 func settlesAtEstimate(req *pricesrpc.ReportUsageRequest) bool {
 	if len(req.ResponseTail) == 0 ||
 		req.HttpStatus < 200 || req.HttpStatus >= 300 {
@@ -611,12 +613,11 @@ func settlesAtEstimate(req *pricesrpc.ReportUsageRequest) bool {
 		return false
 	}
 
-	stream := isEventStream(req.ContentType)
-	if stream && sseHasError(req.ResponseTail) {
-		return false
+	if isEventStream(req.ContentType) {
+		return !sseHasError(req.ResponseTail, req.Complete)
 	}
 
-	return !req.Complete || stream
+	return !req.Complete || !hasTopLevelError(req.ResponseTail)
 }
 
 // ReportUsage extracts the final usage object from the captured response
@@ -636,32 +637,26 @@ func (s *Server) ReportUsage(_ context.Context,
 
 	// The proxy strips the client's Accept-Encoding for metered requests so
 	// the captured tail is always plaintext. A non-identity Content-Encoding
-	// here means the observed tail is compressed bytes we cannot parse,
-	// which would let usage go unbilled. This is not expected to happen and
-	// is loudly alerted on rather than silently debiting nothing.
+	// here means the observed tail is compressed bytes we cannot parse, so
+	// a successful response settles at the estimate. This is not expected
+	// to happen and is loudly alerted on.
 	if enc := req.ContentEncoding; enc != "" && enc != "identity" {
-		log.Errorf("Usage report for token %s carries a non-identity "+
+		log.Errorf("Usage report for token %s has a non-identity "+
 			"Content-Encoding %q (path %s): the captured tail may "+
-			"be compressed and unparseable, usage could go "+
-			"unbilled", req.TokenId, enc, req.Path)
+			"be compressed, so its usage may settle at the "+
+			"estimate", req.TokenId, enc, req.Path)
 	}
 
-	counts, found := extractUsage(req.ContentType, req.ResponseTail)
+	counts, found := extractUsage(
+		req.ContentType, req.ResponseTail, req.Complete,
+	)
 	settleAtEstimate := !found && settlesAtEstimate(req)
 
 	if !found && !settleAtEstimate {
-		// Warn: either a call that serves no tokens, or an upstream
-		// that never reports usage.
-		if req.Complete && req.HttpStatus == http.StatusOK {
-			log.Warnf("No usage object found in complete 200 "+
-				"response for token %s (path %s), nothing "+
-				"debited", req.TokenId, req.Path)
-		} else {
-			log.Debugf("No usage object found for token %s "+
-				"(path %s, status %d, complete %v)",
-				req.TokenId, req.Path, req.HttpStatus,
-				req.Complete)
-		}
+		log.Debugf("No usage object found for token %s (path %s, "+
+			"status %d, complete %v, %d tail bytes), nothing "+
+			"debited", req.TokenId, req.Path, req.HttpStatus,
+			req.Complete, len(req.ResponseTail))
 	}
 
 	// Resolve the reservation to release up front, since an abandoned
@@ -718,10 +713,12 @@ func (s *Server) ReportUsage(_ context.Context,
 		record.ReservedEstimate = release
 		record.SettleEstimate = req.SettleEstimate
 
-		// A completed stream is ordinary client behavior; only
-		// warn for an abandoned one.
+		// A completed stream is ordinary client behavior. Warn for
+		// an abandoned response, and for a complete body without
+		// usage, which is an upstream or an endpoint that does not
+		// report it.
 		logf := log.Warnf
-		if req.Complete {
+		if req.Complete && isEventStream(req.ContentType) {
 			logf = log.Infof
 		}
 		logf("%d response for token %s (path %s, complete %v) had "+

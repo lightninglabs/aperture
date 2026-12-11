@@ -450,10 +450,11 @@ func sessionResponse(t *testing.T, info *sessionMeteringInfo, status int,
 	ctx := context.WithValue(r.Context(), sessionMeteringContextKey{}, info)
 
 	res := &http.Response{
-		StatusCode: status,
-		Header:     make(http.Header),
-		Body:       io.NopCloser(strings.NewReader(body)),
-		Request:    r.WithContext(ctx),
+		StatusCode:    status,
+		Header:        make(http.Header),
+		Body:          io.NopCloser(strings.NewReader(body)),
+		ContentLength: int64(len(body)),
+		Request:       r.WithContext(ctx),
 	}
 	res.Header.Set("Content-Type", "text/event-stream")
 
@@ -512,6 +513,31 @@ func TestSessionSettlementOnCompletedResponse(t *testing.T) {
 		charged:   7,
 		actual:    19,
 	}, got)
+}
+
+// TestSessionSettlementOnUnframedResponse asserts a body with no length and no
+// chunked framing settles as incomplete even when read to EOF, since its end
+// cannot be told from a dropped connection.
+func TestSessionSettlementOnUnframedResponse(t *testing.T) {
+	t.Parallel()
+
+	fake := newFakeSessionPricer()
+	settler := newFakeSessionSettler()
+	res := sessionResponse(
+		t, sessionInfo(fake, settler), http.StatusOK,
+		"data: {\"usage\":{\"total_tokens\":40}}\n\ndata: [DONE]\n\n",
+	)
+	res.ContentLength = -1
+
+	attachSessionObserver(res)
+
+	_, err := io.ReadAll(res.Body)
+	require.NoError(t, err)
+	require.NoError(t, res.Body.Close())
+
+	usage := requireSettlement(t, fake)
+	require.False(t, usage.Complete)
+	requireReconciliation(t, settler)
 }
 
 // TestSessionSettlementOnAbortedResponse asserts a client that hangs up

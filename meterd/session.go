@@ -89,7 +89,9 @@ func (s *Server) SettleSession(_ context.Context,
 			"unpriced", req.SessionId, enc, req.Path)
 	}
 
-	counts, found := extractUsage(req.ContentType, req.ResponseTail)
+	counts, found := extractUsage(
+		req.ContentType, req.ResponseTail, req.Complete,
+	)
 	if !found {
 		if req.Complete && req.HttpStatus == http.StatusOK {
 			log.Warnf("No usage object found in complete 200 "+

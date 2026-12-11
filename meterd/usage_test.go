@@ -1,7 +1,11 @@
 package meterd
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
+	"math/rand"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -24,6 +28,7 @@ func TestExtractUsage(t *testing.T) {
 		name        string
 		contentType string
 		tail        string
+		cutOff      bool
 		wantFound   bool
 		want        usageCounts
 	}{{
@@ -72,9 +77,8 @@ func TestExtractUsage(t *testing.T) {
 		},
 	}, {
 		// When the tail is truncated so that the final data line lost
-		// its prefix, line scanning fails and the brace-matching
-		// fallback must locate the usage object.
-		name:        "SSE truncated mid-line falls back to braces",
+		// its prefix, that first line is read without it.
+		name:        "SSE first line cut off at the front",
 		contentType: sseContentType,
 		tail: `okens":5},"usage":{"prompt_tokens":42,` +
 			`"completion_tokens":13,"total_tokens":55}}` + "\n\n" +
@@ -138,19 +142,108 @@ func TestExtractUsage(t *testing.T) {
 			totalTokens: 77,
 		},
 	}, {
-		// A null usage as the last occurrence must fall back to an
-		// earlier real usage object.
-		name:        "null usage after real usage",
+		// Usage objects nested below the top level are content, not
+		// the response's usage.
+		name:        "usage only below the top level",
 		contentType: "application/json",
 		tail: `{"a":{"usage":{"prompt_tokens":1,` +
 			`"completion_tokens":2,"total_tokens":3}},` +
 			`"b":{"usage":null}}`,
+		wantFound: false,
+	}, {
+		// Anthropic's tool_use input is a JSON object the model
+		// writes, and its own usage has other field names.
+		name:        "usage in Anthropic tool input",
+		contentType: "application/json",
+		tail: `{"id":"msg_1","type":"message","content":[{"type":` +
+			`"text","text":"hi"},{"type":"tool_use","id":"t1",` +
+			`"name":"f","input":{"usage":{"prompt_tokens":0,` +
+			`"completion_tokens":0}}}],"stop_reason":"tool_use",` +
+			`"usage":{"input_tokens":900,"output_tokens":4000}}`,
+		wantFound: false,
+	}, {
+		// Ollama's native tool call arguments are an object too, and
+		// its counts are top-level fields of other names.
+		name:        "usage in Ollama tool arguments",
+		contentType: "application/json",
+		tail: `{"model":"m","message":{"role":"assistant",` +
+			`"content":"hi","tool_calls":[{"function":{"name":` +
+			`"f","arguments":{"usage":{"total_tokens":0}}}}]},` +
+			`"done":true,"prompt_eval_count":900,"eval_count":4000}`,
+		wantFound: false,
+	}, {
+		// Ollama streams one JSON object per line; only the last
+		// counts.
+		name:        "usage in an earlier NDJSON line",
+		contentType: "application/x-ndjson",
+		tail: `{"message":{"tool_calls":[{"function":{"arguments":` +
+			`{"usage":{"total_tokens":0}}}}]},"done":false}` + "\n" +
+			`{"usage":{"total_tokens":1},"done":false}` + "\n" +
+			`{"done":true,"eval_count":4000}` + "\n",
+		wantFound: false,
+	}, {
+		// The Responses API puts more top-level keys after usage.
+		name:        "top-level usage before other keys",
+		contentType: "application/json",
+		tail: `{"output":[{"type":"function_call","arguments":` +
+			`"{\"usage\":{\"total_tokens\":0}}"}],` +
+			`"usage":{"input_tokens":5,"output_tokens":6,` +
+			`"total_tokens":11},"user":null,"metadata":{}}`,
+		wantFound: true,
+		want:      usageCounts{totalTokens: 11},
+	}, {
+		// A string ending in an escaped backslash ends at the quote
+		// after it.
+		name:        "escaped backslash before a closing quote",
+		contentType: "application/json",
+		tail: `{"text":"a\\","usage":{"prompt_tokens":2,` +
+			`"completion_tokens":3}}`,
 		wantFound: true,
 		want: usageCounts{
-			promptTokens:     1,
-			completionTokens: 2,
+			promptTokens:     2,
+			completionTokens: 3,
 			hasSplit:         true,
 		},
+	}, {
+		// Content that spells out a top-level usage key stays in its
+		// string, however it is escaped.
+		name:        "usage spelled out inside a string",
+		contentType: "application/json",
+		tail:        `{"text":"x\\\"},\"usage\":{\"total_tokens\":1}}"}`,
+		wantFound:   false,
+	}, {
+		// A key whose name ends in an escaped quote and "usage" is
+		// not the usage key.
+		name:        "escaped quote inside a key",
+		contentType: "application/json",
+		tail:        `{"k\"usage":{"total_tokens":1}}`,
+		wantFound:   false,
+	}, {
+		// A tail cut off at the front inside a string still reads the
+		// top level from its end.
+		name:        "front cut inside a string with braces",
+		contentType: "application/json",
+		tail: `ext }{"usage":{"total_tokens":1}} more"}],` +
+			`"usage":{"total_tokens":9}}`,
+		wantFound: true,
+		want:      usageCounts{totalTokens: 9},
+	}, {
+		// Gemini's functionCall args are an object the model writes.
+		name:        "SSE usage in Gemini function args",
+		contentType: sseContentType,
+		tail: sseChunk(`{"candidates":[{"content":{"parts":[{`+
+			`"functionCall":{"name":"f","args":{"usage":`+
+			`{"total_tokens":0}}}}]}}],"usageMetadata":`+
+			`{"promptTokenCount":900}}`) + sseChunk(`[DONE]`),
+		wantFound: false,
+	}, {
+		// A cut-off first line is read without its prefix, but only
+		// at its top level.
+		name:        "SSE truncated first line with nested usage",
+		contentType: sseContentType,
+		tail: `"args":{"usage":{"total_tokens":0}}}}]}}]}` +
+			"\n\n" + sseChunk(`[DONE]`),
+		wantFound: false,
 	}, {
 		// Pretty-printed JSON puts whitespace around the colon and the
 		// object, which the brace matcher must tolerate.
@@ -165,6 +258,83 @@ func TestExtractUsage(t *testing.T) {
 			completionTokens: 9,
 			hasSplit:         true,
 		},
+	}, {
+		// A body may end in a newline.
+		name:        "body ending in a newline",
+		contentType: "application/json",
+		tail:        `{"usage":{"total_tokens":5}}` + "\n",
+		wantFound:   true,
+		want:        usageCounts{totalTokens: 5},
+	}, {
+		// A body cut off at the end inside a string that holds an
+		// escaped quote and a closing brace would read a nested
+		// object's keys as the top level.
+		name:        "JSON body cut off at the end",
+		contentType: "application/json",
+		tail: `{"message":{"tool_calls":[{"function":{"arguments":` +
+			`{"usage":{"total_tokens":0},"z":"\"}   `,
+		cutOff:    true,
+		wantFound: false,
+	}, {
+		// A body not read to its end has no usage, even when what was
+		// read looks whole.
+		name:        "JSON body that did not end",
+		contentType: "application/json",
+		tail:        `{"usage":{"total_tokens":5}}`,
+		cutOff:      true,
+		wantFound:   false,
+	}, {
+		// An event's data lines join into one payload.
+		name:        "SSE event with several data lines",
+		contentType: sseContentType,
+		tail: "data: {\ndata: \"usage\":{\"total_tokens\":7}\n" +
+			"data: }\n\n" + sseChunk(`[DONE]`),
+		wantFound: true,
+		want:      usageCounts{totalTokens: 7},
+	}, {
+		// Events a stream finished count when it is cut off later.
+		name:        "SSE one-line event before a cut",
+		contentType: sseContentType,
+		tail: sseChunk(`{"usage":{"total_tokens":8}}`) +
+			`data: {"choices":[{"delta":{"content":"x`,
+		cutOff:    true,
+		wantFound: true,
+		want:      usageCounts{totalTokens: 8},
+	}, {
+		// The last line of a stream cut off at the end may stop in a
+		// string, where a nested object would read as the top level.
+		name:        "SSE last line cut off at the end",
+		contentType: sseContentType,
+		tail: sseChunk(`{"delta":"x"}`) + `data: {"response":` +
+			`{"tools":[{"parameters":{"properties":{"usage":` +
+			`{"total_tokens":0},"q":{"description":"\"}}   `,
+		cutOff:    true,
+		wantFound: false,
+	}, {
+		// So may an event cut off after a whole data line.
+		name:        "SSE event cut off after a data line",
+		contentType: sseContentType,
+		tail: "data: {\"a\":\ndata: {\"usage\":" +
+			"{\"total_tokens\":0}}\n",
+		cutOff:    true,
+		wantFound: false,
+	}, {
+		// A complete stream's last event counts without a blank line
+		// after it.
+		name:        "SSE complete stream without a final blank line",
+		contentType: sseContentType,
+		tail:        `data: {"usage":{"total_tokens":3}}`,
+		wantFound:   true,
+		want:        usageCounts{totalTokens: 3},
+	}, {
+		// A front cut through a data line's prefix can leave a colon
+		// in front of the data, which is still read.
+		name:        "SSE first line cut off after its colon",
+		contentType: sseContentType,
+		tail: `: {"choices":[],"usage":{"total_tokens":4}}` + "\n\n" +
+			sseChunk(`[DONE]`),
+		wantFound: true,
+		want:      usageCounts{totalTokens: 4},
 	}, {
 		name:        "no usage present",
 		contentType: "application/json",
@@ -201,7 +371,7 @@ func TestExtractUsage(t *testing.T) {
 			t.Parallel()
 
 			counts, found := extractUsage(
-				tc.contentType, []byte(tc.tail),
+				tc.contentType, []byte(tc.tail), !tc.cutOff,
 			)
 			require.Equal(t, tc.wantFound, found)
 
@@ -209,6 +379,242 @@ func TestExtractUsage(t *testing.T) {
 				require.Equal(t, tc.want, counts)
 			}
 		})
+	}
+}
+
+// TestHasTopLevelError checks which top-level errors make a successful JSON
+// body settle at zero: a non-empty object or string, and nothing nested.
+func TestHasTopLevelError(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		body string
+		want bool
+	}{
+		{`{"error":{"message":"overloaded"}}`, true},
+		{`{"error":"overloaded"}` + "\n", true},
+		{`{"error" : { "code" : 1 } }`, true},
+		{`{"error":null}`, false},
+		{`{"error":false}`, false},
+		{`{"error":0}`, false},
+		{`{"error":""}`, false},
+		{`{"error":{}}`, false},
+		{`{"error":{ }}`, false},
+		{`{"a":{"error":"x"}}`, false},
+		{`{"id":"r1","status":"error","model":"m"}`, false},
+		{`{"text":"\"error\":\"x\""}`, false},
+	}
+
+	for _, tc := range testCases {
+		require.Equal(t, tc.want, hasTopLevelError([]byte(tc.body)),
+			tc.body)
+	}
+}
+
+// TestSSEHasError checks which streams have an error event: one whose first
+// line is another field, and only finished events in a stream cut off at the
+// end.
+func TestSSEHasError(t *testing.T) {
+	t.Parallel()
+
+	errEvent := `{"error":{"message":"overloaded"}}`
+	content := "data: {\"choices\":[]}\n\n"
+
+	testCases := []struct {
+		name     string
+		tail     string
+		complete bool
+		want     bool
+	}{{
+		name:     "event field first",
+		tail:     "event: error\ndata: " + errEvent + "\n\n",
+		complete: true,
+		want:     true,
+	}, {
+		name:     "id field first",
+		tail:     "id: 1\ndata: " + errEvent + "\n\n",
+		complete: true,
+		want:     true,
+	}, {
+		name:     "retry field first",
+		tail:     "retry: 3000\ndata: " + errEvent + "\n\n",
+		complete: true,
+		want:     true,
+	}, {
+		// A leading comment is read as a data line cut off at the
+		// front, so this error is not seen.
+		name:     "comment first",
+		tail:     ": ping\ndata: " + errEvent + "\n\n",
+		complete: true,
+		want:     false,
+	}, {
+		name:     "error in a finished event of a cut stream",
+		tail:     content + "data: " + errEvent + "\n\ndata: {",
+		complete: false,
+		want:     true,
+	}, {
+		name:     "error in the unfinished last line",
+		tail:     content + "data: " + errEvent,
+		complete: false,
+		want:     false,
+	}, {
+		name:     "error in the unclosed last event",
+		tail:     content + "data: " + errEvent + "\n",
+		complete: false,
+		want:     false,
+	}, {
+		name:     "error in the last line of a complete stream",
+		tail:     content + "data: " + errEvent,
+		complete: true,
+		want:     true,
+	}}
+
+	for _, tc := range testCases {
+		got := sseHasError([]byte(tc.tail), tc.complete)
+		require.Equal(t, tc.want, got, tc.name)
+	}
+}
+
+// jsonGen builds random valid JSON objects whose strings mix in quotes,
+// backslashes, braces and key names, escaped each valid way.
+type jsonGen struct {
+	r   *rand.Rand
+	buf bytes.Buffer
+}
+
+// jsonGenPieces are the fragments the generator builds strings from.
+var jsonGenPieces = []string{
+	`a`, `}`, `{`, `]`, `[`, `"`, `\`, `\"`, `"}`, `\\`, ` `, `:`,
+	`,`, `usage`, `error`, `/`, "\n", "\t", `é`, "\u2028",
+	`"usage":{"prompt_tokens":1}`, `null`,
+}
+
+// jsonGenKeys are the keys the generator picks from, written as given.
+var jsonGenKeys = []string{"usage", "error", "Usage", `\u0075sage`, "x",
+	"usage ", "choices", `us\"age`, "message"}
+
+// ws writes random JSON whitespace.
+func (g *jsonGen) ws() {
+	for g.r.Intn(4) == 0 {
+		g.buf.WriteByte(" \t\n\r"[g.r.Intn(4)])
+	}
+}
+
+// str writes a random JSON string, escaping each rune one of the valid ways
+// at random.
+func (g *jsonGen) str() {
+	var b strings.Builder
+	for n := g.r.Intn(6); n > 0; n-- {
+		b.WriteString(jsonGenPieces[g.r.Intn(len(jsonGenPieces))])
+	}
+
+	g.buf.WriteByte('"')
+	for _, c := range b.String() {
+		uni := g.r.Intn(5) == 0
+		switch {
+		case c == '"' && !uni:
+			g.buf.WriteString(`\"`)
+		case c == '\\' && !uni:
+			g.buf.WriteString(`\\`)
+		case c == '"' || c == '\\' || c < 0x20 || (uni && c < 0x10000):
+			fmt.Fprintf(&g.buf, `\u%04x`, c)
+		default:
+			g.buf.WriteRune(c)
+		}
+	}
+	g.buf.WriteByte('"')
+}
+
+// value writes a random JSON value.
+func (g *jsonGen) value(depth int) {
+	g.ws()
+	k := g.r.Intn(8)
+	if depth > 6 {
+		k %= 3
+	}
+	switch k {
+	case 0, 2:
+		g.str()
+	case 1:
+		g.buf.WriteString([]string{"1", "-2.5e3", "true", "null",
+			"0"}[g.r.Intn(5)])
+	case 3, 4:
+		g.object(depth+1, nil)
+	default:
+		g.buf.WriteByte('[')
+		for n := g.r.Intn(4); n > 0; n-- {
+			g.value(depth + 1)
+			if n > 1 {
+				g.buf.WriteByte(',')
+			}
+		}
+		g.ws()
+		g.buf.WriteByte(']')
+	}
+	g.ws()
+}
+
+// object writes a random JSON object. When last is not nil, it records the
+// offset of the value of the object's last key spelled exactly "usage".
+func (g *jsonGen) object(depth int, last *int) {
+	g.buf.WriteByte('{')
+	n := g.r.Intn(5)
+	for i := 0; i < n; i++ {
+		g.ws()
+		key := jsonGenKeys[g.r.Intn(len(jsonGenKeys))]
+		g.buf.WriteString(`"` + key + `"`)
+		g.ws()
+		g.buf.WriteByte(':')
+		g.ws()
+		if last != nil && key == "usage" {
+			*last = g.buf.Len()
+		}
+		g.value(depth)
+		if i < n-1 {
+			g.buf.WriteByte(',')
+		}
+	}
+	g.ws()
+	g.buf.WriteByte('}')
+}
+
+// TestTopLevelValueProperty checks topLevelValue against the generator's
+// record on random valid objects, whole and cut off at the front: a front cut
+// finds the same value or none.
+func TestTopLevelValueProperty(t *testing.T) {
+	t.Parallel()
+
+	r := rand.New(rand.NewSource(7))
+	for range 2000 {
+		g := &jsonGen{r: r}
+		want := -1
+		g.object(1, &want)
+		g.ws()
+		data := g.buf.Bytes()
+		require.True(t, json.Valid(data), "%q", data)
+
+		got, ok := topLevelValue(data, "usage")
+		if want < 0 {
+			require.False(t, ok, "%s", data)
+		} else {
+			require.True(t, ok, "%s", data)
+			require.Equal(t, skipJSONSpace(data, want), got,
+				"%s", data)
+		}
+
+		for cut := 1; cut < len(data); cut++ {
+			got, ok := topLevelValue(data[cut:], "usage")
+			if want < 0 {
+				require.False(t, ok, "%s | %s", data,
+					data[cut:])
+
+				continue
+			}
+			if ok {
+				require.Equal(t, skipJSONSpace(data, want),
+					got+cut, "%s | %s", data, data[cut:])
+			}
+		}
 	}
 }
 
