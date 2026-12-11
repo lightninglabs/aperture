@@ -306,21 +306,40 @@ expose paths whose request bodies the quote understands, which are the
 OpenAI-compatible ones. A native API that nests its limits, such as Ollama's
 `options.num_predict`, is not priced correctly.
 
-Some inputs still cost more than their bytes, and a session can be served
-more than it was held for, up to what is free of its deposit:
+The prompt size bounds only text, so a session request body may hold only
+text input. Besides the fields above, it may set the text input fields
+(`messages`, `input`, `prompt`, `system`, `instructions` and `suffix`), the
+client tools in `tools`, and a fixed list of sampling, format and bookkeeping
+fields such as `temperature`, `stop`, `response_format` or `metadata`. Any
+other top-level field gets a 400 unless it is null, such as `chat_template`,
+`prompt_embeds` or `web_search_options`. Only the `auto`, `default`, `flex`
+and `standard_only` values of `service_tier` are accepted. In the input
+fields:
 
-- Media, even inline: an image costs tokens by its resolution, so a small
-  compressed image can cost many times its size.
-- Media or items referred to by an ID the list above does not name, such as
-  a vLLM cache `uuid`, a Responses `item_reference` or stored `prompt`, or a
-  Chat assistant `audio.id`.
-- Hosted tools such as file search, web search or code interpreter, which
-  add input the body does not hold.
-- A backend that fetches URLs out of message text, such as TGI with a vision
-  model, or that renders a request's own `chat_template`.
+- A message or input item is a message, a function or custom tool call, or
+  its output. An item with no type must have a `role` and no `id`. Other
+  items, such as an `item_reference`, typed or not, or a `reasoning` item,
+  and fields a message does not need, such as `audio` or `images`, get a 400.
+- Content is a string or a list of text parts: `text`, `input_text`,
+  `output_text`, `refusal`, and the Messages API `tool_use`, `tool_result`
+  and `thinking`. Images, audio, video and files get a 400, even inline,
+  since they cost tokens by their size in pixels or seconds, not bytes. So
+  does a part with no type or with a field text does not use.
+- `prompt` is a string, or a list of strings and token IDs.
+- A tool is a `function` or `custom` tool, or a Messages API tool with no
+  type and a `name`, and sets only the fields of its kind. A `custom` tool
+  may set `name`, `description`, `format`, `input_schema`, `cache_control`
+  and `strict`, or a Chat Completions `custom` object with `name`,
+  `description` and `format`. A hosted tool, such as file search, web search
+  or code interpreter, gets a 400.
+- Text that holds a markdown image with no alt text, `![](`, gets a 400, also
+  when it is split across the text parts of one content list, since some
+  backends fetch such an image out of the prompt.
 
-Serve text-only models on a session path, or one whose backend has these
-features turned off, to stay within the hold.
+A field set to null is left alone, in an item, part or tool as at the top
+level. The list fails closed: a field or part type a backend adds later is
+refused until aperture lists it. The quote does not count text the backend
+adds itself, such as its chat template's.
 
 Upgrade meterd before aperture. An aperture with the hold in front of an
 older meterd gets quotes that are not a maximum.

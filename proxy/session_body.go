@@ -25,7 +25,8 @@ var (
 	// errSessionBodyInvalid is returned for a session request whose JSON
 	// body cannot be priced: it repeats a field, names a cost field in other
 	// letter case, sets a cost field to a value of the wrong type or range,
-	// or uses a field that multiplies the cost the quote does not count.
+	// uses a field that multiplies the cost the quote does not count, or
+	// holds input that is not text.
 	errSessionBodyInvalid = errors.New("request body cannot be priced")
 )
 
@@ -134,6 +135,10 @@ func readSessionBody(r *http.Request) (*pricer.RequestFields, []byte,
 	if field, ok := unpricedInput(body); ok {
 		return nil, nil, fmt.Errorf("%w: %s refers to an input the quote "+
 			"cannot see", errSessionBodyInvalid, field)
+	}
+	if found, ok := unlistedInput(body); ok {
+		return nil, nil, fmt.Errorf("%w: %s is not text input the "+
+			"quote can price", errSessionBodyInvalid, found)
 	}
 
 	priced, err := pricingFields(body, fields)
@@ -290,9 +295,8 @@ func promptCount(raw []byte, ok bool) (int, error) {
 // the output limit does not bound: context management or a compaction_trigger
 // item, which have the backend summarize the conversation, and a prediction.
 // Field names are matched in any letter case, and every occurrence of a
-// repeated nested field is checked. It does not catch every such input, and
-// docs/metering.md lists the known gaps. A body it cannot walk is reported as
-// holding one.
+// repeated nested field is checked. unlistedInput then refuses any other
+// input that is not text. A body it cannot walk is reported as holding one.
 func unpricedInput(body []byte) (string, bool) {
 	const unreadable = "the body"
 
