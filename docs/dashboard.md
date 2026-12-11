@@ -94,7 +94,8 @@ The dashboard uses a server-side proxy pattern for authentication:
 ```
 Browser → /api/proxy/stats
          ↓
-[Loopback check]     Peer must be 127.0.0.1 / ::1 and no proxy headers
+[Loopback check]     Peer must be 127.0.0.1 / ::1, no proxy headers, and
+                     Host localhost or a loopback IP
 [CSRF check]         X-Requested-With header required on mutations
 [Security headers]   X-Frame-Options, CSP, etc.
          ↓
@@ -112,7 +113,8 @@ This means:
 - **No client-side credentials**: The browser never sees or stores the admin
   macaroon. Authentication is handled server-side by the proxy.
 - **Loopback only**: The dashboard proxy only accepts direct requests from
-  `127.0.0.1` or `::1`. See [Security](#security) for what direct means.
+  `127.0.0.1` or `::1`, addressed to `localhost` or a loopback IP. See
+  [Security](#security) for what direct means.
 - **CSRF protection**: Mutating requests (POST, PUT, DELETE) require the
   `X-Requested-With` header, which cannot be set by simple cross-origin
   requests (form posts, img tags).
@@ -128,7 +130,7 @@ address is not proof that the user is local: a reverse proxy running on the
 same machine connects to aperture from `127.0.0.1` for every request it
 relays, including public ones.
 
-Two layers protect against this:
+These layers protect against this:
 
 - **Direct loopback only.** When `admin.dashboardlisten` is not set, the
   dashboard stays on the main listener, but it only answers a request whose
@@ -143,6 +145,12 @@ Two layers protect against this:
   literal. aperture refuses to start otherwise, unless
   `admin.dashboardallownonloopback` is set, which is dangerous and off by
   default: anyone who can reach that address gets admin access.
+- **Host check.** On either listener, the dashboard only answers a request
+  whose `Host` is `localhost` or a loopback IP literal such as `127.0.0.1`
+  or `[::1]`, with any port. Other requests get a 403 on the dedicated
+  listener and fall through on the main one. With
+  `admin.dashboardallownonloopback`, the dedicated listener also accepts any
+  IP literal, so browse to it by IP address rather than by name.
 
 If aperture runs behind a reverse proxy, always set `admin.dashboardlisten`
 and reach it through an SSH tunnel:
