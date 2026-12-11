@@ -294,7 +294,8 @@ and token administration.
 
 The dashboard communicates with the admin API through a server-side proxy that
 injects the macaroon automatically, so no client-side credentials are needed.
-Access is restricted to loopback connections for security.
+Access is restricted to direct loopback connections addressed to localhost or
+a loopback IP.
 
 See [docs/dashboard.md](docs/dashboard.md) for setup and screenshots.
 

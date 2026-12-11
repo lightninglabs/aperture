@@ -170,10 +170,13 @@ authenticator:
 #   dashboardlisten, which serves the dashboard only on its own loopback
 #   listener and not on the main one. Reach it through an SSH tunnel, for
 #   example: ssh -L 8090:127.0.0.1:8090 host
+#   On either listener the dashboard only answers requests addressed to
+#   localhost or a loopback IP, so browse to http://127.0.0.1:8090/.
 #   dashboardlisten: "127.0.0.1:8090"
 #
 #   Binding dashboardlisten to a non-loopback address is refused unless this
-#   is set. Anyone who can reach that address gets admin access.
+#   is set. Anyone who can reach that address gets admin access. The
+#   dashboard then also answers requests addressed to any IP literal.
 #   dashboardallownonloopback: false
 
 # Limit on the 402 challenges issued per client network. Each challenge mints
