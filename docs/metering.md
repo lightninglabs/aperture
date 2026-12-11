@@ -77,10 +77,40 @@ the request body, resolves the model, and quotes the bundle: at the blended
 rate of (input + output) / 2 millisatoshis per token, 1,000,000 tokens of a
 model priced at 1 and 2 msat comes to 1,500 sats. `ChallengeMinted` then books
 that bundle under the challenge's token ID, so that when the payment arrives
-there is already a balance for the credential to unlock. A booking whose
-challenge is never paid expires quietly after ten minutes; booking is cheap,
-and most 402s are minted for buyers who already hold a credential and simply
-retried too late.
+there is already a balance for the credential to unlock. A booking that no
+request has used expires quietly after ten minutes (`unauthorizedbundlettl`).
+Once more than `maxunauthorizedbundles` are waiting, the oldest go first, but
+only those past an age floor, which is the same ten minutes by default, so a
+burst of new challenges cannot push out a booking younger than that. Booking
+is cheap, and most 402s are minted for buyers who already hold a credential
+and simply retried too late.
+
+The price server never sees a payment land, only the first request after it,
+so a paid bundle looks unused until then, and its booking can be gone by the
+time that request arrives: the invoice stays payable for longer than ten
+minutes, and nothing makes the buyer use a credential right away. For a
+Payment charge credential aperture passes the amount it paid in the
+`AuthorizeRequest` call (`paid_sats`), read from the challenge the credential
+answers. When the token has no bundle, meterd then books one at that amount
+for the model the request names, rather than refuse a request that has paid.
+Nothing records which model the challenge was quoted for, so meterd books only
+if the amount covers a bundle of that model at today's quote, less 10% for
+rates that moved since the challenge. Otherwise it refuses the request with a
+quote for that model, as it does for a request naming another model than a
+live booking's, and books nothing, so the payment can still be used on the
+model it was quoted for. The bundle holds what the amount buys of the model at
+the current rates, rounded down. A known bundle is never booked again.
+
+meterd does this only when its store keeps every bundle a request has used,
+across restarts too: the JSON store does when it has a `statepath`, and a
+daemon's own `Store` must implement `BundleKeeper` and return true from
+`KeepsUsedBundles`. Otherwise a store that lost its state would sell a spent
+credential a fresh balance. For the same reason, do not delete, reset or
+restore an older copy of a store that reports it while a Payment charge
+credential it has seen can still be presented: keep it until aperture's
+`mppchallengeexpiry` has passed since the last charge challenge was minted for
+a metered service. An L402 does not name its amount, so a paid L402 whose
+booking is gone is still refused with a fresh quote.
 
 From then on, every authenticated request runs the same loop:
 
