@@ -668,6 +668,49 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// admitAuthenticated runs the checks every authenticated request goes
+	// through, whether the service is "on" or "freebie N". A credential
+	// does not use up freebies, so it has to be metered the same way on
+	// both. It returns false if a response was already sent.
+	admitAuthenticated := func() bool {
+		// Rate limit by the L402 token ID if an L402 is what verified,
+		// and by IP otherwise. This runs before the metered check on
+		// purpose: that check reserves an estimate against the token's
+		// balance, and the reservation is only released by the usage
+		// report the response observer sends. A request turned away
+		// here never reaches the backend, so it would produce no report
+		// and leak its reservation, shrinking the buyer's usable
+		// balance for nothing.
+		if !checkRateLimit(l402Verified) {
+			return false
+		}
+
+		// For metered services, consult the pricer on every
+		// authenticated request so prepaid balances are drawn down and
+		// exhausted tokens are challenged afresh.
+		var proceed bool
+		r, proceed = p.checkMeteredAccess(w, r, target, resourceName)
+		if !proceed {
+			return false
+		}
+
+		// An MPP session bearer request was already charged the
+		// challenge's per-unit estimate by the authenticator. Annotate
+		// it so the response modifier can reconcile that estimate
+		// against what the request turns out to cost. If L402 won
+		// authentication, the session authenticator did not make that
+		// initial charge, so there is nothing to reconcile.
+		if !l402Verified {
+			r = p.checkSessionMetering(r, target)
+		}
+
+		// Inject receipt headers into the request context for the
+		// response modifier to pick up.
+		r = p.injectReceiptContext(r, resourceName)
+
+		return true
+	}
+
 	skipInvoiceCreation := target.SkipInvoiceCreation(r)
 	switch {
 	case authLevel.IsOn():
@@ -708,40 +751,9 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// User is authenticated, apply rate limit with the L402 token
-		// ID if an L402 is what verified, and by IP otherwise.
-		// This runs before the metered check on purpose: that check
-		// reserves an estimate against the token's balance, and the
-		// reservation is only released by the usage report the response
-		// observer sends. A request turned away here never reaches the
-		// backend, so it would produce no report and leak its
-		// reservation, shrinking the buyer's usable balance for nothing.
-		if !checkRateLimit(l402Verified) {
+		if !admitAuthenticated() {
 			return
 		}
-
-		// For metered services, consult the pricer on every
-		// authenticated request so prepaid balances are drawn down and
-		// exhausted tokens are challenged afresh.
-		var proceed bool
-		r, proceed = p.checkMeteredAccess(w, r, target, resourceName)
-		if !proceed {
-			return
-		}
-
-		// An MPP session bearer request was already charged the
-		// challenge's per-unit estimate by the authenticator. Annotate
-		// it so the response modifier can reconcile that estimate
-		// against what the request turns out to cost. If L402 won
-		// authentication, the session authenticator did not make that
-		// initial charge, so there is nothing to reconcile.
-		if !l402Verified {
-			r = p.checkSessionMetering(r, target)
-		}
-
-		// Inject receipt headers into the request context for the
-		// response modifier to pick up.
-		r = p.injectReceiptContext(r, resourceName)
 
 	case authLevel.IsFreebie():
 		// We only need to respect the freebie counter if the user
@@ -794,15 +806,8 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			if !checkRateLimit(false) {
 				return
 			}
-		} else {
-			// Authenticated user on freebie path. Inject receipt
-			// headers and apply rate limit by L402 token, if an
-			// L402 is what verified.
-			r = p.injectReceiptContext(r, resourceName)
-
-			if !checkRateLimit(l402Verified) {
-				return
-			}
+		} else if !admitAuthenticated() {
+			return
 		}
 
 	default:
