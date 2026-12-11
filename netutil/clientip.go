@@ -1,6 +1,7 @@
 package netutil
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/http"
@@ -59,11 +60,12 @@ func ParseTrustedProxies(entries []string) ([]*net.IPNet, error) {
 // and are never read.
 //
 // A header from a peer that is not trusted is ignored, since anyone can send
-// one. When no usable entry exists the peer address is returned. An
-// unparseable peer address resolves to 0.0.0.0.
+// one, and so is the header of a request on aperture's Tor listener, see
+// MarkTorRequests. When no usable entry exists the peer address is returned.
+// An unparseable peer address resolves to 0.0.0.0.
 func ClientIP(r *http.Request, trusted []*net.IPNet) net.IP {
 	peer := peerIP(r.RemoteAddr)
-	if !containsIP(trusted, peer) {
+	if !containsIP(trusted, peer) || OverTor(r) {
 		return peer
 	}
 
@@ -123,4 +125,26 @@ var ForwardingHeaders = []string{
 	"X-Real-IP",
 	"Forwarded",
 	"Via",
+}
+
+// torRequestKey is the context key that marks a request served by aperture's
+// Tor listener.
+type torRequestKey struct{}
+
+// MarkTorRequests marks every request it serves as one that arrived on
+// aperture's Tor listener. The Tor daemon connects to that listener from
+// loopback for every onion client, so the peer address of such a request says
+// nothing about the client.
+func MarkTorRequests(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := context.WithValue(r.Context(), torRequestKey{}, true)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+// OverTor reports whether MarkTorRequests marked the request.
+func OverTor(r *http.Request) bool {
+	marked, _ := r.Context().Value(torRequestKey{}).(bool)
+
+	return marked
 }
