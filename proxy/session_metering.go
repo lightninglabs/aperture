@@ -129,31 +129,67 @@ func quoteSessionPrices(ctx context.Context, r *http.Request, target *Service,
 
 // checkSessionMetering annotates a request authenticated by an MPP session
 // bearer credential so the response modifier can reconcile what it was charged
-// against what it turns out to cost.
+// against what it turns out to cost, and reports whether the request may go on
+// to the backend.
 //
-// It deliberately does not admit or refuse the request. The authenticator
-// already did both when it accepted the credential: it verified the preimage
-// and deducted the challenge's per-unit amount from the balance, refusing the
-// request outright if the balance could not cover it. What is left is only the
-// second half of post-hoc reconciliation.
-func (p *Proxy) checkSessionMetering(r *http.Request,
-	target *Service) *http.Request {
+// Admitting the request is not its job. The authenticator already did that
+// when it accepted the credential: it verified the preimage and deducted the
+// challenge's per-unit amount from the balance, refusing the request outright
+// if the balance could not cover it. What is left is the second half of
+// post-hoc reconciliation, and asking a streaming upstream to report its usage
+// so there is something to reconcile. Only a JSON body that cannot be read
+// while asking for the usage stops the request here, and it gets its charge
+// back, since nothing was served.
+func (p *Proxy) checkSessionMetering(w http.ResponseWriter, r *http.Request,
+	target *Service) (*http.Request, bool) {
 
 	sp, ok := target.sessionPricer()
 	if !ok {
-		return r
+		return r, true
 	}
 
 	settler, ok := p.sessionSettler()
 	if !ok {
-		return r
+		return r, true
 	}
 
 	sessionID, chargedSats, ok := settler.BearerSessionID(
 		r.Context(), &r.Header,
 	)
 	if !ok {
-		return r
+		return r, true
+	}
+
+	// A streaming request only reports its usage at the end of the stream
+	// when it asks for it, which OpenAI-compatible clients do not do by
+	// default. Without the usage the request settles at the estimate,
+	// whatever it actually cost, so ask for it here as the L402 metered
+	// path does.
+	if err := requestStreamUsage(r); err != nil {
+		log.Errorf("Error preparing session %s request: %v", sessionID,
+			err)
+
+		// A body usually fails to read because the client went away,
+		// and the request context is canceled by then. The charge goes
+		// back regardless.
+		ctx, cancel := context.WithTimeout(
+			context.WithoutCancel(r.Context()), reportTimeout,
+		)
+		err = settler.SettleSessionRequest(
+			ctx, sessionID, chargedSats, 0,
+		)
+		cancel()
+		if err != nil {
+			log.Errorf("Unable to return the %d sat charge to "+
+				"session %s: %v", chargedSats, sessionID, err)
+		}
+
+		sendDirectResponse(
+			w, r, http.StatusBadRequest,
+			"failure reading request body",
+		)
+
+		return r, false
 	}
 
 	// Serializing the request also buffers and restores its body, so this
@@ -186,7 +222,7 @@ func (p *Proxy) checkSessionMetering(r *http.Request,
 
 	ctx := context.WithValue(r.Context(), sessionMeteringContextKey{}, info)
 
-	return r.WithContext(ctx)
+	return r.WithContext(ctx), true
 }
 
 // attachSessionObserver wraps the response body of a bearer request so its true
