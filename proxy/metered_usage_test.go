@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -713,4 +714,47 @@ func TestMeteredUpgradeIsRefused(t *testing.T) {
 		require.EqualValues(t, 1, h.backendHits.Load())
 		h.requireUntouched(t)
 	})
+}
+
+// reportCountingPricer admits every request and counts its usage reports.
+type reportCountingPricer struct {
+	*fakeMeteredPricer
+
+	reports atomic.Int32
+}
+
+func (c *reportCountingPricer) AuthorizeRequest(_ context.Context,
+	_ *http.Request, _ string, _ string) (*pricer.AuthorizeResult, error) {
+
+	return &pricer.AuthorizeResult{
+		Allowed:          true,
+		ReservedEstimate: 100,
+		SettleEstimate:   100,
+	}, nil
+}
+
+func (c *reportCountingPricer) ReportUsage(_ context.Context,
+	_ *pricer.Usage) error {
+
+	c.reports.Add(1)
+
+	return nil
+}
+
+// TestMeteredUpgradeResponseReleasesOnce checks that a backend switching
+// protocols on a metered request that did not ask for it gets a 502, and the
+// request's reservation is released exactly once. A second release could free
+// another request's reservation of the same size.
+func TestMeteredUpgradeResponseReleasesOnce(t *testing.T) {
+	h := newMeteredHarness(t, upgradingBackend)
+	counting := &reportCountingPricer{
+		fakeMeteredPricer: newFakeMeteredPricer(),
+	}
+	h.service.pricer = counting
+
+	w := h.serve(http.MethodPost, chatBody(`"`+knownModel+`"`))
+	require.Equal(t, http.StatusBadGateway, w.Code)
+	require.NotContains(t, w.Body.String(), upgradePayload)
+	require.EqualValues(t, 1, h.backendHits.Load())
+	require.EqualValues(t, 1, counting.reports.Load())
 }

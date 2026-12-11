@@ -933,8 +933,8 @@ func TestReleaseReservationSkipsUnreservedRequests(t *testing.T) {
 	}
 }
 
-// TestAttachUsageObserverReleasesOnProtocolUpgrade checks that a hijacked
-// upgrade, which bypasses the body copy the observer rides on, still hands
+// TestAttachUsageObserverReleasesOnProtocolUpgrade checks that a switch of
+// protocols, which has no body copy for the observer to ride on, still hands
 // the reservation back.
 func TestAttachUsageObserverReleasesOnProtocolUpgrade(t *testing.T) {
 	t.Parallel()

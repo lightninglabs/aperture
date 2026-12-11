@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lightninglabs/aperture/l402"
@@ -64,6 +65,10 @@ type meteringInfo struct {
 	// settleEstimate is the token count the pricer debits if the response
 	// ends without a usage object, echoed back in the usage report.
 	settleEstimate int64
+
+	// released is set by the first releaseReservation call, so the
+	// reservation is given back at most once.
+	released atomic.Bool
 }
 
 const (
@@ -579,10 +584,11 @@ func attachUsageObserver(res *http.Response) {
 		return
 	}
 
-	// Hijacked protocol upgrades bypass the regular body copy, so there is
-	// no meaningful usage to observe. The reservation still has to come
-	// back, though, so report an empty, incomplete usage rather than
-	// dropping it.
+	// A metered request never asks to upgrade, since the proxy refuses
+	// one that does, so the reverse proxy refuses a switch of protocols
+	// and answers 502. There is no body to observe, but the reservation
+	// has to come back, so report an empty, incomplete usage. The error
+	// handler's release that follows does nothing.
 	if res.StatusCode == http.StatusSwitchingProtocols {
 		releaseReservation(info, res.StatusCode)
 		return
@@ -631,8 +637,17 @@ func bodyIsFramed(res *http.Response) bool {
 // The report carries no body, so the pricer debits nothing and releases the
 // reservation in full, which is the right outcome for a request the backend
 // never served.
+//
+// A request is released at most once. The reverse proxy refuses a switch of
+// protocols the request did not ask for through its error handler, after the
+// response observer has already released it, and a second release could give
+// back another request's reservation of the same size.
 func releaseReservation(info *meteringInfo, httpStatus int) {
 	if info == nil || info.pricer == nil || info.reservedEstimate == 0 {
+		return
+	}
+
+	if info.released.Swap(true) {
 		return
 	}
 
