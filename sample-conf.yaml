@@ -296,9 +296,17 @@ services:
     # rewrite:
     #   prefix: "/path/to/api"
 
-    # If required, a path to the service's TLS certificate to successfully
-    # establish a secure connection.
+    # The certificate of an https service is verified against the system
+    # root certificates. A service whose certificate is not signed by one of
+    # them, such as a self-signed one, needs the path to its certificate
+    # here. The certificate must be valid for the host in the address above.
+    # It is trusted for the backends of all services, not only this one.
     tlscertpath: "path-to-optional-tls-cert/tls.cert"
+
+    # Do not verify the service's TLS certificate. Anyone on the path to the
+    # service can then read and change what is sent to it, including any
+    # configured headers, so use it for local testing only.
+    # tlsskipverify: false
 
     # A comma-delimited list of capabilities that will be granted for tokens of
     # the service at the base tier.
