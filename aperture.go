@@ -617,10 +617,7 @@ func (a *Aperture) Start(errChan chan error, shutdown <-chan struct{}) error {
 			_ = torController.Stop()
 		}()
 
-		a.torHTTPServer = &http.Server{
-			Addr:    fmt.Sprintf("localhost:%d", a.cfg.Tor.ListenPort),
-			Handler: newH2CHandler(handler, a.cfg),
-		}
+		a.torHTTPServer = newTorServer(a.cfg, handler)
 		a.wg.Add(1)
 		go func() {
 			defer a.wg.Done()
@@ -645,6 +642,18 @@ func http2WriteByteTimeout(cfg *Config) time.Duration {
 	}
 
 	return cfg.WriteStallTimeout
+}
+
+// newTorServer returns the server for the Tor listener. It serves the same
+// handler as the main listener, with each request marked as one that arrived
+// over Tor.
+func newTorServer(cfg *Config, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr: fmt.Sprintf("localhost:%d", cfg.Tor.ListenPort),
+		Handler: newH2CHandler(
+			netutil.MarkTorRequests(handler), cfg,
+		),
+	}
 }
 
 // newH2CHandler returns the handler for plaintext connections, which serves

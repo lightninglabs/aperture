@@ -177,3 +177,21 @@ func TestForwardingHeaders(t *testing.T) {
 		"X-Real-IP", "Forwarded", "Via",
 	}, ForwardingHeaders)
 }
+
+// TestOverTor checks that OverTor reports only the requests MarkTorRequests
+// served.
+func TestOverTor(t *testing.T) {
+	t.Parallel()
+
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	require.False(t, OverTor(r))
+
+	var marked bool
+	MarkTorRequests(http.HandlerFunc(
+		func(_ http.ResponseWriter, r *http.Request) {
+			marked = OverTor(r)
+		},
+	)).ServeHTTP(httptest.NewRecorder(), r)
+	require.True(t, marked)
+	require.False(t, OverTor(r))
+}

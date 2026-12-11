@@ -137,6 +137,7 @@ Two layers protect against this:
   Every other request falls through to the static file server (or a 404), so
   the public landing page keeps working. This relies on the reverse proxy
   adding at least one of those headers, which common proxies do by default.
+  Requests on aperture's own Tor listener (`tor.v3`) never count as local.
 - **Dedicated listener.** When `admin.dashboardlisten` is set, the dashboard
   and its `/api/proxy/` path are served only on that address and are not
   mounted on the main listener at all. The address must be a loopback IP
@@ -144,8 +145,9 @@ Two layers protect against this:
   `admin.dashboardallownonloopback` is set, which is dangerous and off by
   default: anyone who can reach that address gets admin access.
 
-If aperture runs behind a reverse proxy, always set `admin.dashboardlisten`
-and reach it through an SSH tunnel:
+If aperture runs behind a reverse proxy, or an onion service set up outside
+aperture, always set `admin.dashboardlisten` and reach it through an SSH
+tunnel:
 
 ```
 ssh -L 8090:127.0.0.1:8090 your-host
