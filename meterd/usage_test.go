@@ -322,15 +322,79 @@ func TestModelFromRequestText(t *testing.T) {
 		want:   "",
 		wantOK: false,
 	}, {
-		// The whole-document path must agree: an untruncated body with
-		// a repeated key resolves last-wins through Unmarshal, which
-		// is the behavior the backend will see.
+		// The whole-document path must agree. Decoders differ on
+		// which repeat they keep, so a complete body with a repeated
+		// key is refused as well.
 		name: "duplicate model keys in a complete body",
 		text: chatRequestTextRaw(
 			`{"model":"cheap-model","model":"real-model"}`,
 		),
-		want:   "real-model",
+		want:   "",
+		wantOK: false,
+	}, {
+		// Go's encoding/json would read "Model" as the model, and a
+		// backend that matches keys exactly reads "model". Refuse.
+		name: "case variant of the model key",
+		text: chatRequestTextRaw(
+			`{"model":"expensive","Model":"cheap"}`,
+		),
+		want:   "",
+		wantOK: false,
+	}, {
+		name:   "case variant alone",
+		text:   chatRequestTextRaw(`{"MODEL":"cheap"}`),
+		want:   "",
+		wantOK: false,
+	}, {
+		// Two keys that only fold together under Unicode rules: the
+		// Kelvin sign folds to k.
+		name: "unicode case variant of another key",
+		text: chatRequestTextRaw(
+			"{\"model\":\"m\",\"top_k\":1,\"top_\u212a\":2}",
+		),
+		want:   "",
+		wantOK: false,
+	}, {
+		name: "escaped repeat of the model key",
+		text: chatRequestTextRaw(
+			`{"model":"cheap","m\u006fdel":"expensive"}`,
+		),
+		want:   "",
+		wantOK: false,
+	}, {
+		name:   "non-string model",
+		text:   chatRequestTextRaw(`{"model":["cheap"]}`),
+		want:   "",
+		wantOK: false,
+	}, {
+		name:   "null model names none",
+		text:   chatRequestTextRaw(`{"model":null}`),
+		want:   "",
 		wantOK: true,
+	}, {
+		// A syntax error is not a cut: Python reads NaN, so the key
+		// after it could be a repeat that Go never sees.
+		name: "syntax error after the model",
+		text: "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n" +
+			"Content-Length: 999999\r\n\r\n" +
+			`{"model":"cheap","x":NaN,"model":"expensive",` +
+			`"messages":[{"role":"user","content":"aaaaaaaa`,
+		want:   "",
+		wantOK: false,
+	}, {
+		name:   "data after the object",
+		text:   chatRequestTextRaw(`{"model":"cheap"}{"model":"x"}`),
+		want:   "",
+		wantOK: false,
+	}, {
+		// The model ends exactly where the prefix was cut, so it may
+		// have been cut short.
+		name: "model value at the cut",
+		text: "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n" +
+			"Content-Length: 999999\r\n\r\n" +
+			`{"model":"gpt-4"`,
+		want:   "",
+		wantOK: false,
 	}, {
 		name:   "garbage",
 		text:   "complete nonsense",
@@ -350,6 +414,83 @@ func TestModelFromRequestText(t *testing.T) {
 			model, ok := modelFromRequestText(tc.text)
 			require.Equal(t, tc.want, model)
 			require.Equal(t, tc.wantOK, ok)
+		})
+	}
+}
+
+// TestCompletionFromRequestText checks that max_tokens, max_completion_tokens
+// and n are read by exact key, and that a body that names them any other way
+// is refused rather than read as unset.
+func TestCompletionFromRequestText(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name      string
+		body      string
+		maxTokens int64
+		n         int64
+		wantErr   bool
+	}{{
+		name:      "exact keys",
+		body:      `{"model":"m","max_tokens":100,"n":2}`,
+		maxTokens: 100,
+		n:         2,
+	}, {
+		name:      "larger of the two limits",
+		body:      `{"max_tokens":100,"max_completion_tokens":300}`,
+		maxTokens: 300,
+	}, {
+		name: "null limits are unset",
+		body: `{"max_tokens":null,"n":null}`,
+	}, {
+		name:    "case variant of max_tokens",
+		body:    `{"model":"m","Max_Tokens":1}`,
+		wantErr: true,
+	}, {
+		name:    "case variant of n beside the exact key",
+		body:    `{"model":"m","max_tokens":1,"N":1,"n":8}`,
+		wantErr: true,
+	}, {
+		name:    "case variant of max_completion_tokens",
+		body:    `{"MAX_COMPLETION_TOKENS":1}`,
+		wantErr: true,
+	}, {
+		name:    "fractional n",
+		body:    `{"max_tokens":1,"n":8.0}`,
+		wantErr: true,
+	}, {
+		name:    "exponent max_tokens",
+		body:    `{"max_tokens":1e5}`,
+		wantErr: true,
+	}, {
+		name:    "string max_tokens",
+		body:    `{"max_tokens":"100000"}`,
+		wantErr: true,
+	}, {
+		name:    "max_tokens out of range",
+		body:    `{"max_tokens":99999999999999999999}`,
+		wantErr: true,
+	}}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			text := chatRequestTextRaw(tc.body)
+			_, err := requestFieldsFromText(text)
+			if tc.wantErr {
+				require.ErrorIs(t, err, errMalformedBody)
+
+				_, ok := modelFromRequestText(text)
+				require.False(t, ok)
+
+				return
+			}
+			require.NoError(t, err)
+
+			maxTokens, n := completionFromRequestText(text)
+			require.Equal(t, tc.maxTokens, maxTokens)
+			require.Equal(t, tc.n, n)
 		})
 	}
 }
