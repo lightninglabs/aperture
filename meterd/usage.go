@@ -4,9 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
+	"unicode"
 )
 
 // usageCounts holds the token counts extracted from a response's usage
@@ -340,117 +344,245 @@ func matchJSONObject(data []byte) ([]byte, bool) {
 	return nil, false
 }
 
+// errMalformedBody marks a request body meterd will not price, because it is
+// not a JSON object or because it can be read more than one way.
+var errMalformedBody = errors.New("malformed request body")
+
+// The top-level request body fields meterd prices by.
+const (
+	fieldModel               = "model"
+	fieldMaxTokens           = "max_tokens"
+	fieldMaxCompletionTokens = "max_completion_tokens"
+	fieldN                   = "n"
+)
+
+// pricedFieldNames maps the case folded form of each priced field to its exact
+// name.
+var pricedFieldNames = map[string]string{
+	foldKey(fieldModel):               fieldModel,
+	foldKey(fieldMaxTokens):           fieldMaxTokens,
+	foldKey(fieldMaxCompletionTokens): fieldMaxCompletionTokens,
+	foldKey(fieldN):                   fieldN,
+}
+
+// requestFields are the top-level fields meterd reads from a request body.
+type requestFields struct {
+	// model is the requested model, and hasModel whether the body has a
+	// model key. A null model asks for the default, like an empty one.
+	model    string
+	hasModel bool
+
+	// maxTokens, maxCompletionTokens and n are zero when absent or null.
+	maxTokens           int64
+	maxCompletionTokens int64
+	n                   int64
+
+	// complete is whether the whole object was read. Aperture sends only
+	// a prefix of a large body, so a body that ends early is read as far
+	// as it goes.
+	complete bool
+}
+
+// parseRequestFields reads the priced fields of a JSON request body by exact
+// key, the way the backend reads them.
+//
+// Go's encoding/json matches keys without regard to case and keeps the last
+// match, so {"model":"a","Model":"b"} reads as "b" there and as "a" in Python
+// and most other backends. Rather than guess which one the backend serves, a
+// body with two top-level keys that are equal when case is ignored, or with a
+// case variant of a priced field, is refused. So is a priced field of the
+// wrong type, and any body that is not valid JSON up to where it ends.
+func parseRequestFields(body []byte) (requestFields, error) {
+	var fields requestFields
+
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+
+	tok, err := dec.Token()
+	if err != nil {
+		return fields, bodyReadError(err)
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return fields, fmt.Errorf("%w: not a JSON object",
+			errMalformedBody)
+	}
+
+	seen := make(map[string]struct{})
+	for {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return fields, bodyReadError(err)
+		}
+
+		if delim, ok := keyTok.(json.Delim); ok && delim == '}' {
+			// Nothing but whitespace may follow the object.
+			if _, err := dec.Token(); err != io.EOF {
+				return fields, fmt.Errorf("%w: data after the "+
+					"JSON object", errMalformedBody)
+			}
+
+			fields.complete = true
+
+			return fields, nil
+		}
+
+		key, ok := keyTok.(string)
+		if !ok {
+			return fields, fmt.Errorf("%w: unexpected token %v",
+				errMalformedBody, keyTok)
+		}
+
+		folded := foldKey(key)
+		if _, dup := seen[folded]; dup {
+			return fields, fmt.Errorf("%w: key %q repeats an "+
+				"earlier key", errMalformedBody, key)
+		}
+		seen[folded] = struct{}{}
+
+		name, priced := pricedFieldNames[folded]
+		if !priced {
+			if err := skipJSONValue(dec); err != nil {
+				return fields, bodyReadError(err)
+			}
+
+			continue
+		}
+		if key != name {
+			return fields, fmt.Errorf("%w: key %q is not %q",
+				errMalformedBody, key, name)
+		}
+
+		valTok, err := dec.Token()
+		if err != nil {
+			return fields, bodyReadError(err)
+		}
+
+		// A value that runs to the end of a cut body may itself be
+		// cut, a number most of all, so it is not read. A whole body
+		// always has the closing brace after it.
+		if dec.InputOffset() >= int64(len(body)) {
+			return fields, nil
+		}
+
+		if err := fields.set(name, valTok); err != nil {
+			return fields, err
+		}
+	}
+}
+
+// bodyReadError maps a decoder error to the parse result. Running out of
+// input is how a body cut by aperture's cap ends, so the fields read so far
+// stand. Anything else is a syntax error.
+func bodyReadError(err error) error {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil
+	}
+
+	return fmt.Errorf("%w: %v", errMalformedBody, err)
+}
+
+// set records the value of a priced field. The model must be a string and the
+// counts integers; null leaves a field unset.
+func (f *requestFields) set(name string, tok json.Token) error {
+	if tok == nil {
+		if name == fieldModel {
+			f.hasModel = true
+		}
+
+		return nil
+	}
+
+	if name == fieldModel {
+		model, ok := tok.(string)
+		if !ok {
+			return fmt.Errorf("%w: model is not a string",
+				errMalformedBody)
+		}
+		f.model, f.hasModel = model, true
+
+		return nil
+	}
+
+	number, ok := tok.(json.Number)
+	if !ok {
+		return fmt.Errorf("%w: %s is not a number", errMalformedBody,
+			name)
+	}
+	value, err := strconv.ParseInt(number.String(), 10, 64)
+	if err != nil {
+		return fmt.Errorf("%w: %s is not an integer", errMalformedBody,
+			name)
+	}
+
+	switch name {
+	case fieldMaxTokens:
+		f.maxTokens = value
+	case fieldMaxCompletionTokens:
+		f.maxCompletionTokens = value
+	case fieldN:
+		f.n = value
+	}
+
+	return nil
+}
+
+// foldKey returns a form of key that is equal for any two keys equal under
+// Unicode case folding, by mapping each rune to the smallest rune of its
+// folding orbit.
+func foldKey(key string) string {
+	var b strings.Builder
+	b.Grow(len(key))
+	for _, r := range key {
+		least := r
+		for f := unicode.SimpleFold(r); f != r; {
+			least = min(least, f)
+			f = unicode.SimpleFold(f)
+		}
+		b.WriteRune(least)
+	}
+
+	return b.String()
+}
+
+// requestFieldsFromText parses the priced fields of the JSON body of a
+// serialized HTTP request, as produced by httputil.DumpRequest. A request
+// without a body is a complete body that names nothing.
+func requestFieldsFromText(text string) (requestFields, error) {
+	body := requestBody(text)
+	if len(body) == 0 {
+		return requestFields{complete: true}, nil
+	}
+
+	return parseRequestFields(body)
+}
+
 // modelFromRequestText extracts the model identifier from the JSON body of a
 // serialized HTTP request, as produced by httputil.DumpRequest.
 //
 // The second return reports whether the answer can be trusted. Aperture caps
 // how much of the body it serializes into the pricer RPCs, and a long-context
-// prompt runs well past that cap, so a body that fails to parse is usually one
-// that was cut mid-document rather than one that named no model. Those two
-// cases must not be conflated: "no model named" resolves to the default model,
-// so treating a truncated body that way would quote an expensive model at the
-// default's rate and skip the bundle-model mismatch guard entirely. Callers
-// fail closed when this returns false.
+// prompt runs well past that cap, so a body cut before it names a model must
+// not be mistaken for one that named no model: "no model named" resolves to
+// the default model, so treating a truncated body that way would quote an
+// expensive model at the default's rate and skip the bundle-model mismatch
+// guard entirely. A body parseRequestFields refuses is not trusted either.
+// Callers fail closed when this returns false.
+//
+// A key repeated past the serialization cap cannot be seen here. Only
+// aperture, which has the whole body, can refuse such a body.
 func modelFromRequestText(text string) (string, bool) {
-	body := requestBody(text)
-	if len(body) == 0 {
-		// No body is a determinate "this request named no model".
-		return "", true
-	}
-
-	// A body that survived the cap intact parses whole.
-	var payload struct {
-		Model string `json:"model"`
-	}
-	if err := json.Unmarshal(body, &payload); err == nil {
-		return payload.Model, true
-	}
-
-	// Otherwise scan the prefix we did get. OpenAI-compatible clients put
-	// "model" ahead of the messages array, so it is nearly always inside
-	// the cap even when the array is not.
-	return modelFromJSONPrefix(body)
-}
-
-// modelFromJSONPrefix reads the top-level "model" key out of a possibly
-// truncated JSON object, returning false when the key cannot be reached or
-// when the prefix is ambiguous about which model was asked for.
-//
-// The scan does not stop at the first "model" key. Go, Python and JavaScript
-// all resolve a repeated JSON key to the last occurrence, so the backend will
-// serve the last one, and stopping early would let a body like
-// {"model":"cheap","model":"expensive","messages":[...]} authorize against a
-// cheap bundle and then be served as the expensive model. A repeat is not
-// something any real client emits, so rather than guess we treat it as
-// indeterminate and let the caller fail closed.
-//
-// One residual case cannot be closed here: a duplicate that sits behind the
-// serialization cap is invisible to anything reading only a prefix. Aperture
-// holds the whole body, so pinning the model upstream is the durable fix; it
-// is out of scope for this change.
-func modelFromJSONPrefix(body []byte) (string, bool) {
-	dec := json.NewDecoder(bytes.NewReader(body))
-
-	tok, err := dec.Token()
+	fields, err := requestFieldsFromText(text)
 	if err != nil {
+		log.Debugf("Unable to read the request model: %v", err)
+
 		return "", false
 	}
-	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+
+	if !fields.hasModel && !fields.complete {
 		return "", false
 	}
 
-	var (
-		model string
-		found bool
-	)
-
-	for {
-		keyTok, err := dec.Token()
-		if err != nil {
-			// Truncated. A model read before the cut is the best
-			// answer available; without one there is nothing to
-			// report.
-			return model, found
-		}
-
-		// A closing brace means the object was complete and simply
-		// carried no model, which json.Unmarshal would already have
-		// told us; treat it as indeterminate rather than as a default.
-		if delim, ok := keyTok.(json.Delim); ok && delim == '}' {
-			return model, found
-		}
-
-		key, ok := keyTok.(string)
-		if !ok {
-			return "", false
-		}
-
-		if key == "model" {
-			// A second model key in the same object is ambiguous
-			// by construction; refuse to pick one.
-			if found {
-				return "", false
-			}
-
-			valTok, err := dec.Token()
-			if err != nil {
-				return "", false
-			}
-			model, ok = valTok.(string)
-			if !ok {
-				return "", false
-			}
-			found = true
-
-			// Keep scanning: a duplicate later in the prefix still
-			// has to be caught.
-			continue
-		}
-
-		if err := skipJSONValue(dec); err != nil {
-			return model, found
-		}
-	}
+	return fields.model, true
 }
 
 // skipJSONValue consumes the next value from the decoder, descending through
@@ -496,38 +628,15 @@ func maxTokensFromRequestText(text string) int64 {
 }
 
 // completionFromRequestText returns a request's max_tokens hint and its n, in
-// one parse. Either is zero when absent or unparseable.
+// one parse. Either is zero when absent. A body parseRequestFields refuses
+// yields zeros; callers refuse it through modelFromRequestText first.
 func completionFromRequestText(text string) (int64, int64) {
-	body := requestBody(text)
-	if len(body) == 0 {
+	fields, err := requestFieldsFromText(text)
+	if err != nil {
 		return 0, 0
 	}
 
-	var payload struct {
-		MaxTokens           *int64 `json:"max_tokens"`
-		MaxCompletionTokens *int64 `json:"max_completion_tokens"`
-		N                   *int64 `json:"n"`
-	}
-	if err := json.Unmarshal(body, &payload); err != nil {
-		return 0, 0
-	}
-
-	var choices int64
-	if payload.N != nil {
-		choices = *payload.N
-	}
-
-	var maxTokens int64
-	if payload.MaxTokens != nil && *payload.MaxTokens > maxTokens {
-		maxTokens = *payload.MaxTokens
-	}
-	if payload.MaxCompletionTokens != nil &&
-		*payload.MaxCompletionTokens > maxTokens {
-
-		maxTokens = *payload.MaxCompletionTokens
-	}
-
-	return maxTokens, choices
+	return max(fields.maxTokens, fields.maxCompletionTokens, 0), fields.n
 }
 
 // requestBodySize returns a request's full body size and whether it is known.

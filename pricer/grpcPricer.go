@@ -14,12 +14,12 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-// maxPricerBodyBytes is the maximum number of leading request body bytes
+// MaxPricerBodyBytes is the maximum number of leading request body bytes
 // serialized into the pricer RPCs. The pricer only needs the JSON head with
 // the model field, so the body is capped rather than dumped in full. This
 // keeps a large request off the pricer's hot path and clear of the gRPC
 // message size limit, while the full body still reaches the backend.
-const maxPricerBodyBytes = 64 * 1024
+const MaxPricerBodyBytes = 64 * 1024
 
 // Config holds all the config values required to initialise the GRPCPricer.
 type Config struct {
@@ -154,7 +154,7 @@ func dumpRequest(r *http.Request) (string, error) {
 
 	// Read a bounded prefix of the body for the pricer and restore the
 	// request body for the backend.
-	prefix, err := readBodyPrefix(r, maxPricerBodyBytes)
+	prefix, err := readBodyPrefix(r, MaxPricerBodyBytes)
 	if err != nil {
 		return "", err
 	}
@@ -263,6 +263,7 @@ func (c GRPCPricer) AuthorizeRequest(ctx context.Context, r *http.Request,
 		ReservedEstimate: resp.ReservedEstimate,
 		RetryLater:       resp.RetryLater,
 		SettleEstimate:   resp.SettleEstimate,
+		CompletionLimit:  resp.CompletionLimit,
 	}, nil
 }
 

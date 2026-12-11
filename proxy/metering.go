@@ -335,10 +335,34 @@ func (p *Proxy) checkMeteredAccess(w http.ResponseWriter, r *http.Request,
 		return r, false
 	}
 
-	// Ask the upstream to end a stream with its usage, so the pricer can
-	// debit what was served rather than an estimate. This runs before
+	// Refuse a body the backend could read differently from the pricer,
+	// and ask the upstream to end a stream with its usage, so the pricer
+	// can debit what was served rather than an estimate. This runs before
 	// authorization so the pricer sizes the body the backend receives.
-	if err := requestStreamUsage(r); err != nil {
+	body, err := prepareMeteredBody(r)
+	switch {
+	case errors.Is(err, errAmbiguousBody):
+		log.Debugf("Refusing metered request for token %s: %v",
+			tokenID, err)
+		addCorsHeaders(w.Header())
+		sendDirectResponse(
+			w, r, http.StatusBadRequest, ambiguousBodyMessage,
+		)
+
+		return r, false
+
+	case errors.Is(err, errBodyTooLarge):
+		log.Debugf("Refusing metered request for token %s: %v",
+			tokenID, err)
+		addCorsHeaders(w.Header())
+		sendDirectResponse(
+			w, r, http.StatusRequestEntityTooLarge,
+			bodyTooLargeMessage,
+		)
+
+		return r, false
+
+	case err != nil:
 		log.Errorf("Error preparing metered request for token %s: %v",
 			tokenID, err)
 		sendDirectResponse(
@@ -401,6 +425,17 @@ func (p *Proxy) checkMeteredAccess(w http.ResponseWriter, r *http.Request,
 		p.handlePaymentRequired(w, r, target, resourceName, price)
 
 		return r, false
+	}
+
+	// Hold the backend to the completion length the reservation covers.
+	if body != nil && result.CompletionLimit > 0 {
+		data, limited := withCompletionLimit(
+			body.data, r.URL.Path, result.CompletionLimit,
+		)
+		if limited {
+			body.data = data
+			body.install(r, true)
+		}
 	}
 
 	// Strip the client's Accept-Encoding so the upstream response is

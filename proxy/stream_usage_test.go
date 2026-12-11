@@ -123,7 +123,7 @@ func TestRequestStreamUsage(t *testing.T) {
 		t.Parallel()
 
 		r := newRequest(stream, "application/json; charset=utf-8")
-		require.NoError(t, requestStreamUsage(r))
+		prepareBody(t, r)
 
 		got, err := io.ReadAll(r.Body)
 		require.NoError(t, err)
@@ -142,7 +142,7 @@ func TestRequestStreamUsage(t *testing.T) {
 		r.Header.Del("Content-Length")
 		r.ContentLength = -1
 		r.TransferEncoding = []string{"chunked"}
-		require.NoError(t, requestStreamUsage(r))
+		prepareBody(t, r)
 
 		require.EqualValues(t, len(rewritten), r.ContentLength)
 		require.Nil(t, r.TransferEncoding)
@@ -158,7 +158,7 @@ func TestRequestStreamUsage(t *testing.T) {
 		r.Header.Del("Content-Length")
 		r.ContentLength = -1
 		r.TransferEncoding = []string{"chunked"}
-		require.NoError(t, requestStreamUsage(r))
+		prepareBody(t, r)
 
 		got, err := io.ReadAll(r.Body)
 		require.NoError(t, err)
@@ -191,30 +191,11 @@ func TestRequestStreamUsage(t *testing.T) {
 		},
 		body: stream,
 	}, {
-		name: "content encoded",
-		req: func() *http.Request {
-			r := newRequest(stream, "application/json")
-			r.Header.Set("Content-Encoding", "gzip")
-
-			return r
-		},
-		body: stream,
-	}, {
 		name: "not a stream",
 		req: func() *http.Request {
 			return newRequest(`{"model":"m"}`, "application/json")
 		},
 		body: `{"model":"m"}`,
-	}, {
-		name: "body past the cap",
-		req: func() *http.Request {
-			r := newRequest(largeStreamBody(), "application/json")
-			r.ContentLength = -1
-			r.Header.Del("Content-Length")
-
-			return r
-		},
-		body: largeStreamBody(),
 	}}
 
 	for _, tc := range untouched {
@@ -224,7 +205,7 @@ func TestRequestStreamUsage(t *testing.T) {
 			r := tc.req()
 			length := r.ContentLength
 			header := r.Header.Get("Content-Length")
-			require.NoError(t, requestStreamUsage(r))
+			prepareBody(t, r)
 
 			got, err := io.ReadAll(r.Body)
 			require.NoError(t, err)
@@ -235,13 +216,21 @@ func TestRequestStreamUsage(t *testing.T) {
 	}
 }
 
-// largeStreamBody returns a stream request body one byte past the rewrite cap.
-func largeStreamBody() string {
-	head := `{"stream":true,"model":"m","pad":"`
-	tail := `"}`
-	pad := maxStreamUsageBodyBytes + 1 - len(head) - len(tail)
+// prepareBody runs prepareMeteredBody on a request it must accept.
+func prepareBody(t *testing.T, r *http.Request) {
+	t.Helper()
 
-	return head + strings.Repeat("a", pad) + tail
+	_, err := prepareMeteredBody(r)
+	require.NoError(t, err)
+}
+
+// paddedBody returns a JSON request body of the given size. Its padding is
+// whitespace between two fields, which no tokenizer counts.
+func paddedBody(size int) string {
+	head := `{"model":"cheap",`
+	tail := `"messages":[]}`
+
+	return head + strings.Repeat(" ", size-len(head)-len(tail)) + tail
 }
 
 // serializingPricer is a metered pricer that records the request text the
