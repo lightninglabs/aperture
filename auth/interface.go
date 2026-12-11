@@ -262,6 +262,27 @@ type SessionSettler interface {
 		chargedSats, actualSats int64) error
 }
 
+// SessionRequestTracker is implemented by a SessionSettler whose close waits
+// for the requests charged against the session to settle first.
+type SessionRequestTracker interface {
+	// SessionStopped returns a channel that is closed when a close of the
+	// session starts. A request charged against the session should end
+	// then, so the close does not wait for it longer than it must. It
+	// returns nil if no request of the session is in flight.
+	SessionStopped(sessionID string) <-chan struct{}
+
+	// BearerSessionRequest returns the session that a bearer credential
+	// in the header, which the authenticator accepted, was counted
+	// against. Unlike BearerSessionID it reads no state, so it cannot
+	// fail for a credential the authenticator accepted.
+	BearerSessionRequest(header *http.Header) (sessionID string, ok bool)
+
+	// EndSessionRequest reports that a request the authenticator charged
+	// against the session is done: its cost is settled or its charge was
+	// returned. Call it exactly once for every charged request.
+	EndSessionRequest(sessionID string)
+}
+
 // Session represents an MPP prepaid session. The session is identified by the
 // payment hash of the deposit invoice.
 type Session struct {
