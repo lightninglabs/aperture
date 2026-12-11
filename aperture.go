@@ -507,6 +507,13 @@ func (a *Aperture) Start(errChan chan error, shutdown <-chan struct{}) error {
 		}
 	}
 
+	// A backend may write its TLS certificate only once it is up, so wait
+	// for it rather than fail.
+	err = proxy.WaitForBackendCerts(initialServices, shutdown)
+	if err != nil {
+		return err
+	}
+
 	// Create the proxy and connect it to lnd.
 	mintTxnStore := asMintTransactionStore(txnStore)
 	// Convert the concrete transaction store to the TransactionRecorder

@@ -297,7 +297,8 @@ services:
     #   prefix: "/path/to/api"
 
     # If required, a path to the service's TLS certificate to successfully
-    # establish a secure connection.
+    # establish a secure connection. If the file does not exist yet at
+    # startup, aperture waits for the service to write it.
     tlscertpath: "path-to-optional-tls-cert/tls.cert"
 
     # A comma-delimited list of capabilities that will be granted for tokens of
