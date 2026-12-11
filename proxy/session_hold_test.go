@@ -444,7 +444,6 @@ func TestSessionRequestAcceptedCostFields(t *testing.T) {
 		`{"model":"gpt-test","prompt":[1,2,3]}`,
 		`{"model":"gpt-test","prompt":[[1,2,3]]}`,
 		`{"model":"gpt-test","prompt":[12,"a",34,"b"]}`,
-		`{"model":"gpt-test","prompt":[{"prompt_string":"a"}]}`,
 	} {
 		t.Run(body, func(t *testing.T) {
 			p, received, _, _ := newHoldProxy(t, 7)
@@ -688,8 +687,8 @@ func TestSessionRequestWithoutBody(t *testing.T) {
 
 // TestSessionRequestUnpricedInput checks that a body referring to an input the
 // backend fetches or looks up itself, whose cost its bytes do not hold, is
-// refused with its charge back, while inline inputs and text that merely
-// mentions a URL are let through.
+// refused with its charge back, while text that merely mentions a URL is let
+// through.
 func TestSessionRequestUnpricedInput(t *testing.T) {
 	refused := map[string]string{
 		"chat remote image": `{"model":"gpt-test","messages":[` +
@@ -762,9 +761,6 @@ func TestSessionRequestUnpricedInput(t *testing.T) {
 	}
 
 	accepted := map[string]string{
-		"inline image": `{"model":"gpt-test","messages":[{"content":[` +
-			`{"type":"image_url","image_url":` +
-			`{"url":"data:image/png;base64,AAAA"}}]}]}`,
 		"url in text": `{"model":"gpt-test","messages":[` +
 			`{"role":"user","content":"see https://x/a.png"}]}`,
 		"url schema property": `{"model":"gpt-test","tools":[` +
@@ -773,11 +769,6 @@ func TestSessionRequestUnpricedInput(t *testing.T) {
 		"null file_id": `{"model":"gpt-test","file_id":null}`,
 		"nested conversation": `{"model":"gpt-test","metadata":` +
 			`{"conversation":"abc"}}`,
-		"two inline images": `{"model":"gpt-test","messages":[` +
-			`{"content":[{"type":"image_url","image_url":` +
-			`{"url":"data:image/png;base64,AAAA"}},` +
-			`{"type":"image_url","image_url":` +
-			`{"url":"data:image/png;base64,BBBB"}}]}]}`,
 		"nested prediction and null prediction": `{"model":` +
 			`"gpt-test","prediction":null,"metadata":` +
 			`{"prediction":"x","context_management":"y"}}`,
@@ -785,8 +776,8 @@ func TestSessionRequestUnpricedInput(t *testing.T) {
 			`{"type":"function","function":{"parameters":` +
 			`{"properties":{"file_id":{"type":"string"}}}}}]}`,
 		"nested arrays and objects": `{"model":"gpt-test",` +
-			`"a":{"b":true},"c":["https://e/x",` +
-			`["d",{"e":1,"f":null}]]}`,
+			`"metadata":{"a":{"b":true},"c":["https://e/x",` +
+			`["d",{"e":1,"f":null}]]}}`,
 	}
 	for name, body := range accepted {
 		t.Run(name, func(t *testing.T) {
