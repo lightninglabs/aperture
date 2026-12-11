@@ -99,13 +99,15 @@ type Config struct {
 
 	// DefaultModel is the model used to price requests whose model is
 	// missing or not present in the models map. When empty, such requests
-	// cannot be priced.
+	// cannot be priced. A request against a bundle must name its model
+	// whatever this is set to.
 	DefaultModel string `yaml:"defaultmodel" long:"defaultmodel" description:"Model to price requests with an unknown or missing model as"`
 
 	// EstimatedTokens is the per-request token estimate reserved on
-	// authorization when the request carries no max_tokens hint. It bounds
-	// concurrent overdraw on a near-empty bundle.
-	EstimatedTokens int64 `yaml:"estimatedtokens" long:"estimatedtokens" description:"Per-request token estimate reserved on authorization to bound concurrent overdraw"`
+	// authorization when the request names no completion limit. It bounds
+	// concurrent overdraw on a near-empty bundle, and it is the completion
+	// limit such a request is forwarded with. Zero turns both off.
+	EstimatedTokens int64 `yaml:"estimatedtokens" long:"estimatedtokens" description:"Per-request token estimate reserved on authorization to bound concurrent overdraw, and the completion limit of a request that names none. 0 turns both off"`
 
 	// PromptBytesPerToken is the body bytes counted as one prompt token.
 	// Raising it trades overdraw protection for concurrency. Zero uses the

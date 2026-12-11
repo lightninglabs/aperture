@@ -23,10 +23,11 @@ type Store interface {
 	Get(tokenID string) (Bundle, bool)
 
 	// Debit subtracts the actual tokens consumed from the token's
-	// balance, clamping at zero, and releases the reservation of the
-	// given estimate taken at authorization time, or nothing if none
-	// matches. It returns a copy of the bundle after the debit and whether
-	// the token is known.
+	// balance, and releases the reservation of the given estimate taken
+	// at authorization time, or nothing if none matches. A debit larger
+	// than the balance leaves it negative, so an overrun is kept on
+	// record and AdmitReservation admits nothing more. It returns a copy
+	// of the bundle after the debit and whether the token is known.
 	Debit(tokenID string, tokens, releaseEstimate int64) (Bundle, bool,
 		error)
 
@@ -69,8 +70,8 @@ type Authorization struct {
 // covers it, or when nothing else is in flight and any balance is left, so a
 // remainder is not stranded. Stores apply it under their own lock.
 //
-// The estimate only bounds a request's cost when it has a max_tokens the
-// price server could read.
+// The estimate only bounds a request's cost when the backend honours the
+// completion limit the request is forwarded with.
 func AdmitReservation(remaining, reserved, estimate int64) bool {
 	if remaining <= 0 {
 		return false

@@ -244,6 +244,21 @@ Changes that need attention when upgrading from an earlier version:
 * `postgres.requireSSL`, from the old sample config, was never read, so
   aperture connected to postgres without SSL. Startup now fails on it; use
   `postgres.requiressl`, which requires SSL when set to `true`.
+* On a metered service, meterd now refuses a request against a bundle that
+  names no model with a 400, `the request names no model`, also when
+  `defaultmodel` is set. Clients must send `model` in the JSON body. Serve
+  endpoints that take no model, such as `GET /v1/models`, from
+  `authwhitelistpaths`. MPP session requests still use `defaultmodel`.
+* On a metered service, meterd now settles a successful response with a body
+  at the request's settle estimate when it finds no usage object at the top
+  level of the response, unless a complete JSON body has a top-level `error`.
+  Set the service's `pathregexp` to only the endpoints the price server prices
+  and the ones on `authwhitelistpaths`, and move endpoints that serve no
+  tokens to `authwhitelistpaths`, where they are not metered.
+* A metered service now refuses a request that asks to upgrade the
+  connection, such as a WebSocket handshake, with a 400, unless its path is on
+  `authwhitelistpaths`. Serve such endpoints from a service that is not
+  metered.
 
 ## Admin API
 

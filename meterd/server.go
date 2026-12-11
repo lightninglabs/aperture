@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/http"
 	"sync"
 	"time"
 
@@ -357,8 +356,9 @@ func (s *Server) ChallengeMinted(_ context.Context,
 // without a round trip through GetPrice. A request whose model does not match
 // the bundle's booked model is also denied, so a cheap-model bundle cannot be
 // spent on an expensive model. Business logic denials are never errors. The
-// one client error is a request whose model cannot be read (InvalidArgument);
-// any other error is an internal failure.
+// client errors (InvalidArgument) are a request whose model cannot be read and
+// one against a bundle that names no model; any other error is an internal
+// failure.
 func (s *Server) AuthorizeRequest(_ context.Context,
 	req *pricesrpc.AuthorizeRequestRequest) (
 	*pricesrpc.AuthorizeRequestResponse, error) {
@@ -387,28 +387,33 @@ func (s *Server) AuthorizeRequest(_ context.Context,
 				"unable to determine the request model")
 		}
 
-		if requested != "" {
-			resolved, _, err := s.rates.ResolveModel(requested)
-			switch {
-			case err != nil:
-				return s.denyAuthorization(
-					req.TokenId, requested,
-					fmt.Sprintf("unknown request model "+
-						"%q", requested),
-				), nil
+		// A request that names no model is served whatever model the
+		// backend picks, which need not be the bundle's or the default
+		// model, so it is refused rather than matched.
+		if requested == "" {
+			return nil, status.Error(codes.InvalidArgument,
+				"the request names no model")
+		}
 
-			case resolved != booked.Model:
-				// Quote a bundle for the model the client
-				// actually asked for, so the fresh challenge
-				// lets them buy what they want rather than
-				// re-buying the cheap bundle.
-				return s.denyAuthorization(
-					req.TokenId, resolved,
-					fmt.Sprintf("request model %q does "+
-						"not match bundle model %q",
-						resolved, booked.Model),
-				), nil
-			}
+		resolved, _, err := s.rates.ResolveModel(requested)
+		switch {
+		case err != nil:
+			return s.denyAuthorization(
+				req.TokenId, requested,
+				fmt.Sprintf("unknown request model %q",
+					requested),
+			), nil
+
+		case resolved != booked.Model:
+			// Quote a bundle for the model the client actually
+			// asked for, so the fresh challenge lets them buy what
+			// they want rather than re-buying the cheap bundle.
+			return s.denyAuthorization(
+				req.TokenId, resolved,
+				fmt.Sprintf("request model %q does not match "+
+					"bundle model %q", resolved,
+					booked.Model),
+			), nil
 		}
 
 		ceiling = s.rates.BundleTokens(booked.Model)
@@ -417,7 +422,9 @@ func (s *Server) AuthorizeRequest(_ context.Context,
 	// The reservation covers the prompt as well as the completion. The
 	// settle estimate is the realistic cost a response without usage is
 	// debited, kept apart from the generous bound used for admission.
-	estimate, settle := s.reservationEstimate(req.HttpRequestText, ceiling)
+	estimate, settle, limit := s.reservationEstimate(
+		req.HttpRequestText, ceiling,
+	)
 
 	auth, found, err := s.store.Authorize(req.TokenId, estimate)
 	if err != nil {
@@ -432,13 +439,16 @@ func (s *Server) AuthorizeRequest(_ context.Context,
 
 		s.recordPayment(req.TokenId, req.HttpRequestText)
 
-		// The reserved and settle estimates ride back to aperture,
+		// The reserved and settle estimates go back to aperture,
 		// which echoes them in the matching usage report so the exact
 		// reservation is released rather than an approximate default.
+		// The completion limit lets aperture hold the backend to what
+		// was reserved.
 		return &pricesrpc.AuthorizeRequestResponse{
 			Allowed:          true,
 			ReservedEstimate: estimate,
 			SettleEstimate:   settle,
+			CompletionLimit:  limit,
 		}, nil
 	}
 
@@ -516,8 +526,9 @@ func (s *Server) completionEstimate(maxTokens int64) int64 {
 	return s.cfg.EstimatedTokens
 }
 
-// reservationEstimate returns the tokens to reserve for a request and the
-// tokens to settle at if its response carries no usage object.
+// reservationEstimate returns the tokens to reserve for a request, the tokens
+// to settle at if its response has no usage object, and the completion tokens
+// per choice the reservation covers.
 //
 // The reservation is the body size as a prompt bound (the whole ceiling if the
 // size is unknown) plus the completion estimate times n, clamped to [1,
@@ -526,8 +537,14 @@ func (s *Server) completionEstimate(maxTokens int64) int64 {
 // clamped to [1, reservation], so a stream the client walks away from is
 // debited a realistic figure rather than the admission bound. With the size
 // unknown it equals the reservation.
+//
+// The completion limit is the completion estimate, lowered so n choices fit
+// the ceiling. Aperture caps the forwarded request at it, since a request that
+// names no max_tokens could otherwise generate far more than the default it
+// was reserved at. It is zero, leaving the request as sent, only when the
+// completion estimate is.
 func (s *Server) reservationEstimate(httpRequestText string,
-	ceiling int64) (int64, int64) {
+	ceiling int64) (int64, int64, int64) {
 
 	if ceiling <= 0 {
 		ceiling = s.cfg.BundleTokens
@@ -554,9 +571,11 @@ func (s *Server) reservationEstimate(httpRequestText string,
 	// Compare by division so the product cannot overflow.
 	maxTokens, choices := completionFromRequestText(httpRequestText)
 	completion := min(max(s.completionEstimate(maxTokens), 0), ceiling)
+	limit := completion
 	if choices > 1 {
 		if completion > ceiling/choices {
 			completion = ceiling
+			limit = max(ceiling/choices, 1)
 		} else {
 			completion *= choices
 		}
@@ -566,7 +585,7 @@ func (s *Server) reservationEstimate(httpRequestText string,
 	reserve := max(min(min(prompt, ceiling)+completion, ceiling), 1)
 	settle := max(min(min(settlePrompt, ceiling)+completion, reserve), 1)
 
-	return reserve, settle
+	return reserve, settle, limit
 }
 
 // ceilDiv returns n divided by d, rounded up, for a non-negative n and a
@@ -580,10 +599,13 @@ func ceilDiv(n, d int64) int64 {
 	return q
 }
 
-// settlesAtEstimate reports whether a successful report without usage settles
-// at the settle estimate: an abandoned response, or a completed stream
-// that left out include_usage. A complete JSON body (like a model listing), a
-// stream ending in an error, and an empty response settle at zero.
+// settlesAtEstimate reports whether a report without usage settles at the
+// settle estimate: any successful response with a body, complete or not,
+// streamed or not. A stream with an error event, a complete JSON body with an
+// error at its top level, an empty response and an unsuccessful status settle
+// at zero. A body cut off at the end cannot be read for its top level, so it
+// settles at the estimate. An endpoint that serves no tokens, like a model
+// listing, belongs on aperture's authwhitelistpaths, where it is not metered.
 func settlesAtEstimate(req *pricesrpc.ReportUsageRequest) bool {
 	if len(req.ResponseTail) == 0 ||
 		req.HttpStatus < 200 || req.HttpStatus >= 300 {
@@ -591,12 +613,11 @@ func settlesAtEstimate(req *pricesrpc.ReportUsageRequest) bool {
 		return false
 	}
 
-	stream := isEventStream(req.ContentType)
-	if stream && sseHasError(req.ResponseTail) {
-		return false
+	if isEventStream(req.ContentType) {
+		return !sseHasError(req.ResponseTail, req.Complete)
 	}
 
-	return !req.Complete || stream
+	return !req.Complete || !hasTopLevelError(req.ResponseTail)
 }
 
 // ReportUsage extracts the final usage object from the captured response
@@ -616,32 +637,26 @@ func (s *Server) ReportUsage(_ context.Context,
 
 	// The proxy strips the client's Accept-Encoding for metered requests so
 	// the captured tail is always plaintext. A non-identity Content-Encoding
-	// here means the observed tail is compressed bytes we cannot parse,
-	// which would let usage go unbilled. This is not expected to happen and
-	// is loudly alerted on rather than silently debiting nothing.
+	// here means the observed tail is compressed bytes we cannot parse, so
+	// a successful response settles at the estimate. This is not expected
+	// to happen and is loudly alerted on.
 	if enc := req.ContentEncoding; enc != "" && enc != "identity" {
-		log.Errorf("Usage report for token %s carries a non-identity "+
+		log.Errorf("Usage report for token %s has a non-identity "+
 			"Content-Encoding %q (path %s): the captured tail may "+
-			"be compressed and unparseable, usage could go "+
-			"unbilled", req.TokenId, enc, req.Path)
+			"be compressed, so its usage may settle at the "+
+			"estimate", req.TokenId, enc, req.Path)
 	}
 
-	counts, found := extractUsage(req.ContentType, req.ResponseTail)
+	counts, found := extractUsage(
+		req.ContentType, req.ResponseTail, req.Complete,
+	)
 	settleAtEstimate := !found && settlesAtEstimate(req)
 
 	if !found && !settleAtEstimate {
-		// Warn: either a call that serves no tokens, or an upstream
-		// that never reports usage.
-		if req.Complete && req.HttpStatus == http.StatusOK {
-			log.Warnf("No usage object found in complete 200 "+
-				"response for token %s (path %s), nothing "+
-				"debited", req.TokenId, req.Path)
-		} else {
-			log.Debugf("No usage object found for token %s "+
-				"(path %s, status %d, complete %v)",
-				req.TokenId, req.Path, req.HttpStatus,
-				req.Complete)
-		}
+		log.Debugf("No usage object found for token %s (path %s, "+
+			"status %d, complete %v, %d tail bytes), nothing "+
+			"debited", req.TokenId, req.Path, req.HttpStatus,
+			req.Complete, len(req.ResponseTail))
 	}
 
 	// Resolve the reservation to release up front, since an abandoned
@@ -698,10 +713,12 @@ func (s *Server) ReportUsage(_ context.Context,
 		record.ReservedEstimate = release
 		record.SettleEstimate = req.SettleEstimate
 
-		// A completed stream is ordinary client behavior; only
-		// warn for an abandoned one.
+		// A completed stream is ordinary client behavior. Warn for
+		// an abandoned response, and for a complete body without
+		// usage, which is an upstream or an endpoint that does not
+		// report it.
 		logf := log.Warnf
-		if req.Complete {
+		if req.Complete && isEventStream(req.ContentType) {
 			logf = log.Infof
 		}
 		logf("%d response for token %s (path %s, complete %v) had "+

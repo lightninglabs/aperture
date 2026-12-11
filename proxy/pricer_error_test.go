@@ -207,12 +207,12 @@ func TestMeteredUnknownModelIsBadRequest(t *testing.T) {
 	})
 
 	t.Run("unreadable model is a bad request", func(t *testing.T) {
-		// A cut-off body that names the model twice cannot be read
-		// with certainty, so meterd rejects it.
+		// A model that is not a string cannot be read, so meterd
+		// rejects it. The body is valid JSON with no repeated key, so
+		// the proxy itself does not refuse it first.
 		r := httptest.NewRequest(
 			http.MethodPost, "http://proxy/v1/chat/completions",
-			strings.NewReader(`{"model":"known-model",`+
-				`"model":"known-model","messages":[`),
+			strings.NewReader(`{"model":5,"messages":[]}`),
 		)
 		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("Authorization", authValue)
@@ -239,8 +239,7 @@ func TestMeteredUnknownModelIsBadRequest(t *testing.T) {
 
 		r := httptest.NewRequest(
 			http.MethodPost, "http://proxy/v1/chat/completions",
-			strings.NewReader(`{"model":"known-model",`+
-				`"model":"known-model","messages":[`),
+			strings.NewReader(`{"model":5,"messages":[]}`),
 		)
 		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set(

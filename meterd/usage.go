@@ -4,9 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
+	"unicode"
 )
 
 // usageCounts holds the token counts extracted from a response's usage
@@ -112,17 +116,11 @@ func isEventStream(contentType string) bool {
 
 // sseHasError reports whether an SSE tail has an error event, as some
 // upstreams send to fail a generation after answering 200.
-func sseHasError(tail []byte) bool {
-	for _, line := range bytes.Split(tail, []byte("\n")) {
-		line = bytes.TrimSpace(line)
-		if !bytes.HasPrefix(line, []byte("data:")) {
-			continue
-		}
-
+func sseHasError(tail []byte, complete bool) bool {
+	for _, payload := range sseEvents(tail, complete) {
 		var chunk struct {
 			Error json.RawMessage `json:"error"`
 		}
-		payload := bytes.TrimSpace(line[len("data:"):])
 		if err := json.Unmarshal(payload, &chunk); err != nil {
 			continue
 		}
@@ -139,59 +137,40 @@ func sseHasError(tail []byte) bool {
 }
 
 // extractUsage extracts the final usage object from the captured response
-// tail. For SSE streams the data lines are scanned and the last parseable
-// chunk with a non-null usage object wins. For plain JSON bodies, and as a
-// fallback for truncated SSE tails, the last "usage" key in the tail is
-// located and the object following it is brace-matched, since the tail is
-// bounded and may be cut off at the front.
-func extractUsage(contentType string, tail []byte) (usageCounts, bool) {
-	if isEventStream(contentType) {
-		if counts, ok := usageFromSSELines(tail); ok {
-			return counts, ok
-		}
+// tail. Only a usage key at the top level of a response's JSON counts, never
+// one nested in its content, such as tool call arguments the model wrote. For
+// SSE streams that is the top level of a data event, and the last event with
+// usage wins. Otherwise it is the top level of the last JSON value in the
+// tail. The tail is bounded and may be cut off at the front, which the top
+// level is read through. A response cut off at the end, before the upstream
+// finished it, cannot be read that way, so only the events it finished count
+// for a stream, and any other body has no usage unless it is complete.
+func extractUsage(contentType string, tail []byte,
+	complete bool) (usageCounts, bool) {
 
-		// The tail may have been truncated mid-line, so fall back to
-		// scanning for the raw usage object.
-		return usageFromBraceMatch(tail)
+	if isEventStream(contentType) {
+		return usageFromSSEEvents(tail, complete)
 	}
 
-	return usageFromBraceMatch(tail)
+	if !complete {
+		return usageCounts{}, false
+	}
+
+	return topLevelUsage(tail)
 }
 
-// usageFromSSELines scans the SSE data lines in the tail and returns the
-// counts from the last parseable chunk that carries a non-null usage object
-// with token counts.
-func usageFromSSELines(tail []byte) (usageCounts, bool) {
+// usageFromSSEEvents scans the SSE data events in the tail and returns the
+// counts from the last one that has a usage object with token counts at its
+// top level.
+func usageFromSSEEvents(tail []byte, complete bool) (usageCounts, bool) {
 	var (
 		best  usageCounts
 		found bool
 	)
 
-	for _, line := range bytes.Split(tail, []byte("\n")) {
-		line = bytes.TrimSpace(line)
-		if !bytes.HasPrefix(line, []byte("data:")) {
-			continue
-		}
-
-		payload := bytes.TrimSpace(line[len("data:"):])
-		if len(payload) == 0 ||
-			bytes.Equal(payload, []byte("[DONE]")) {
-
-			continue
-		}
-
-		var chunk struct {
-			Usage *usageJSON `json:"usage"`
-		}
-		if err := json.Unmarshal(payload, &chunk); err != nil {
-			// The first line of the tail may be truncated at the
-			// front, and providers may interleave non-JSON
-			// events, so unparseable lines are simply skipped.
-			continue
-		}
-
-		if counts, ok := countsFromUsage(chunk.Usage); ok {
-			// The last usage-bearing chunk wins.
+	for _, payload := range sseEvents(tail, complete) {
+		if counts, ok := topLevelUsage(payload); ok {
+			// The last usage-bearing event wins.
 			best = counts
 			found = true
 		}
@@ -200,86 +179,187 @@ func usageFromSSELines(tail []byte) (usageCounts, bool) {
 	return best, found
 }
 
-// usageFromBraceMatch scans backwards for the last "usage" key in the given
-// bytes and brace-matches the JSON object that follows it. This works on
-// front-truncated tails where the enclosing JSON document can no longer be
-// parsed as a whole. Occurrences whose value is not a parseable object with
-// token counts (for example "usage":null) are skipped, moving to the next
-// earlier occurrence.
-func usageFromBraceMatch(data []byte) (usageCounts, bool) {
-	key := []byte(`"usage"`)
+// sseEvents returns the data of each SSE event in the tail, its data lines
+// joined with newlines as an SSE client joins them. An event ends at a blank
+// line. A stream cut off at the end may have cut its last line and event
+// short, so those count only when the stream is complete.
+//
+// The first line may be the end of a data line whose front the tail cut off,
+// so it is read as data without its prefix, unless it is an event, id or retry
+// field. A first line that is a comment is read as data too, since a cut
+// through a data line's prefix can leave a colon in front of the data. So an
+// error in the first event of a stream that starts with a comment is not seen,
+// and the stream settles at the estimate.
+func sseEvents(tail []byte, complete bool) [][]byte {
+	lines := bytes.Split(tail, []byte("\n"))
 
-	end := len(data)
-	for end > 0 {
-		idx := bytes.LastIndex(data[:end], key)
-		if idx == -1 {
-			return usageCounts{}, false
-		}
-		end = idx
-
-		// Require the match to sit in JSON key position, so an
-		// incidental "usage" substring inside a string value cannot
-		// latch a crafted object. In an object, a key's opening quote
-		// is preceded (ignoring whitespace) by the object's opening
-		// brace or a comma separating it from the previous member.
-		if !keyInObjectPosition(data, idx) {
-			continue
-		}
-
-		obj, ok := jsonObjectAfterKey(data, idx+len(key))
-		if !ok {
-			continue
-		}
-
-		var u usageJSON
-		if err := json.Unmarshal(obj, &u); err != nil {
-			continue
-		}
-
-		if counts, ok := countsFromUsage(&u); ok {
-			return counts, true
-		}
+	// The line after the last newline is unfinished, unless the stream is
+	// complete, which also ends its last event.
+	last := lines[len(lines)-1]
+	lines = lines[:len(lines)-1]
+	if complete {
+		lines = append(lines, last, nil)
 	}
 
-	return usageCounts{}, false
+	var events [][]byte
+	data := make([][]byte, 0, len(lines))
+	for i, line := range lines {
+		line = bytes.TrimSpace(line)
+
+		if len(line) == 0 {
+			if len(data) > 0 {
+				events = append(
+					events, bytes.Join(data, []byte("\n")),
+				)
+				data = data[:0]
+			}
+
+			continue
+		}
+
+		payload, isData := bytes.CutPrefix(line, []byte("data:"))
+		if !isData && (i > 0 || isSSEField(line)) {
+			continue
+		}
+
+		data = append(data, bytes.TrimSpace(payload))
+	}
+
+	return events
 }
 
-// keyInObjectPosition reports whether the key at the given index sits in JSON
-// object-key position: its opening quote is preceded, ignoring whitespace, by
-// the object's opening brace or a comma. A key at the very start of the tail
-// is accepted, since a bounded tail may be front-truncated right up to the
-// key.
-func keyInObjectPosition(data []byte, keyStart int) bool {
-	i := keyStart - 1
-	for i >= 0 {
-		switch data[i] {
-		case ' ', '\t', '\n', '\r':
-			i--
-		case '{', ',':
+// isSSEField reports whether an SSE line is an event, id or retry field.
+func isSSEField(line []byte) bool {
+	for _, field := range []string{"event:", "id:", "retry:"} {
+		if bytes.HasPrefix(line, []byte(field)) {
 			return true
-		default:
-			return false
 		}
 	}
 
-	// The key runs to the front of the (possibly truncated) tail.
-	return true
+	return false
 }
 
-// jsonObjectAfterKey expects a colon followed by an opening brace after the
-// given offset and returns the brace-matched JSON object starting there.
-func jsonObjectAfterKey(data []byte, offset int) ([]byte, bool) {
-	i := skipJSONSpace(data, offset)
-	if i >= len(data) || data[i] != ':' {
-		return nil, false
+// topLevelUsage returns the counts of the usage object at the top level of the
+// JSON object that ends data, if it has token counts.
+func topLevelUsage(data []byte) (usageCounts, bool) {
+	start, ok := topLevelValue(data, "usage")
+	if !ok || start >= len(data) || data[start] != '{' {
+		return usageCounts{}, false
 	}
 
-	i = skipJSONSpace(data, i+1)
-	if i >= len(data) || data[i] != '{' {
-		return nil, false
+	obj, ok := matchJSONObject(data[start:])
+	if !ok {
+		return usageCounts{}, false
 	}
 
-	return matchJSONObject(data[i:])
+	var u usageJSON
+	if err := json.Unmarshal(obj, &u); err != nil {
+		return usageCounts{}, false
+	}
+
+	return countsFromUsage(&u)
+}
+
+// hasTopLevelError reports whether the JSON object that ends data has an
+// error at its top level that says something: a non-empty object or string.
+func hasTopLevelError(data []byte) bool {
+	start, ok := topLevelValue(data, "error")
+	if !ok || start >= len(data) {
+		return false
+	}
+
+	inner := skipJSONSpace(data, start+1)
+	if inner >= len(data) {
+		return false
+	}
+
+	switch data[start] {
+	case '{':
+		return data[inner] != '}'
+
+	case '"':
+		return data[start+1] != '"'
+
+	default:
+		return false
+	}
+}
+
+// topLevelValue finds the last key named key at the top level of the JSON
+// object that ends data, ignoring trailing whitespace, and returns the index
+// its value starts at. The object may be cut off at the front: it is read
+// backwards from its closing brace, counting depth and skipping strings, so a
+// key nested in a value, or inside a string, is never taken for it. Data that
+// does not end with a closing brace has no top level and no key.
+func topLevelValue(data []byte, key string) (int, bool) {
+	i := len(data) - 1
+	for i >= 0 && isJSONSpace(data[i]) {
+		i--
+	}
+	if i < 0 || data[i] != '}' {
+		return 0, false
+	}
+
+	var (
+		depth     int
+		inString  bool
+		stringEnd int
+	)
+	for ; i >= 0; i-- {
+		c := data[i]
+
+		if inString {
+			if c != '"' || quoteEscaped(data, i) {
+				continue
+			}
+			inString = false
+
+			// A string at depth one followed by a colon is a
+			// top-level key.
+			if depth != 1 || string(data[i+1:stringEnd]) != key {
+				continue
+			}
+			colon := skipJSONSpace(data, stringEnd+1)
+			if colon < len(data) && data[colon] == ':' {
+				return skipJSONSpace(data, colon+1), true
+			}
+
+			continue
+		}
+
+		switch c {
+		case '"':
+			inString = true
+			stringEnd = i
+
+		case '}', ']':
+			depth++
+
+		case '{', '[':
+			depth--
+			if depth == 0 {
+				return 0, false
+			}
+		}
+	}
+
+	return 0, false
+}
+
+// quoteEscaped reports whether the quote at index i is escaped, which it is
+// when an odd number of backslashes precede it.
+func quoteEscaped(data []byte, i int) bool {
+	backslashes := 0
+	for j := i - 1; j >= 0 && data[j] == '\\'; j-- {
+		backslashes++
+	}
+
+	return backslashes%2 == 1
+}
+
+// isJSONSpace reports whether c is JSON whitespace.
+func isJSONSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
 }
 
 // skipJSONSpace returns the first index at or after the given offset that
@@ -340,117 +420,245 @@ func matchJSONObject(data []byte) ([]byte, bool) {
 	return nil, false
 }
 
+// errMalformedBody marks a request body meterd will not price, because it is
+// not a JSON object or because it can be read more than one way.
+var errMalformedBody = errors.New("malformed request body")
+
+// The top-level request body fields meterd prices by.
+const (
+	fieldModel               = "model"
+	fieldMaxTokens           = "max_tokens"
+	fieldMaxCompletionTokens = "max_completion_tokens"
+	fieldN                   = "n"
+)
+
+// pricedFieldNames maps the case folded form of each priced field to its exact
+// name.
+var pricedFieldNames = map[string]string{
+	foldKey(fieldModel):               fieldModel,
+	foldKey(fieldMaxTokens):           fieldMaxTokens,
+	foldKey(fieldMaxCompletionTokens): fieldMaxCompletionTokens,
+	foldKey(fieldN):                   fieldN,
+}
+
+// requestFields are the top-level fields meterd reads from a request body.
+type requestFields struct {
+	// model is the requested model, and hasModel whether the body has a
+	// model key. A null model asks for the default, like an empty one.
+	model    string
+	hasModel bool
+
+	// maxTokens, maxCompletionTokens and n are zero when absent or null.
+	maxTokens           int64
+	maxCompletionTokens int64
+	n                   int64
+
+	// complete is whether the whole object was read. Aperture sends only
+	// a prefix of a large body, so a body that ends early is read as far
+	// as it goes.
+	complete bool
+}
+
+// parseRequestFields reads the priced fields of a JSON request body by exact
+// key, the way the backend reads them.
+//
+// Go's encoding/json matches keys without regard to case and keeps the last
+// match, so {"model":"a","Model":"b"} reads as "b" there and as "a" in Python
+// and most other backends. Rather than guess which one the backend serves, a
+// body with two top-level keys that are equal when case is ignored, or with a
+// case variant of a priced field, is refused. So is a priced field of the
+// wrong type, and any body that is not valid JSON up to where it ends.
+func parseRequestFields(body []byte) (requestFields, error) {
+	var fields requestFields
+
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+
+	tok, err := dec.Token()
+	if err != nil {
+		return fields, bodyReadError(err)
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return fields, fmt.Errorf("%w: not a JSON object",
+			errMalformedBody)
+	}
+
+	seen := make(map[string]struct{})
+	for {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return fields, bodyReadError(err)
+		}
+
+		if delim, ok := keyTok.(json.Delim); ok && delim == '}' {
+			// Nothing but whitespace may follow the object.
+			if _, err := dec.Token(); err != io.EOF {
+				return fields, fmt.Errorf("%w: data after the "+
+					"JSON object", errMalformedBody)
+			}
+
+			fields.complete = true
+
+			return fields, nil
+		}
+
+		key, ok := keyTok.(string)
+		if !ok {
+			return fields, fmt.Errorf("%w: unexpected token %v",
+				errMalformedBody, keyTok)
+		}
+
+		folded := foldKey(key)
+		if _, dup := seen[folded]; dup {
+			return fields, fmt.Errorf("%w: key %q repeats an "+
+				"earlier key", errMalformedBody, key)
+		}
+		seen[folded] = struct{}{}
+
+		name, priced := pricedFieldNames[folded]
+		if !priced {
+			if err := skipJSONValue(dec); err != nil {
+				return fields, bodyReadError(err)
+			}
+
+			continue
+		}
+		if key != name {
+			return fields, fmt.Errorf("%w: key %q is not %q",
+				errMalformedBody, key, name)
+		}
+
+		valTok, err := dec.Token()
+		if err != nil {
+			return fields, bodyReadError(err)
+		}
+
+		// A value that runs to the end of a cut body may itself be
+		// cut, a number most of all, so it is not read. A whole body
+		// always has the closing brace after it.
+		if dec.InputOffset() >= int64(len(body)) {
+			return fields, nil
+		}
+
+		if err := fields.set(name, valTok); err != nil {
+			return fields, err
+		}
+	}
+}
+
+// bodyReadError maps a decoder error to the parse result. Running out of
+// input is how a body cut by aperture's cap ends, so the fields read so far
+// stand. Anything else is a syntax error.
+func bodyReadError(err error) error {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil
+	}
+
+	return fmt.Errorf("%w: %v", errMalformedBody, err)
+}
+
+// set records the value of a priced field. The model must be a string and the
+// counts integers; null leaves a field unset.
+func (f *requestFields) set(name string, tok json.Token) error {
+	if tok == nil {
+		if name == fieldModel {
+			f.hasModel = true
+		}
+
+		return nil
+	}
+
+	if name == fieldModel {
+		model, ok := tok.(string)
+		if !ok {
+			return fmt.Errorf("%w: model is not a string",
+				errMalformedBody)
+		}
+		f.model, f.hasModel = model, true
+
+		return nil
+	}
+
+	number, ok := tok.(json.Number)
+	if !ok {
+		return fmt.Errorf("%w: %s is not a number", errMalformedBody,
+			name)
+	}
+	value, err := strconv.ParseInt(number.String(), 10, 64)
+	if err != nil {
+		return fmt.Errorf("%w: %s is not an integer", errMalformedBody,
+			name)
+	}
+
+	switch name {
+	case fieldMaxTokens:
+		f.maxTokens = value
+	case fieldMaxCompletionTokens:
+		f.maxCompletionTokens = value
+	case fieldN:
+		f.n = value
+	}
+
+	return nil
+}
+
+// foldKey returns a form of key that is equal for any two keys equal under
+// Unicode case folding, by mapping each rune to the smallest rune of its
+// folding orbit.
+func foldKey(key string) string {
+	var b strings.Builder
+	b.Grow(len(key))
+	for _, r := range key {
+		least := r
+		for f := unicode.SimpleFold(r); f != r; {
+			least = min(least, f)
+			f = unicode.SimpleFold(f)
+		}
+		b.WriteRune(least)
+	}
+
+	return b.String()
+}
+
+// requestFieldsFromText parses the priced fields of the JSON body of a
+// serialized HTTP request, as produced by httputil.DumpRequest. A request
+// without a body is a complete body that names nothing.
+func requestFieldsFromText(text string) (requestFields, error) {
+	body := requestBody(text)
+	if len(body) == 0 {
+		return requestFields{complete: true}, nil
+	}
+
+	return parseRequestFields(body)
+}
+
 // modelFromRequestText extracts the model identifier from the JSON body of a
 // serialized HTTP request, as produced by httputil.DumpRequest.
 //
 // The second return reports whether the answer can be trusted. Aperture caps
 // how much of the body it serializes into the pricer RPCs, and a long-context
-// prompt runs well past that cap, so a body that fails to parse is usually one
-// that was cut mid-document rather than one that named no model. Those two
-// cases must not be conflated: "no model named" resolves to the default model,
-// so treating a truncated body that way would quote an expensive model at the
-// default's rate and skip the bundle-model mismatch guard entirely. Callers
-// fail closed when this returns false.
+// prompt runs well past that cap, so a body cut before it names a model must
+// not be mistaken for one that named no model: "no model named" resolves to
+// the default model, so treating a truncated body that way would quote an
+// expensive model at the default's rate and skip the bundle-model mismatch
+// guard entirely. A body parseRequestFields refuses is not trusted either.
+// Callers fail closed when this returns false.
+//
+// A key repeated past the serialization cap cannot be seen here. Only
+// aperture, which has the whole body, can refuse such a body.
 func modelFromRequestText(text string) (string, bool) {
-	body := requestBody(text)
-	if len(body) == 0 {
-		// No body is a determinate "this request named no model".
-		return "", true
-	}
-
-	// A body that survived the cap intact parses whole.
-	var payload struct {
-		Model string `json:"model"`
-	}
-	if err := json.Unmarshal(body, &payload); err == nil {
-		return payload.Model, true
-	}
-
-	// Otherwise scan the prefix we did get. OpenAI-compatible clients put
-	// "model" ahead of the messages array, so it is nearly always inside
-	// the cap even when the array is not.
-	return modelFromJSONPrefix(body)
-}
-
-// modelFromJSONPrefix reads the top-level "model" key out of a possibly
-// truncated JSON object, returning false when the key cannot be reached or
-// when the prefix is ambiguous about which model was asked for.
-//
-// The scan does not stop at the first "model" key. Go, Python and JavaScript
-// all resolve a repeated JSON key to the last occurrence, so the backend will
-// serve the last one, and stopping early would let a body like
-// {"model":"cheap","model":"expensive","messages":[...]} authorize against a
-// cheap bundle and then be served as the expensive model. A repeat is not
-// something any real client emits, so rather than guess we treat it as
-// indeterminate and let the caller fail closed.
-//
-// One residual case cannot be closed here: a duplicate that sits behind the
-// serialization cap is invisible to anything reading only a prefix. Aperture
-// holds the whole body, so pinning the model upstream is the durable fix; it
-// is out of scope for this change.
-func modelFromJSONPrefix(body []byte) (string, bool) {
-	dec := json.NewDecoder(bytes.NewReader(body))
-
-	tok, err := dec.Token()
+	fields, err := requestFieldsFromText(text)
 	if err != nil {
+		log.Debugf("Unable to read the request model: %v", err)
+
 		return "", false
 	}
-	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+
+	if !fields.hasModel && !fields.complete {
 		return "", false
 	}
 
-	var (
-		model string
-		found bool
-	)
-
-	for {
-		keyTok, err := dec.Token()
-		if err != nil {
-			// Truncated. A model read before the cut is the best
-			// answer available; without one there is nothing to
-			// report.
-			return model, found
-		}
-
-		// A closing brace means the object was complete and simply
-		// carried no model, which json.Unmarshal would already have
-		// told us; treat it as indeterminate rather than as a default.
-		if delim, ok := keyTok.(json.Delim); ok && delim == '}' {
-			return model, found
-		}
-
-		key, ok := keyTok.(string)
-		if !ok {
-			return "", false
-		}
-
-		if key == "model" {
-			// A second model key in the same object is ambiguous
-			// by construction; refuse to pick one.
-			if found {
-				return "", false
-			}
-
-			valTok, err := dec.Token()
-			if err != nil {
-				return "", false
-			}
-			model, ok = valTok.(string)
-			if !ok {
-				return "", false
-			}
-			found = true
-
-			// Keep scanning: a duplicate later in the prefix still
-			// has to be caught.
-			continue
-		}
-
-		if err := skipJSONValue(dec); err != nil {
-			return model, found
-		}
-	}
+	return fields.model, true
 }
 
 // skipJSONValue consumes the next value from the decoder, descending through
@@ -496,38 +704,15 @@ func maxTokensFromRequestText(text string) int64 {
 }
 
 // completionFromRequestText returns a request's max_tokens hint and its n, in
-// one parse. Either is zero when absent or unparseable.
+// one parse. Either is zero when absent. A body parseRequestFields refuses
+// yields zeros; callers refuse it through modelFromRequestText first.
 func completionFromRequestText(text string) (int64, int64) {
-	body := requestBody(text)
-	if len(body) == 0 {
+	fields, err := requestFieldsFromText(text)
+	if err != nil {
 		return 0, 0
 	}
 
-	var payload struct {
-		MaxTokens           *int64 `json:"max_tokens"`
-		MaxCompletionTokens *int64 `json:"max_completion_tokens"`
-		N                   *int64 `json:"n"`
-	}
-	if err := json.Unmarshal(body, &payload); err != nil {
-		return 0, 0
-	}
-
-	var choices int64
-	if payload.N != nil {
-		choices = *payload.N
-	}
-
-	var maxTokens int64
-	if payload.MaxTokens != nil && *payload.MaxTokens > maxTokens {
-		maxTokens = *payload.MaxTokens
-	}
-	if payload.MaxCompletionTokens != nil &&
-		*payload.MaxCompletionTokens > maxTokens {
-
-		maxTokens = *payload.MaxCompletionTokens
-	}
-
-	return maxTokens, choices
+	return max(fields.maxTokens, fields.maxCompletionTokens, 0), fields.n
 }
 
 // requestBodySize returns a request's full body size and whether it is known.

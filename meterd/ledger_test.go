@@ -436,9 +436,8 @@ func TestServerUsageLedger(t *testing.T) {
 	report("text/event-stream", "data: {\"choices\":[]}\n\n", false,
 		estimateAuth)
 
-	// A complete response without usage, a model listing for example,
-	// debits nothing.
-	report("application/json", `{"data":[]}`, true, authorize())
+	// An empty response debits nothing.
+	report("application/json", "", true, authorize())
 
 	require.Len(t, ledger.records, 4)
 

@@ -265,6 +265,11 @@
           "type": "string",
           "format": "int64",
           "description": "The tokens the price server debits when this request's response ends\nwithout a usage object, such as a stream the client walked away from.\nIt is a realistic cost estimate, no larger than reserved_estimate,\nwhich is sized generously for admission. Aperture echoes it in the\nmatching ReportUsageRequest."
+        },
+        "completion_limit": {
+          "type": "string",
+          "format": "int64",
+          "description": "The most completion tokens per choice the reservation was sized for.\nWhen positive, aperture lowers a larger max_tokens or\nmax_completion_tokens in the forwarded body to it, and adds a limit\nto a completions request that names none, so the backend cannot\ngenerate more than was reserved. Zero leaves the body as sent."
         }
       }
     },

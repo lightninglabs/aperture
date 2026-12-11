@@ -3,6 +3,7 @@ package meterd
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"slices"
 	"sync"
@@ -18,7 +19,8 @@ type Bundle struct {
 	// PriceSats is the price in satoshis the bundle was quoted at.
 	PriceSats int64 `json:"price_sats"`
 
-	// RemainingTokens is the number of unspent LLM tokens.
+	// RemainingTokens is the number of unspent LLM tokens. It is negative
+	// when requests used more than the bundle had left.
 	RemainingTokens int64 `json:"remaining_tokens"`
 
 	// CreatedAt is when the bundle was booked.
@@ -408,11 +410,15 @@ func (s *JSONStore) Get(tokenID string) (Bundle, bool) {
 	return b.copy(), true
 }
 
-// Debit subtracts the actual tokens consumed from the token's balance,
-// clamping at zero, and releases the given reservation estimate taken at
-// authorization time. It returns a copy of the bundle after the debit and
-// whether the token is known. A real debit is flushed to disk immediately,
-// since it moves money.
+// Debit subtracts the actual tokens consumed from the token's balance and
+// releases the given reservation estimate taken at authorization time. It
+// returns a copy of the bundle after the debit and whether the token is known.
+// A real debit is flushed to disk immediately, since it moves money.
+//
+// A debit larger than the balance leaves it negative rather than at zero, so
+// what requests in flight together used past the balance is kept on record
+// instead of dropped. A negative balance admits nothing more. The balance
+// stops at the smallest int64 rather than wrapping.
 //
 // The proto does not correlate a report with the authorization that preceded
 // it, so the release is matched by size; see releaseReservationLocked.
@@ -434,9 +440,10 @@ func (s *JSONStore) Debit(tokenID string, tokens, releaseEstimate int64) (Bundle
 
 	var err error
 	if tokens > 0 {
-		b.RemainingTokens -= tokens
-		if b.RemainingTokens < 0 {
-			b.RemainingTokens = 0
+		if b.RemainingTokens < math.MinInt64+tokens {
+			b.RemainingTokens = math.MinInt64
+		} else {
+			b.RemainingTokens -= tokens
 		}
 
 		s.dirty = true
