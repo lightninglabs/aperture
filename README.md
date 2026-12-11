@@ -439,7 +439,9 @@ see. The list is empty by default, which trusts no header, and Aperture logs a
 warning at startup if the challenge limit is on, it listens on a loopback
 address and `trustedproxies` is empty. Only list proxies that overwrite or
 append to `X-Forwarded-For` as described, and that are the only way to reach
-Aperture, since a header from any other peer in the list is believed.
+Aperture, since a header from any other peer in the list is believed. Requests
+on Aperture's own Tor listener (`tor.v3`) never have their client address read
+from `X-Forwarded-For`.
 
 ### Features
 

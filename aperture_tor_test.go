@@ -3,6 +3,7 @@ package aperture
 import (
 	"bufio"
 	"bytes"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lightninglabs/aperture/auth"
 	"github.com/lightninglabs/aperture/netutil"
 	"github.com/lightninglabs/aperture/proxy"
 	"github.com/stretchr/testify/require"
@@ -255,4 +257,72 @@ func h2cUpgradeGet(t *testing.T, base, first, second string) []string {
 	}
 
 	return []string{bodies[1].String(), bodies[3].String()}
+}
+
+// TestTorListenerIgnoresForwardedFor serves a service with one free request
+// per client on the Tor listener, with 127.0.0.1 listed as a trusted proxy as
+// for a reverse proxy on the same host. Every request on the Tor listener is
+// one client, whatever X-Forwarded-For it sends.
+func TestTorListenerIgnoresForwardedFor(t *testing.T) {
+	t.Parallel()
+
+	backend := httptest.NewServer(textHandler("backend"))
+	t.Cleanup(backend.Close)
+	backendURL, err := url.Parse(backend.URL)
+	require.NoError(t, err)
+
+	trusted, err := netutil.ParseTrustedProxies([]string{"127.0.0.1"})
+	require.NoError(t, err)
+
+	// unpaid sends five requests to a fresh proxy on the Tor listener and
+	// returns how many reached the backend without payment.
+	unpaid := func(forwardedFor bool) int {
+		services := []*proxy.Service{{
+			Name:       "freebie",
+			Address:    backendURL.Host,
+			Protocol:   "http",
+			HostRegexp: ".*",
+			Auth:       auth.Level("freebie 1"),
+			Price:      1,
+		}}
+		p, err := proxy.New(
+			auth.NewMockAuthenticator(), services, nil, nil,
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = p.Close() })
+		p.SetTrustedProxies(trusted)
+
+		cfg := NewConfig()
+		cfg.WriteTimeout = 0
+		srv := httptest.NewServer(
+			newTorServer(cfg, http.HandlerFunc(p.ServeHTTP)).Handler,
+		)
+		t.Cleanup(srv.Close)
+
+		client := srv.Client()
+		ok := 0
+		for i := range 5 {
+			req, err := http.NewRequest(
+				http.MethodGet, srv.URL+"/", nil,
+			)
+			require.NoError(t, err)
+			if forwardedFor {
+				req.Header.Set("X-Forwarded-For",
+					fmt.Sprintf("198.51.%d.1", i+1))
+			}
+
+			resp, err := client.Do(req)
+			require.NoError(t, err)
+			_ = resp.Body.Close()
+
+			if resp.StatusCode == http.StatusOK {
+				ok++
+			}
+		}
+
+		return ok
+	}
+
+	require.Equal(t, 1, unpaid(false))
+	require.Equal(t, 1, unpaid(true))
 }

@@ -196,7 +196,9 @@ maxconcurrentchallenges: 32
 # right to left because the proxy appends the address it saw last. The client
 # address is what the blocklist, rate limits (including challengeratelimit) and
 # freebies use. Leave empty if aperture is reached directly. Without it, behind
-# a local reverse proxy every client shares one rate-limit bucket.
+# a local reverse proxy every client shares one rate-limit bucket. Requests on
+# aperture's own Tor listener (tor.v3) never have their client address read
+# from X-Forwarded-For.
 # trustedproxies:
 #   - "127.0.0.1"
 
