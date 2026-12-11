@@ -22,10 +22,23 @@ type LndChallengerOption func(*LndChallenger)
 
 // WithSettlementCallback sets a callback that will be invoked when an invoice
 // is settled. This can be used to trigger side effects such as recording
-// transaction settlements.
-func WithSettlementCallback(fn func(hash lntypes.Hash)) LndChallengerOption {
+// transaction settlements. If it returns an error for a hash that was settled
+// by a verified credential, the next use of that credential invokes it again.
+func WithSettlementCallback(
+	fn func(hash lntypes.Hash) error) LndChallengerOption {
+
 	return func(l *LndChallenger) {
 		l.onSettled = fn
+	}
+}
+
+// WithoutInvoiceTracking stops the challenger from listing or subscribing to
+// the client's invoices, as for a client that cannot. A settlement callback
+// then fires when a paid credential is first presented, not when the invoice
+// settles. It cannot be combined with strict verification.
+func WithoutInvoiceTracking() LndChallengerOption {
+	return func(l *LndChallenger) {
+		l.untracked = true
 	}
 }
 
@@ -62,8 +75,9 @@ type LndChallenger struct {
 	// onSettled is an optional callback that is invoked when an invoice
 	// transitions to the settled state. For a client that cannot track
 	// invoices it is instead invoked the first time a credential for the
-	// payment hash passes verification.
-	onSettled func(hash lntypes.Hash)
+	// payment hash passes verification, and again on a later use if it
+	// returned an error.
+	onSettled func(hash lntypes.Hash) error
 
 	// unsettled is an optional filter for the settled invoices found by a
 	// listing. See WithUnsettledFilter.
@@ -71,8 +85,9 @@ type LndChallenger struct {
 		error)
 
 	// untracked is true when the client cannot list or subscribe to its
-	// invoices. Settlement is then inferred from verified credentials
-	// rather than observed from an invoice stream.
+	// invoices, or WithoutInvoiceTracking is set. Settlement is then
+	// inferred from verified credentials rather than observed from an
+	// invoice stream.
 	untracked bool
 
 	// invoiceTimeout bounds how long NewChallenge waits for lnd. Zero means
@@ -85,8 +100,17 @@ type LndChallenger struct {
 	// verified holds the payment hashes already handed to onSettled by
 	// the credential path, so a long-lived credential presented on every
 	// request does not queue a database write each time. It is bounded:
-	// once full it is reset, which at worst repeats an idempotent write.
+	// once full, one hash is forgotten for each new one, which at worst
+	// repeats an idempotent write. A hash whose callback failed is
+	// forgotten too, so the next use of its credential tries again.
 	verified map[lntypes.Hash]struct{}
+
+	// verifiedLimit is the most hashes verified holds.
+	verifiedLimit int
+
+	// verifiedEvictions counts the hashes forgotten since verified was
+	// last copied into a new map.
+	verifiedEvictions int
 
 	// settlementQueue is an unbounded concurrent queue used to serialize
 	// settlement callbacks without blocking the invoice stream reader.
@@ -142,6 +166,7 @@ func NewLndChallenger(client InvoiceClient, batchSize int,
 		strictVerify:  strictVerification,
 		untracked:     !tracksInvoices(client),
 		verified:      make(map[lntypes.Hash]struct{}),
+		verifiedLimit: maxVerifiedCache,
 	}
 
 	// Apply functional options.
@@ -163,17 +188,21 @@ func NewLndChallenger(client InvoiceClient, batchSize int,
 		// tracking would leave aperture believing it was verifying
 		// settlement while honouring tokens for invoices nobody paid.
 		if strictVerification {
-			return nil, fmt.Errorf("strict verification needs an " +
-				"invoice client that can list and subscribe " +
-				"to its invoices")
+			return nil, fmt.Errorf("strict verification needs " +
+				"invoice tracking, with an invoice client " +
+				"that can list and subscribe to its invoices")
 		}
 
 		// The settlement callback is kept: it fires from
 		// VerifyInvoiceStatus once a credential has proven payment.
 		if challenger.onSettled != nil {
-			log.Infof("Invoice client cannot track invoice " +
-				"state, so settlements will be recorded when " +
-				"a paid credential is first presented")
+			reason := "Invoice tracking is turned off"
+			if !tracksInvoices(client) {
+				reason = "Invoice client cannot track invoice " +
+					"state"
+			}
+			log.Infof("%s, so settlements will be recorded when a "+
+				"paid credential is first presented", reason)
 		}
 	}
 
@@ -855,7 +884,13 @@ func (l *LndChallenger) startSettlementWorker(initial []lntypes.Hash) {
 					continue
 				}
 
-				l.onSettled(hash)
+				// A hash that could not be recorded is
+				// forgotten, so the next use of its credential
+				// queues it again. Without that it would stay
+				// unrecorded for as long as it is remembered.
+				if err := l.onSettled(hash); err != nil {
+					l.forgetVerified(hash)
+				}
 
 			case <-l.quit:
 				return
@@ -869,21 +904,42 @@ func (l *LndChallenger) startSettlementWorker(initial []lntypes.Hash) {
 }
 
 // maxVerifiedCache bounds the set of payment hashes remembered by the
-// credential settlement path.
-const maxVerifiedCache = 4096
+// credential settlement path, about 5 MB when full.
+const maxVerifiedCache = 65536
 
 // settleVerified queues the settlement callback for a payment hash whose
-// credential has just passed verification, at most once per hash until the
-// bounded cache resets. The write happens on the settlement worker, so a slow
-// or failing database never delays the request being authenticated.
+// credential has just passed verification, at most once per hash while it is
+// remembered. The write happens on the settlement worker, so a slow or failing
+// database never delays the request being authenticated. A write that fails
+// is queued again by the next use of the credential, see forgetVerified.
 func (l *LndChallenger) settleVerified(hash lntypes.Hash) {
 	l.verifiedMtx.Lock()
 	if _, ok := l.verified[hash]; ok {
 		l.verifiedMtx.Unlock()
 		return
 	}
-	if len(l.verified) >= maxVerifiedCache {
-		l.verified = make(map[lntypes.Hash]struct{})
+
+	// Forget one hash to make room. Emptying the whole set instead would
+	// queue a write for every request once more credentials than fit are
+	// in use.
+	if len(l.verified) >= l.verifiedLimit {
+		for old := range l.verified {
+			delete(l.verified, old)
+			break
+		}
+
+		// A Go map does not shrink as entries are deleted, so copy
+		// the set into a new map once it has turned over, to keep
+		// its memory bounded.
+		l.verifiedEvictions++
+		if l.verifiedEvictions >= l.verifiedLimit {
+			fresh := make(map[lntypes.Hash]struct{}, l.verifiedLimit)
+			for h := range l.verified {
+				fresh[h] = struct{}{}
+			}
+			l.verified = fresh
+			l.verifiedEvictions = 0
+		}
 	}
 	l.verified[hash] = struct{}{}
 	l.verifiedMtx.Unlock()
@@ -892,6 +948,16 @@ func (l *LndChallenger) settleVerified(hash lntypes.Hash) {
 	case l.settlementQueue.ChanIn() <- hash:
 	case <-l.quit:
 	}
+}
+
+// forgetVerified forgets a payment hash whose settlement callback failed, so
+// that settleVerified queues the callback again the next time its credential
+// is used. If the hash was evicted and queued again in the meantime, this
+// drops the newer entry and at worst repeats an idempotent write.
+func (l *LndChallenger) forgetVerified(hash lntypes.Hash) {
+	l.verifiedMtx.Lock()
+	delete(l.verified, hash)
+	l.verifiedMtx.Unlock()
 }
 
 // readInvoiceStream reads the invoice update messages sent on the stream until
@@ -1100,12 +1166,14 @@ func (l *LndChallenger) VerifyInvoiceStatus(hash lntypes.Hash,
 
 	// If we're not doing strict verification, we can skip this check.
 	if !l.strictVerify {
-		// A backend that cannot report invoice state never fires the
-		// settlement callback itself. Every caller reaches this point
-		// only after checking that the presented preimage hashes to
-		// this payment hash, and a preimage is released only by
-		// paying, so a request that gets here is proof the invoice
-		// settled. Record it from here.
+		// Without invoice tracking the settlement callback never
+		// fires from lnd. Every caller reaches this point only after
+		// checking that the presented preimage hashes to this payment
+		// hash, and a preimage is normally released only by paying, so
+		// record the settlement from here. Someone who can read
+		// invoices on the node directly can also read the preimage of
+		// an open one, so this records that a valid preimage was
+		// presented, not that lnd saw the invoice paid.
 		if l.untracked && state == lnrpc.Invoice_SETTLED &&
 			l.onSettled != nil {
 

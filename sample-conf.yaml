@@ -162,6 +162,15 @@ authenticator:
 #   With the embedded dashboard, dashboardlisten must be set as well.
 #   listenaddr: "127.0.0.1:11011"
 #
+#   To mark L402 transactions settled, aperture reads lnd's invoices: it lists
+#   every invoice at each start and subscribes to updates. On a node with many
+#   invoices the startup listing takes long. Set this to skip it; a transaction
+#   is then marked settled when its paid credential is first used, so one that
+#   is paid but never used stays pending, is not listed as a token and cannot
+#   be revoked until used. See docs/admin-api.md. Cannot be set with
+#   strictverify.
+#   skipinvoicetracking: true
+#
 #   SECURITY: the embedded dashboard (dashboard build tag) injects the admin
 #   macaroon into its API calls, so it must never be reachable by the public.
 #   By default it is served on the main listener to direct loopback requests
