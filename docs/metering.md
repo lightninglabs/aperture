@@ -52,6 +52,10 @@ Three processes cooperate, joined by one gRPC surface:
   own lock. An embedder's store has to be updated to the new signature when it
   moves to this release; the build fails until it is.
 
+  `Store.Debit` no longer clamps the balance at zero: a debit larger than the
+  balance leaves it negative. A store that still clamps keeps working, but
+  drops the record of what was used past the balance.
+
 The `pricesrpc` calls, in the order a bundle meets them:
 
 | RPC | Who calls it, when | What it does |
@@ -88,12 +92,16 @@ From then on, every authenticated request runs the same loop:
    `estimatedtokens`, default 4,096) plus one token per byte of request body
    for the prompt, which the upstream bills regardless of `max_tokens`. The
    body size is the declared `Content-Length`, so the prefix aperture
-   forwards cannot shrink it; a cut body with no declared length reserves the
-   whole bundle. The reservation is a hold, not a charge. Alongside it the
-   server returns a *settle estimate*, the same completion part plus one
-   prompt token per four body bytes, capped at the reservation; with the body
-   size unknown it is the reservation, since the unseen bytes could be any
-   size. Aperture echoes both in the usage report.
+   forwards cannot shrink it; a cut body with no declared length reserves
+   what is left of the bundle. Both parts are counted in bundle tokens the
+   way a usage report debits them, a prompt token at the model's input rate
+   and a completion token at its output rate, and neither as less than one
+   bundle token: with an output rate twice the input rate, 300 completion
+   tokens reserve 400 bundle tokens. The reservation is a hold, not a charge.
+   Alongside it the server returns a *settle estimate*, the same completion
+   part plus one prompt token per four body bytes, capped at the reservation;
+   with the body size unknown it is the reservation, since the unseen bytes
+   could be any size. Aperture echoes both in the usage report.
 2. The request proxies to the backend, and aperture wraps the response body so
    the final bytes are captured as they pass. Nothing is buffered and nothing
    is rewritten; the wrapper keeps a bounded tail (16 KiB by default,
@@ -117,13 +125,74 @@ disable).
 A request is admitted only if the balance left after in-flight reservations
 covers its whole reservation, or if nothing else is in flight and any balance
 is left, so the last few tokens are not stranded. That lone request may cost
-more than what is left; its debit retires the bundle.
+more than what is left; its debit retires the bundle. A debit larger than the
+balance, from that request or from requests admitted together that ran past
+their reservations, leaves the balance negative rather than at zero, so the
+overrun stays on record, and a bundle with a balance of zero or less admits
+nothing.
 
-The reservation only bounds a request's cost when it has a `max_tokens` the
-price server can read. Aperture does not add one, so a request without one, or
-with one past the forwarded prefix, can use more than it reserved. What keeps
-such a request honest is the usage object, which aperture asks streams for
-(see Streaming below).
+The reservation is sized for a completion length, and aperture holds the
+backend to it. `AuthorizeRequest` returns `completion_limit`, the completion
+tokens per choice the reservation covers: the request's own `max_tokens` (or
+the larger of it and `max_completion_tokens`), or `estimatedtokens` when it
+names none, lowered so the prompt and `n` choices fit what is left of the
+bundle. Aperture lowers a larger `max_tokens` or `max_completion_tokens` in the
+forwarded body to that limit and keeps a smaller one. A body that names neither
+gets `max_completion_tokens` on a path ending in `/chat/completions` (every
+current OpenAI chat model accepts it, where reasoning models refuse
+`max_tokens`) and `max_tokens` on one ending in `/completions`; other endpoints
+are left alone, since an API that does not know the field may refuse it. A
+backend that ignores the field it is given is not held to the limit. A limit of
+zero or below is replaced, since some backends read it as no limit. A body over
+64 KiB whose priced fields sit past the prefix the price server is sent has
+those fields moved to its front, so the price server reads the limit the
+backend will; a body whose priced fields do not fit the prefix even then is
+answered 400. With `estimatedtokens` set to 0, a request that names no limit is
+not limited.
+
+The limit is sized against what is left of the bundle, not its size: what
+the prompt, at one token per four body bytes, leaves of the balance pays for
+the completion at the output rate, shared between the `n` choices. A request
+near the end of a bundle so gets a shorter answer instead of one the balance
+does not pay for. A body whose size is not known is held to what the bytes
+the price server sees leave. The limit is never below 1 per choice, and a
+request alone on its bundle is admitted whatever is left, so a prompt larger
+than the balance, or an `n` larger than it, can still use more than is left.
+The difference is debited when the usage is reported. A bundle should hold
+several times the largest request a service expects.
+
+The price server reads `model`, `max_tokens`, `max_completion_tokens` and
+`n` from the top level of the body by exact key, the way most backends read
+them. A body it could read differently from the backend is refused with
+`InvalidArgument` (`SettleSession` settles it at the estimate instead): two
+top-level keys that are equal when case is ignored (`model` and `Model`, or a
+key repeated), a case variant of one of those fields on its own, a model that
+is not a string or a count that is not an integer, and JSON that does not
+parse as far as it goes. The price server sees only the first 64 KiB of a
+body, so aperture reads the whole body itself on metered and session requests,
+and answers 400 to a JSON object body that is not valid JSON or that has such
+keys. A body over 1 MiB is answered 413 (Request Entity Too Large) instead of
+being forwarded unchecked, whatever its content type, so a metered or session
+service cannot take larger uploads. It also answers 400 to a metered or
+session request with a `Content-Encoding` other than `identity`, whose body
+it cannot check. A session request refused this way keeps the estimate it was
+charged.
+
+The reservation, the settle estimate and the completion limit count `n`
+choices, so a metered request may not ask for more completions than its `n`.
+On a path ending in `/completions`, chat completions included, aperture
+answers 400 to a request whose JSON object body has:
+
+- a `prompt` that is an array of more than one string or of more than one
+  token array. A string, an array of one string, an array of integer tokens
+  and an array of one token array are each one prompt and are served. An
+  array of mixed or other elements is answered 400 too.
+- a `best_of` above `n`, or above 1 when `n` is absent or no integer above
+  1, or a `best_of` that is neither an integer nor `null`.
+- a case variant of `prompt` or `best_of`, such as `Prompt`.
+
+The whole body is checked, not only the first 64 KiB. Other paths are left
+alone, since some take a `prompt` field of their own.
 
 When a bundle is spent, `AuthorizeRequest` refuses the request with the price
 of the next bundle and aperture mints a fresh 402. If the bundle still has a
@@ -262,14 +331,15 @@ upstreams also report running totals on every chunk. OpenAI-style clients leave
 that option out by default, so on a metered service aperture adds it: a JSON
 request body with `"stream": true` that does not set `include_usage` gets
 `include_usage: true` spliced in, with the rest of the body byte for byte as
-sent and `Content-Length` updated to match. Aperture does this before asking
-the price server to authorize, so the price server sizes the body the backend
+sent (apart from the completion limit and the moved fields described above)
+and `Content-Length` updated to match. Aperture does this before asking the
+price server to authorize, so the price server sizes the body the backend
 receives. A client that sets `include_usage` explicitly, even to `false`, is
-left alone, and so are non-JSON, content-encoded, non-streaming, and unmetered
-requests, and bodies over 4 MiB. Any metered JSON body aperture reads in full
+left alone, and so are non-JSON, non-streaming, and unmetered
+requests. Any metered JSON body aperture reads in full
 this way is forwarded with a `Content-Length`, so a chunked upload is sized
-from its real length instead of reserving, and settling at, the whole bundle.
-The captured tail is
+from its real length instead of reserving, and settling at, what is left of
+the bundle. The captured tail is
 parsed accordingly: the extractor walks the `data:` lines, takes the last
 usage-bearing chunk, and falls back to brace-matching a usage object out of a
 tail that got truncated mid-line. Aperture also strips the client's
@@ -296,12 +366,14 @@ A completed stream without usage also settles at the settle estimate. With
 aperture asking for usage this is what a buyer gets by setting
 `include_usage: false`, sending a body aperture does not edit, or using an
 upstream that ignores the option. Such a stream is billed its `max_tokens`
-(or the 4,096-token `estimatedtokens` default) however long it ran, so a buyer
-who opts out of usage and names no `max_tokens` pays the default for any
-length. Aperture honors the opt-out rather than change the shape of a stream
-the client asked for; an operator who sees this used against them can raise
-`estimatedtokens`. A stream ending in an error event costs nothing, and only
-server-sent event streams are recognized.
+(or the 4,096-token `estimatedtokens` default) at the output rate, however
+long it ran, plus the prompt at four body bytes per token. Aperture forwards
+that length as the completion limit, so for a prompt of that density, a
+stream held to the limit is billed no less than it would be with usage. A
+buyer who opts out so pays for the full length it reserved, also when the
+answer was shorter. Aperture honors the opt-out rather than change the stream
+the client asked for. A stream ending in an error event costs nothing, and
+only server-sent event streams are recognized.
 
 A complete JSON body without usage still costs nothing, with a warning:
 upstreams always report usage on a non-streaming generation, so it is a call
@@ -337,10 +409,12 @@ idle window described above) and the authenticator flags `enablempp` and
 
 On the meterd side: `bundletokens` (bundle size), `estimatedtokens` (the
 completion part of the reservation, and of the settle estimate for a stream
-without usage, when a request names no `max_tokens`),
+without usage, when a request names no `max_tokens`, and the completion limit
+aperture forwards for it),
 `promptbytespertoken` (body bytes per prompt token in the reservation,
-default 1; does not bound images), `reservationttl` (how long a reservation is
-held before it is presumed leaked),
+default 1, and a value above 4 counts as 4; does not bound images),
+`reservationttl` (how long a reservation is held before it is presumed
+leaked),
 `usagetailbytes` (tail capture, up to 1 MiB), and the per-model rates.
 
 Rates can be set with `inputmsatpertoken` / `outputmsatpertoken`, in whole

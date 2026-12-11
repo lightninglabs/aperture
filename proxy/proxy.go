@@ -736,7 +736,10 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		// authentication, the session authenticator did not make that
 		// initial charge, so there is nothing to reconcile.
 		if !l402Verified {
-			r = p.checkSessionMetering(r, target)
+			r, proceed = p.checkSessionMetering(w, r, target)
+			if !proceed {
+				return
+			}
 		}
 
 		// Inject receipt headers into the request context for the
