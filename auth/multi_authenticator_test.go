@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"sync"
@@ -187,6 +188,7 @@ type mockSettlerAuth struct {
 	sessionID string
 	charged   int64
 	knows     bool
+	lookupErr error
 
 	settledFor string
 }
@@ -194,12 +196,16 @@ type mockSettlerAuth struct {
 var _ SessionSettler = (*mockSettlerAuth)(nil)
 
 func (m *mockSettlerAuth) BearerSessionID(_ context.Context,
-	_ *http.Header) (string, int64, bool) {
+	_ *http.Header) (string, int64, error) {
+
+	if m.lookupErr != nil {
+		return "", 0, m.lookupErr
+	}
 	if !m.knows {
-		return "", 0, false
+		return "", 0, ErrNoSessionBearer
 	}
 
-	return m.sessionID, m.charged, true
+	return m.sessionID, m.charged, nil
 }
 
 func (m *mockSettlerAuth) SettleSessionRequest(_ context.Context,
@@ -268,10 +274,10 @@ func TestMultiAuthenticatorSessionFanOut(t *testing.T) {
 	multi := NewMultiAuthenticator(plain, stranger, owner)
 
 	header := make(http.Header)
-	sessionID, charged, ok := multi.BearerSessionID(
+	sessionID, charged, err := multi.BearerSessionID(
 		context.Background(), &header,
 	)
-	require.True(t, ok)
+	require.NoError(t, err)
 	require.Equal(t, "session-abc", sessionID)
 	require.EqualValues(t, 7, charged)
 
@@ -289,14 +295,44 @@ func TestMultiAuthenticatorSessionFanOut(t *testing.T) {
 	))
 }
 
+// TestMultiAuthenticatorSessionLookupFailure verifies that a credential one
+// settler minted but could not check is reported as a failure, not as no
+// credential, so the proxy refuses the request rather than serving it with no
+// record of its charge.
+func TestMultiAuthenticatorSessionLookupFailure(t *testing.T) {
+	storeDown := errors.New("session store down")
+	stranger := &mockSettlerAuth{sessionID: "other", knows: false}
+	failing := &mockSettlerAuth{lookupErr: storeDown}
+
+	header := make(http.Header)
+	for _, multi := range []*MultiAuthenticator{
+		NewMultiAuthenticator(failing, stranger),
+		NewMultiAuthenticator(stranger, failing),
+	} {
+		_, _, err := multi.BearerSessionID(
+			context.Background(), &header,
+		)
+		require.ErrorIs(t, err, storeDown)
+	}
+
+	// A settler that does recognize the credential still wins.
+	owner := &mockSettlerAuth{sessionID: "session-abc", knows: true}
+	multi := NewMultiAuthenticator(failing, owner)
+	sessionID, _, err := multi.BearerSessionID(
+		context.Background(), &header,
+	)
+	require.NoError(t, err)
+	require.Equal(t, "session-abc", sessionID)
+}
+
 // TestMultiAuthenticatorNoSettlers verifies that a stack with no session
 // authenticator reports no session rather than pretending to hold one.
 func TestMultiAuthenticatorNoSettlers(t *testing.T) {
 	multi := NewMultiAuthenticator(&mockAuthenticator{})
 
 	header := make(http.Header)
-	_, _, ok := multi.BearerSessionID(context.Background(), &header)
-	require.False(t, ok)
+	_, _, err := multi.BearerSessionID(context.Background(), &header)
+	require.ErrorIs(t, err, ErrNoSessionBearer)
 
 	require.Error(t, multi.SettleSessionRequest(
 		context.Background(), "session-abc", 7, 19,

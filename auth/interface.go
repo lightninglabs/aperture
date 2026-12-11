@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"time"
 
@@ -231,6 +232,10 @@ type PricedChallenger interface {
 		serviceName string, prices ChallengePrices) (http.Header, error)
 }
 
+// ErrNoSessionBearer is the error BearerSessionID returns for a header that
+// holds no session bearer credential.
+var ErrNoSessionBearer = errors.New("no session bearer credential")
+
 // SessionSettler is an optional interface an Authenticator implements when it
 // holds prepaid session balances that are drawn down per request.
 //
@@ -245,21 +250,48 @@ type PricedChallenger interface {
 type SessionSettler interface {
 	// BearerSessionID returns the session a bearer credential in the header
 	// draws against, along with the amount that credential's challenge
-	// quoted and that the authenticator has already deducted. It reports
-	// false for a header that is not a bearer credential the implementation
-	// itself would accept.
+	// quoted and that the authenticator has already deducted. It returns
+	// ErrNoSessionBearer for a header that holds no bearer credential the
+	// implementation minted the challenge for.
+	//
+	// Any other error means the header holds such a credential, but it
+	// could not be checked against its session, for example on a store
+	// failure. The authenticator may have charged the request all the
+	// same, so the caller must not serve it: with no record of the charge,
+	// the request could not be settled.
 	//
 	// The implementation must re-verify the credential rather than trust
 	// that authentication already passed. A request can carry credentials
 	// for several schemes at once, and only one of them needs to have been
 	// the one that authenticated it.
 	BearerSessionID(ctx context.Context, header *http.Header) (
-		sessionID string, chargedSats int64, ok bool)
+		sessionID string, chargedSats int64, err error)
 
 	// SettleSessionRequest reconciles a request that was charged
 	// chargedSats against the actualSats it turned out to cost.
 	SettleSessionRequest(ctx context.Context, sessionID string,
 		chargedSats, actualSats int64) error
+}
+
+// SessionRequestTracker is implemented by a SessionSettler whose close waits
+// for the requests charged against the session to settle first.
+type SessionRequestTracker interface {
+	// SessionStopped returns a channel that is closed when a close of the
+	// session starts. A request charged against the session should end
+	// then, so the close does not wait for it longer than it must. It
+	// returns nil if no request of the session is in flight.
+	SessionStopped(sessionID string) <-chan struct{}
+
+	// BearerSessionRequest returns the session that a bearer credential
+	// in the header, which the authenticator accepted, was counted
+	// against. Unlike BearerSessionID it reads no state, so it cannot
+	// fail for a credential the authenticator accepted.
+	BearerSessionRequest(header *http.Header) (sessionID string, ok bool)
+
+	// EndSessionRequest reports that a request the authenticator charged
+	// against the session is done: its cost is settled or its charge was
+	// returned. Call it exactly once for every charged request.
+	EndSessionRequest(sessionID string)
 }
 
 // Session represents an MPP prepaid session. The session is identified by the
