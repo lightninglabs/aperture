@@ -1659,9 +1659,10 @@ func createAdminServer(cfg *Config,
 			},
 		)
 
-		// The peer check is applied by dashboardMounts, which also
-		// decides which listener the dashboard is served on. The proxy
-		// chain is CSRF, then security headers, then the handler.
+		// The peer and Host checks are applied by dashboardMounts,
+		// which also decides which listener the dashboard is served
+		// on. The proxy chain is CSRF, then security headers, then
+		// the handler.
 		dashPriority, dashFallback, dedicated := dashboardMounts(
 			csrfProtect(addSecurityHeaders(proxyHandler)),
 			addSecurityHeaders(dashHandler),

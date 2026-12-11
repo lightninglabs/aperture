@@ -263,8 +263,9 @@ type AdminConfig struct {
 	DashboardListen string `long:"dashboardlisten" description:"Serve the embedded dashboard only on this loopback host:port instead of the main listener. Set this whenever aperture runs behind a reverse proxy." yaml:"dashboardlisten"`
 
 	// DashboardAllowNonLoopback lets DashboardListen bind a non-loopback
-	// address and drops the loopback peer check on that listener. Anyone
-	// who can reach such a listener gets admin access.
+	// address, drops the loopback peer check on that listener and lets it
+	// accept any IP literal as the Host. Anyone who can reach such a
+	// listener gets admin access.
 	DashboardAllowNonLoopback bool `long:"dashboardallownonloopback" description:"DANGEROUS: allow admin.dashboardlisten to bind a non-loopback address, giving admin access to anyone who can reach it." yaml:"dashboardallownonloopback"`
 }
 

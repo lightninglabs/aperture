@@ -55,6 +55,45 @@ func requireLoopback(next http.Handler) http.Handler {
 	})
 }
 
+// dashboardHostAllowed reports whether host, the Host of a dashboard request,
+// is one the dashboard answers to: a loopback IP literal or localhost, in any
+// case and with any port, since an SSH tunnel may forward another local port.
+// With anyIP set, any IP literal is accepted as well. Every other name is
+// refused, as the dashboard has no way to tell which machine it points at.
+func dashboardHostAllowed(host string, anyIP bool) bool {
+	name := host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		name = h
+	} else if strings.HasPrefix(host, "[") &&
+		strings.HasSuffix(host, "]") {
+
+		name = host[1 : len(host)-1]
+	}
+
+	if strings.EqualFold(name, "localhost") {
+		return true
+	}
+
+	ip := net.ParseIP(name)
+	if ip == nil {
+		return false
+	}
+
+	return anyIP || ip.IsLoopback()
+}
+
+// requireDashboardHost rejects requests whose Host fails
+// dashboardHostAllowed.
+func requireDashboardHost(anyIP bool, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !dashboardHostAllowed(r.Host, anyIP) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 // validateDashboardListen checks the dedicated dashboard listen address. The
 // host must be a loopback IP literal unless allowNonLoopback is set, since the
 // dashboard hands out admin access to anyone who can reach it. Host names,
@@ -85,13 +124,13 @@ func validateDashboardListen(addr string, allowNonLoopback bool) error {
 
 // dashboardMounts decides where the dashboard is served. proxyHandler serves
 // the credential-injecting /api/proxy/ path and dashHandler the static
-// assets; neither should carry a peer check yet.
+// assets; neither should have a peer or Host check yet.
 //
 // With dedicated set, nothing is mounted on the main listener and the
 // returned handler is meant for its own loopback server. Otherwise the
 // dashboard is mounted on the main listener, and the catch-all only claims
-// requests that pass directLoopback, so every other request falls through to
-// the static file server.
+// requests that pass directLoopback and dashboardHostAllowed, so every other
+// request falls through to the static file server.
 func dashboardMounts(proxyHandler, dashHandler http.Handler, dedicated,
 	allowNonLoopback bool) ([]proxy.LocalService, []proxy.LocalService,
 	http.Handler) {
@@ -111,27 +150,35 @@ func dashboardMounts(proxyHandler, dashHandler http.Handler, dedicated,
 		))
 
 		// The escape hatch exists for listeners whose peers are not
-		// on this machine, so the peer check would refuse them all.
+		// on this machine, so the peer check would refuse them all,
+		// and such peers may reach it by any of its IP addresses.
 		if !allowNonLoopback {
 			h = requireLoopback(h)
 		}
 
-		return nil, nil, h
+		return nil, nil, requireDashboardHost(allowNonLoopback, h)
+	}
+
+	local := func(r *http.Request) bool {
+		return directLoopback(r) && dashboardHostAllowed(r.Host, false)
+	}
+	guard := func(next http.Handler) http.Handler {
+		return requireDashboardHost(false, requireLoopback(next))
 	}
 
 	priority := []proxy.LocalService{proxy.NewLocalService(
-		requireLoopback(proxyHandler), func(r *http.Request) bool {
-			return directLoopback(r) && strings.HasPrefix(
+		guard(proxyHandler), func(r *http.Request) bool {
+			return local(r) && strings.HasPrefix(
 				r.URL.Path, dashboardProxyPrefix,
 			)
 		},
 	)}
 
-	// The matcher and the wrapper apply the same check. The matcher lets
-	// a public request fall through to the static file server rather
-	// than receive a 403, and the wrapper stays as a second guard.
+	// The matcher and the wrapper apply the same checks. The matcher
+	// lets any other request fall through to the static file server
+	// rather than receive a 403, and the wrapper stays as a second guard.
 	fallback := []proxy.LocalService{proxy.NewLocalService(
-		requireLoopback(dashHandler), directLoopback,
+		guard(dashHandler), local,
 	)}
 
 	return priority, fallback, nil
