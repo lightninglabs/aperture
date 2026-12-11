@@ -99,11 +99,12 @@ func newMeteredHarness(t *testing.T,
 	}
 
 	service := &Service{
-		Name:       "inference",
-		Auth:       "on",
-		HostRegexp: ".*",
-		Address:    strings.TrimPrefix(backend.URL, "http://"),
-		Protocol:   "http",
+		Name:               "inference",
+		Auth:               "on",
+		HostRegexp:         ".*",
+		Address:            strings.TrimPrefix(backend.URL, "http://"),
+		Protocol:           "http",
+		AuthWhitelistPaths: []string{"^/public/"},
 		DynamicPrice: pricer.Config{
 			Enabled:     true,
 			Metered:     true,
@@ -573,4 +574,143 @@ func TestMeteredDisconnectSettlesAtEstimate(t *testing.T) {
 	settle := int64((len(body)+3)/4 + harnessMaxTokens)
 	require.EqualValues(t, harnessBundleTokens-settle,
 		h.bundle(t).RemainingTokens)
+}
+
+// upgradePayload is what a test backend sends over an upgraded connection.
+const upgradePayload = "upgraded-stream-bytes"
+
+// upgradingBackend switches every request it gets to the websocket protocol
+// and writes upgradePayload over the connection.
+func upgradingBackend(w http.ResponseWriter, _ *http.Request) {
+	conn, buf, err := w.(http.Hijacker).Hijack()
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+
+	_, _ = buf.WriteString("HTTP/1.1 101 Switching Protocols\r\n" +
+		"Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n" +
+		upgradePayload)
+	_ = buf.Flush()
+}
+
+// sendUpgrade sends a request asking to upgrade to the websocket protocol
+// through a listener in front of the proxy, and returns the response status and
+// its body, or for a switch of protocols what came over the connection.
+func sendUpgrade(t *testing.T, p *Proxy, path, body string,
+	header http.Header) (int, string) {
+
+	t.Helper()
+
+	front := httptest.NewServer(p)
+	t.Cleanup(front.Close)
+
+	conn, err := net.Dial("tcp", strings.TrimPrefix(front.URL, "http://"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	require.NoError(t, conn.SetDeadline(time.Now().Add(10*time.Second)))
+
+	req, err := http.NewRequest(http.MethodPost, front.URL+path,
+		strings.NewReader(body))
+	require.NoError(t, err)
+	for name, values := range header {
+		req.Header[name] = values
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "websocket")
+	require.NoError(t, req.Write(conn))
+
+	reader := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(reader, req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	// The body of a switch of protocols is the connection itself, which
+	// the backend closes after its payload.
+	rest, err := io.ReadAll(resp.Body)
+	if resp.StatusCode == http.StatusSwitchingProtocols {
+		rest, err = io.ReadAll(reader)
+	}
+	require.NoError(t, err)
+
+	return resp.StatusCode, string(rest)
+}
+
+// TestMeteredUpgradeIsRefused checks that a metered service refuses a request
+// that asks to upgrade the connection before it authenticates, prices or
+// forwards it, so nothing reaches the backend and no reservation is taken,
+// while a public path of the same service, and a service that is not metered,
+// still upgrade. An Upgrade header without a protocol asks for nothing.
+func TestMeteredUpgradeIsRefused(t *testing.T) {
+	body := chatBody(`"` + knownModel + `"`)
+
+	t.Run("with a credential", func(t *testing.T) {
+		h := newMeteredHarness(t, upgradingBackend)
+
+		status, rest := sendUpgrade(
+			t, h.proxy, "/v1/realtime", body, h.token.header,
+		)
+		require.Equal(t, http.StatusBadRequest, status)
+		require.Contains(t, rest, "protocol upgrades are not "+
+			"served on a metered service")
+		require.NotContains(t, rest, upgradePayload)
+		require.Zero(t, h.backendHits.Load())
+		h.requireUntouched(t)
+	})
+
+	t.Run("without a credential", func(t *testing.T) {
+		h := newMeteredHarness(t, upgradingBackend)
+
+		status, _ := sendUpgrade(t, h.proxy, "/v1/realtime", body, nil)
+		require.Equal(t, http.StatusBadRequest, status)
+		require.Zero(t, h.backendHits.Load())
+		require.Zero(t, h.authenticator.challenges)
+	})
+
+	t.Run("service that is not metered", func(t *testing.T) {
+		h := newMeteredHarness(t, upgradingBackend)
+		h.service.DynamicPrice.Metered = false
+
+		status, rest := sendUpgrade(
+			t, h.proxy, "/v1/realtime", body, h.token.header,
+		)
+		require.Equal(t, http.StatusSwitchingProtocols, status)
+		require.Contains(t, rest, upgradePayload)
+	})
+
+	t.Run("empty upgrade value", func(t *testing.T) {
+		h := newMeteredHarness(t, func(w http.ResponseWriter,
+			_ *http.Request) {
+
+			_, _ = io.WriteString(w, `{"usage":{"total_tokens":1}}`)
+		})
+
+		r := httptest.NewRequest(
+			http.MethodPost, "http://proxy/v1/chat/completions",
+			strings.NewReader(body),
+		)
+		r.RemoteAddr = testRemoteAddr
+		r.Header = h.token.header.Clone()
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Connection", "Upgrade")
+		r.Header["Upgrade"] = []string{" "}
+		w := httptest.NewRecorder()
+		h.proxy.ServeHTTP(w, r)
+
+		require.Equal(t, http.StatusOK, w.Code)
+		require.EqualValues(t, 1, h.backendHits.Load())
+	})
+
+	t.Run("public path", func(t *testing.T) {
+		h := newMeteredHarness(t, upgradingBackend)
+
+		status, rest := sendUpgrade(
+			t, h.proxy, "/public/realtime", body, nil,
+		)
+		require.Equal(t, http.StatusSwitchingProtocols, status)
+		require.Contains(t, rest, upgradePayload)
+		require.EqualValues(t, 1, h.backendHits.Load())
+		h.requireUntouched(t)
+	})
 }

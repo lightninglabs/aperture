@@ -377,7 +377,9 @@ services:
       # read is billed the request's estimate. So set pathregexp to only the
       # endpoints the pricer prices and the public ones, for example
       # '^/v1/(chat/completions|models)$' with '^/v1/models$' on
-      # authwhitelistpaths for an endpoint that serves no tokens.
+      # authwhitelistpaths for an endpoint that serves no tokens. A request
+      # that asks to upgrade the connection, such as a WebSocket, gets a 400
+      # outside authwhitelistpaths.
       # metered: true
 
       # The maximum number of trailing response body bytes captured for

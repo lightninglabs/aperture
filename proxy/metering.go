@@ -112,6 +112,24 @@ func (s *Service) meteredPricer() (pricer.MeteredPricer, bool) {
 	return mp, ok
 }
 
+// refusesUpgrade reports whether the service refuses the request because it
+// asks to upgrade the connection while the service is metered. Metering reads
+// what was served from a response body, and the response to an upgrade is a
+// connection instead. An Upgrade header with no protocol asks for nothing.
+func (s *Service) refusesUpgrade(r *http.Request) bool {
+	if _, metered := s.meteredPricer(); !metered {
+		return false
+	}
+
+	for _, value := range r.Header.Values("Upgrade") {
+		if strings.TrimSpace(value) != "" {
+			return true
+		}
+	}
+
+	return false
+}
+
 // usageTailBytes returns the configured cap for the captured response body
 // tail of the service.
 func (s *Service) usageTailBytes() int {

@@ -619,6 +619,23 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	// accordingly.
 	authLevel := target.AuthRequired(r)
 
+	// A metered service bills what flows through a response body, and an
+	// upgraded connection bypasses it. Refuse the upgrade before anything
+	// is priced or reserved. A public path is not metered, so it may still
+	// upgrade.
+	if !authLevel.IsOff() && target.refusesUpgrade(r) {
+		prefixLog.Debugf("Refusing protocol upgrade on metered "+
+			"service %s", target.Name)
+		addCorsHeaders(w.Header())
+		sendDirectResponse(
+			w, r, http.StatusBadRequest,
+			"protocol upgrades are not served on a metered "+
+				"service",
+		)
+
+		return
+	}
+
 	// checkRateLimit is a helper that checks rate limits after determining
 	// the authentication status. This ensures we only use L402 token IDs
 	// for authenticated requests, preventing DoS via garbage tokens.

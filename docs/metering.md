@@ -230,6 +230,11 @@ endpoint whose cost it does not track. Put endpoints that serve no tokens,
 like `GET /v1/models`, on `authwhitelistpaths`, where they are served without
 metering and without a credential.
 
+A metered service also refuses a request that asks to upgrade the connection,
+such as a WebSocket handshake, with a 400 before it is priced or forwarded,
+since metering reads what was served from a response body. A path on
+`authwhitelistpaths` may still upgrade.
+
 ## How L402 requests are metered
 
 An L402 credential is a macaroon plus the preimage of the invoice the buyer

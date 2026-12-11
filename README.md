@@ -252,6 +252,10 @@ Changes that need attention when upgrading from an earlier version:
   Set the service's `pathregexp` to only the endpoints the price server prices
   and the ones on `authwhitelistpaths`, and move endpoints that serve no
   tokens to `authwhitelistpaths`, where they are not metered.
+* A metered service now refuses a request that asks to upgrade the
+  connection, such as a WebSocket handshake, with a 400, unless its path is on
+  `authwhitelistpaths`. Serve such endpoints from a service that is not
+  metered.
 
 ## Admin API
 
