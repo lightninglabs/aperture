@@ -7,6 +7,7 @@ import (
 
 	"github.com/lightninglabs/aperture/l402"
 	"github.com/lightninglabs/aperture/mint"
+	"github.com/lightninglabs/aperture/mpp"
 	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lntypes"
 	"gopkg.in/macaroon.v2"
@@ -243,11 +244,12 @@ type PricedChallenger interface {
 // them: the proxy costs a completed request and hands the reconciliation back
 // to whoever owns the balance.
 type SessionSettler interface {
-	// BearerSessionID returns the session a bearer credential in the header
-	// draws against, along with the amount that credential's challenge
+	// BearerSessionID returns the session a credential in the header draws
+	// against when it paid for its request out of the session, as a bearer
+	// or an open does, along with the amount that credential's challenge
 	// quoted and that the authenticator has already deducted. It reports
-	// false for a header that is not a bearer credential the implementation
-	// itself would accept.
+	// false for any other header, and for a credential the implementation
+	// itself would not accept.
 	//
 	// The implementation must re-verify the credential rather than trust
 	// that authentication already passed. A request can carry credentials
@@ -260,6 +262,32 @@ type SessionSettler interface {
 	// chargedSats against the actualSats it turned out to cost.
 	SettleSessionRequest(ctx context.Context, sessionID string,
 		chargedSats, actualSats int64) error
+}
+
+// SessionController is an optional interface an Authenticator implements when
+// some of the credentials it accepts manage a session rather than pay for the
+// request they arrive with.
+//
+// Accept answers whether a credential is valid, and for a top-up or a close it
+// is, but such a request has paid for nothing beyond the change to the session.
+// The proxy asks this interface which requests those are, and answers them
+// itself instead of serving them from the backend.
+type SessionController interface {
+	// SessionControlAction returns the action of a session credential in
+	// the header that tops up or closes a session. It reports false for
+	// any other header, including the open and bearer credentials that
+	// pay for the request they arrive with.
+	//
+	// It does not verify the credential. Reporting true only stops a
+	// request from reaching the backend, so a credential that merely
+	// parses can never gain anything from it.
+	SessionControlAction(header *http.Header) (mpp.SessionAction, bool)
+
+	// SessionControlAnswer returns the JSON body and the Payment-Receipt
+	// header that answer a top-up or close credential in the header once
+	// Accept has run on it, and false for any other header.
+	SessionControlAnswer(header *http.Header, serviceName string) ([]byte,
+		http.Header, bool)
 }
 
 // Session represents an MPP prepaid session. The session is identified by the
