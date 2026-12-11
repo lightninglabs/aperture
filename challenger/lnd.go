@@ -1032,6 +1032,10 @@ type boundedInvoiceClient interface {
 func (l *LndChallenger) NewChallenge(ctx context.Context,
 	price int64) (string, lntypes.Hash, error) {
 
+	if err := checkAmount(price); err != nil {
+		return "", lntypes.ZeroHash, err
+	}
+
 	// Obtain a new invoice from lnd first. We need to know the payment hash
 	// so we can add it as a caveat to the macaroon.
 	invoice, err := l.genInvoiceReq(price)
