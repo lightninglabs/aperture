@@ -1887,6 +1887,34 @@ func deriveHMACSecret(store mint.SecretStore) ([]byte, error) {
 	return secret[:], nil
 }
 
+// newNanoAuthenticator builds the Nano charge authenticator the auth config
+// describes.
+func newNanoAuthenticator(cfg *AuthConfig, realm string, hmacSecret []byte,
+	chargeStore auth.ChargeStore) (*auth.MPPNanoAuthenticator, error) {
+
+	rawPerSat, err := cfg.nanoRawPerSat()
+	if err != nil {
+		return nil, err
+	}
+
+	node, err := auth.NewNanoNodeClient(
+		cfg.NanoNodeURL, cfg.NanoAllowPrivateNode,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	return auth.NewMPPNanoAuthenticator(auth.MPPNanoConfig{
+		Account:         cfg.NanoAccount,
+		RawPerSat:       rawPerSat,
+		Node:            node,
+		Realm:           realm,
+		HMACSecret:      hmacSecret,
+		ChargeStore:     chargeStore,
+		ChallengeExpiry: cfg.MPPChallengeExpiry,
+	})
+}
+
 // createProxy creates the proxy with all the services it needs.
 // adminPriorityServices are checked before proxy backend matching (e.g. admin
 // gRPC, REST, dashboard proxy). adminFallbackServices are checked after proxy
@@ -1991,6 +2019,23 @@ func createProxy(cfg *Config, services []*proxy.Service,
 		mppCleanup = mppAuth.Stop
 
 		auths := []auth.Authenticator{l402Auth, mppAuth}
+
+		// Optionally offer a Nano charge next to the Lightning one. It
+		// shares the charge store, which mppAuth already prunes.
+		if cfg.Authenticator.NanoAccount != "" {
+			nanoAuth, err := newNanoAuthenticator(
+				cfg.Authenticator, realm, hmacSecret,
+				mppChargeStore,
+			)
+			if err != nil {
+				mppCleanup()
+				return nil, nil, err
+			}
+			auths = append(auths, nanoAuth)
+
+			log.Infof("MPP Nano charge enabled for %s",
+				cfg.Authenticator.NanoAccount)
+		}
 
 		// Optionally add the session authenticator.
 		if cfg.Authenticator.EnableSessions && mppSessionStore != nil {

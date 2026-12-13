@@ -143,6 +143,24 @@ authenticator:
   # Session idle timeout in seconds. Default: 300 (5 minutes).
   # sessionidletimeout: 300
 
+  # Offer a Nano (XNO) charge challenge next to the Lightning one on MPP
+  # services. Each challenge asks for an exact amount of raw, unique to the
+  # challenge, to be sent to this address; the credential names the send
+  # block, which is checked with the node's block_info and spent once.
+  # Requires enablempp. Aperture holds no Nano keys and sends no funds.
+  # nanoaccount: "nano_..."
+
+  # JSON RPC URL of the Nano node used to look up send blocks. It must be
+  # https on a public address unless nanoallowprivatenode is set, which also
+  # allows a node on loopback or a private network over plain http.
+  # Redirects are not followed.
+  # nanonodeurl: "https://node.example.com/rpc"
+  # nanoallowprivatenode: false
+
+  # Raw (10^-30 XNO) asked per satoshi of service price. Fixed by the
+  # operator; no exchange rate is fetched.
+  # nanorawpersat: "1000000000000000000000"
+
 # Admin API configuration. Provides gRPC/REST endpoints for managing services,
 # transactions, and tokens at runtime. Disabled by default.
 # admin:

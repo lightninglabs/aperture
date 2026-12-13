@@ -3,6 +3,7 @@ package aperture
 import (
 	"errors"
 	"fmt"
+	"math/big"
 	"net"
 	"net/url"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"github.com/goccy/go-yaml"
 	"github.com/lightninglabs/aperture/aperturedb"
 	"github.com/lightninglabs/aperture/auth"
+	"github.com/lightninglabs/aperture/mpp"
 	"github.com/lightninglabs/aperture/netutil"
 	"github.com/lightninglabs/aperture/proxy"
 	"github.com/lightningnetwork/lnd/build"
@@ -130,6 +132,35 @@ type AuthConfig struct {
 	// SessionIdleTimeout is the idle timeout for sessions in seconds.
 	// Defaults to 300 (5 minutes) if not set.
 	SessionIdleTimeout int `long:"sessionidletimeout" description:"Session idle timeout in seconds" default-mask:"300"`
+
+	// NanoAccount, when set, adds a Nano (XNO) charge challenge next to
+	// the Lightning one on MPP services, asking for payment to this
+	// nano_ address. It requires enablempp.
+	NanoAccount string `long:"nanoaccount" description:"nano_ address to offer a Nano MPP charge for (requires enablempp)"`
+
+	// NanoNodeURL is the JSON RPC endpoint of the Nano node used to look
+	// up the send blocks that credentials name. Only block_info is
+	// called.
+	NanoNodeURL string `long:"nanonodeurl" description:"JSON RPC URL of the Nano node used to verify payments (block_info only)"`
+
+	// NanoRawPerSat converts service prices in satoshis to raw, as a
+	// decimal integer. It is fixed; no exchange rate is fetched.
+	NanoRawPerSat string `long:"nanorawpersat" description:"Raw (10^-30 XNO) charged per satoshi of service price"`
+
+	// NanoAllowPrivateNode allows the Nano node to be on a loopback or
+	// private address and to be reached over plain http.
+	NanoAllowPrivateNode bool `long:"nanoallowprivatenode" description:"Allow a Nano node on a loopback or private address, and plain http"`
+}
+
+// nanoRawPerSat parses NanoRawPerSat.
+func (a *AuthConfig) nanoRawPerSat() (*big.Int, error) {
+	raw, ok := new(big.Int).SetString(a.NanoRawPerSat, 10)
+	if !ok || raw.Sign() <= 0 {
+		return nil, fmt.Errorf("nanorawpersat must be a positive "+
+			"integer, got %q", a.NanoRawPerSat)
+	}
+
+	return raw, nil
 }
 
 func (a *AuthConfig) validate() error {
@@ -148,6 +179,25 @@ func (a *AuthConfig) validate() error {
 		if err := auth.ValidateChallengeExpiry(
 			a.MPPChallengeExpiry,
 		); err != nil {
+			return err
+		}
+	}
+
+	if a.NanoAccount != "" {
+		if !a.EnableMPP {
+			return errors.New("nanoaccount requires enablempp " +
+				"to be set")
+		}
+		if _, err := mpp.DecodeNanoAddress(a.NanoAccount); err != nil {
+			return fmt.Errorf("nanoaccount: %w", err)
+		}
+		if _, err := a.nanoRawPerSat(); err != nil {
+			return err
+		}
+		err := auth.ValidateNanoNodeURL(
+			a.NanoNodeURL, a.NanoAllowPrivateNode,
+		)
+		if err != nil {
 			return err
 		}
 	}
