@@ -493,11 +493,13 @@ func newSettlementHarness(t *testing.T, lnd *fakeLnd, retry time.Duration,
 		errChan:         h.mainErr,
 		strictVerify:    false,
 		settlementRetry: retry,
-		onSettled: func(hash lntypes.Hash) {
+		onSettled: func(hash lntypes.Hash) error {
 			h.mu.Lock()
 			defer h.mu.Unlock()
 
 			h.settled = append(h.settled, hash)
+
+			return nil
 		},
 		settlementQueue: newSettlementQueue(),
 	}
@@ -1068,11 +1070,13 @@ func TestStrictVerifyWithSettlementCallback(t *testing.T) {
 		invoicesCond: sync.NewCond(invoicesMtx),
 		errChan:      mainErr,
 		strictVerify: true,
-		onSettled: func(hash lntypes.Hash) {
+		onSettled: func(hash lntypes.Hash) error {
 			mu.Lock()
 			defer mu.Unlock()
 
 			settled = append(settled, hash)
+
+			return nil
 		},
 		settlementQueue: newSettlementQueue(),
 	}

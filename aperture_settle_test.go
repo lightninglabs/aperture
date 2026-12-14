@@ -217,11 +217,15 @@ func TestStartupSettlesOnlyPendingTransactions(t *testing.T) {
 	var callsMu sync.Mutex
 	opts := append(
 		buildChallengerOpts(store),
-		challenger.WithSettlementCallback(func(hash lntypes.Hash) {
-			callsMu.Lock()
-			defer callsMu.Unlock()
-			calls = append(calls, hash)
-		}),
+		challenger.WithSettlementCallback(
+			func(hash lntypes.Hash) error {
+				callsMu.Lock()
+				defer callsMu.Unlock()
+				calls = append(calls, hash)
+
+				return nil
+			},
+		),
 	)
 
 	c, err := challenger.NewLndChallenger(
