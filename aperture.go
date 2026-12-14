@@ -1880,11 +1880,11 @@ func serviceFromDBRow(row aperturedb.ServiceRow,
 // backend at the address in the config file, and the admin API can neither
 // show them nor move a service that sets one, so the config file owns the
 // address of such a service: an address saved through the admin API is
-// ignored, with a warning. tlsskipverify is only valid with protocol https, so
-// it is dropped, with a warning, rather than stopping aperture, if the admin
-// API saved another protocol for an https config service. A tlscertpath has no
-// effect there and is kept, so it applies again if the service is switched
-// back to https.
+// ignored, with a warning. tlsskipverify and tlsservername are only valid with
+// protocol https, so they are dropped, with a warning, rather than stopping
+// aperture, if the admin API saved another protocol for an https config
+// service. A tlscertpath has no effect there and is kept, so it applies again
+// if the service is switched back to https.
 func bindBackendTLSOptions(service, configService *proxy.Service) {
 	if !service.HasBackendTLSOptions() {
 		return
@@ -1900,13 +1900,14 @@ func bindBackendTLSOptions(service, configService *proxy.Service) {
 	}
 
 	if configService.Protocol == "https" && service.Protocol != "https" &&
-		service.TLSSkipVerify {
+		(service.TLSSkipVerify || service.TLSServerName != "") {
 
-		log.Warnf("Service %v: tlsskipverify in the config file is "+
-			"ignored, the protocol saved through the admin API "+
-			"is %v", service.Name, service.Protocol)
+		log.Warnf("Service %v: tlsskipverify and tlsservername in the "+
+			"config file are ignored, the protocol saved through "+
+			"the admin API is %v", service.Name, service.Protocol)
 
 		service.TLSSkipVerify = false
+		service.TLSServerName = ""
 	}
 }
 

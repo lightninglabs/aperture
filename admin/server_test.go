@@ -478,6 +478,67 @@ func TestServiceAtSkipVerifyAddress(t *testing.T) {
 	)
 }
 
+// TestServiceAtNamedAddress checks that a service created through the admin API
+// may share the address of a config service with a tlsservername, and that a
+// service with a name is not moved to an address with another name.
+func TestServiceAtNamedAddress(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	services := []*proxy.Service{{
+		Name:          "named",
+		Address:       "10.0.0.1:443",
+		Protocol:      "https",
+		HostRegexp:    ".*",
+		PathRegexp:    "^/named$",
+		TLSServerName: "a.example",
+	}, {
+		Name:          "other-named",
+		Address:       "10.0.0.2:443",
+		Protocol:      "https",
+		HostRegexp:    ".*",
+		PathRegexp:    "^/other-named$",
+		TLSServerName: "b.example",
+	}}
+	s := NewServer(ServerConfig{
+		Services: func() []*proxy.Service {
+			mu.Lock()
+			defer mu.Unlock()
+
+			return slices.Clone(services)
+		},
+		UpdateServices: func(s []*proxy.Service) error {
+			mu.Lock()
+			defer mu.Unlock()
+			services = s
+
+			return nil
+		},
+	})
+
+	_, err := s.CreateService(context.Background(),
+		&adminrpc.CreateServiceRequest{
+			Name:       "added",
+			Address:    "10.0.0.1:443",
+			Protocol:   "https",
+			PathRegexp: "^/added$",
+		},
+	)
+	require.NoError(t, err)
+
+	_, err = s.UpdateService(context.Background(),
+		&adminrpc.UpdateServiceRequest{
+			Name:    "other-named",
+			Address: "10.0.0.1:443",
+		},
+	)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.ErrorContains(
+		t, err, `service "other-named" sets TLS options in the `+
+			`config file, so its address can only be changed there`,
+	)
+}
+
 func TestDeleteService(t *testing.T) {
 	t.Parallel()
 

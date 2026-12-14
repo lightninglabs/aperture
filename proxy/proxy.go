@@ -1442,10 +1442,12 @@ func newBackendTransport(certPool *x509.CertPool, skipVerify bool,
 // the backend's address.
 type backendRoundTripper struct {
 	// verified holds, for each https backend address whose certificate is
-	// verified, the transport for that address. It trusts the system roots
-	// and the certificates of the https services at that address only, so
-	// a certificate named by one service is not trusted for the backend of
-	// a service at another address.
+	// verified, the transport for that address. It verifies the backend's
+	// certificate for the address's tlsservername, or else for the host
+	// in the address. It trusts the system roots and the certificates of
+	// the https services at that address only, so a certificate named by
+	// one service is not trusted for the backend of a service at another
+	// address.
 	verified map[string]*http.Transport
 
 	// other is the transport for the other backends, which are reached
@@ -1482,34 +1484,57 @@ func newBackendRoundTripper(services []*Service, roots *x509.CertPool,
 		)
 	}
 
+	// A transport pools its connections by address, and each has one
+	// server name, so each address gets its own.
 	for address, backend := range verifiedBackends(services, b.skipVerify) {
-		pool, err := certPool(roots, backend)
+		pool, err := certPool(roots, backend.services)
 		if err != nil {
 			return nil, err
 		}
 
-		b.verified[address] = newBackendTransport(
+		transport := newBackendTransport(
 			pool, false, dialTimeout, tlsHandshakeTimeout,
 		)
+		transport.TLSClientConfig.ServerName = backend.serverName
+		b.verified[address] = transport
 	}
 
 	return b, nil
 }
 
-// verifiedBackends returns, for each https backend address whose certificate
-// is verified, the https services with that address.
-func verifiedBackends(services []*Service,
-	skipVerify map[string]struct{}) map[string][]*Service {
+// verifiedBackend is an https backend address whose certificate is verified.
+type verifiedBackend struct {
+	// serverName is the name the backend's certificate is verified for.
+	// It is empty for the host in the address.
+	serverName string
 
-	backends := make(map[string][]*Service)
+	// services are the https services with the address.
+	services []*Service
+}
+
+// verifiedBackends returns the https backend addresses whose certificate is
+// verified. The name of an address is the one its services set. Services
+// without a name take it, and prepareServices refuses services of one address
+// that set different names.
+func verifiedBackends(services []*Service,
+	skipVerify map[string]struct{}) map[string]*verifiedBackend {
+
+	backends := make(map[string]*verifiedBackend)
 	for _, service := range httpsServices(services) {
 		if _, ok := skipVerify[service.Address]; ok {
 			continue
 		}
 
-		backends[service.Address] = append(
-			backends[service.Address], service,
-		)
+		backend, ok := backends[service.Address]
+		if !ok {
+			backend = &verifiedBackend{}
+			backends[service.Address] = backend
+		}
+
+		backend.services = append(backend.services, service)
+		if service.TLSServerName != "" {
+			backend.serverName = service.TLSServerName
+		}
 	}
 
 	return backends

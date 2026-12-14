@@ -105,6 +105,7 @@ func TestBackendTransportBounds(t *testing.T) {
 	require.False(t, backend.other.TLSClientConfig.InsecureSkipVerify)
 	require.Nil(t, backend.unverified)
 	require.Empty(t, backend.skipVerify)
+	require.Empty(t, transport.TLSClientConfig.ServerName)
 
 	require.NotNil(t, transport.DialContext)
 	require.Equal(
@@ -555,8 +556,8 @@ func TestUpdateServicesClosesIdleConnections(t *testing.T) {
 
 // TestValidateBackendTLSChange checks that a change of the services of a
 // running proxy is refused if it leaves services with and without
-// tlsskipverify at one address, or takes the tlscertpath of an address away
-// from the services still there.
+// tlsskipverify at one address, or takes the tlscertpath or tlsservername of
+// an address away from the services still there.
 func TestValidateBackendTLSChange(t *testing.T) {
 	t.Parallel()
 
@@ -680,6 +681,23 @@ func TestValidateBackendTLSChange(t *testing.T) {
 			},
 		},
 	}, {
+		name: "the only tlsservername of an address deleted",
+		current: []*Service{
+			{
+				Name:          "named",
+				Address:       "10.0.0.4:443",
+				Protocol:      "https",
+				TLSServerName: "lnd-alice",
+			},
+			service("admin", "10.0.0.4:443", "https", false),
+		},
+		updated: []*Service{
+			service("admin", "10.0.0.4:443", "https", false),
+		},
+		err: `services ["admin"] at the https backend 10.0.0.4:443 ` +
+			`use the tlsservername of services ["named"]: change ` +
+			`or delete them first`,
+	}, {
 		name:    "the checks UpdateServices makes",
 		current: []*Service{skipped},
 		updated: []*Service{
@@ -763,6 +781,32 @@ func TestSkipVerifyProtocol(t *testing.T) {
 	)
 }
 
+// newNamedTLSBackend starts a TLS backend whose certificate is valid for the
+// given host name only, and returns it with the path of its certificate. The
+// backend answers with the TLS server name and HTTP version it was reached
+// with.
+func newNamedTLSBackend(t *testing.T, host string,
+	http2 bool) (*httptest.Server, string) {
+
+	t.Helper()
+
+	backend := httptest.NewUnstartedServer(http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(
+				w, r.TLS.ServerName+" "+r.Proto,
+			)
+		},
+	))
+	backend.EnableHTTP2 = http2
+	backend.TLS = &tls.Config{
+		Certificates: []tls.Certificate{selfSignedCert(t, host)},
+	}
+	backend.StartTLS()
+	t.Cleanup(backend.Close)
+
+	return backend, writeCert(t, backend)
+}
+
 // backendAddress returns the address of a TLS test server, which is an IP.
 func backendAddress(backend *httptest.Server) string {
 	return strings.TrimPrefix(backend.URL, "https://")
@@ -777,4 +821,421 @@ func proxyGet(p *Proxy, path string) *httptest.ResponseRecorder {
 	p.ServeHTTP(recorder, req)
 
 	return recorder
+}
+
+// TestBackendServerName checks that a backend reached by an IP that its
+// certificate does not cover is verified for the service's tlsservername.
+func TestBackendServerName(t *testing.T) {
+	t.Parallel()
+
+	const certHost = "backend.example"
+
+	tests := []struct {
+		name string
+
+		// serverName is the service's tlsservername.
+		serverName string
+
+		// http2 lets the backend speak HTTP/2, as a gRPC backend does.
+		http2 bool
+
+		// served is whether the backend's response reaches the client.
+		served bool
+	}{{
+		name: "certificate not valid for the address is refused",
+	}, {
+		name:       "tlsservername the certificate is valid for",
+		serverName: certHost,
+		served:     true,
+	}, {
+		name:       "tlsservername over HTTP/2",
+		serverName: certHost,
+		http2:      true,
+		served:     true,
+	}, {
+		name:       "wrong tlsservername is refused",
+		serverName: "other.example",
+	}}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			backend, certPath := newNamedTLSBackend(
+				t, certHost, tc.http2,
+			)
+
+			p, err := New(auth.NewMockAuthenticator(), []*Service{{
+				Name:          "svc",
+				Auth:          "off",
+				HostRegexp:    ".*",
+				PathRegexp:    ".*",
+				Address:       backendAddress(backend),
+				Protocol:      "https",
+				TLSCertPath:   certPath,
+				TLSServerName: tc.serverName,
+			}}, nil, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				require.NoError(t, p.Close())
+			})
+
+			recorder := proxyGet(p, "/path")
+			if !tc.served {
+				require.Equal(
+					t, http.StatusBadGateway, recorder.Code,
+				)
+				require.Empty(t, recorder.Body.String())
+
+				return
+			}
+
+			// The name is also sent to the backend as the TLS
+			// server name.
+			proto := "HTTP/1.1"
+			if tc.http2 {
+				proto = "HTTP/2.0"
+			}
+			require.Equal(t, http.StatusOK, recorder.Code)
+			require.Equal(
+				t, certHost+" "+proto, recorder.Body.String(),
+			)
+		})
+	}
+}
+
+// TestBackendServerNamePerService checks that a service's tlsservername is
+// only used for the backend of that service.
+func TestBackendServerNamePerService(t *testing.T) {
+	t.Parallel()
+
+	const certHost = "backend.example"
+
+	// Two backends with a certificate for the same name, and one with the
+	// test server's own certificate, which is valid for its IP.
+	named, namedCert := newNamedTLSBackend(t, certHost, false)
+	unnamed, unnamedCert := newNamedTLSBackend(t, certHost, false)
+	plain := httptest.NewTLSServer(http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {},
+	))
+	t.Cleanup(plain.Close)
+
+	service := func(name string, backend *httptest.Server,
+		certPath, serverName string) *Service {
+
+		return &Service{
+			Name:          name,
+			Auth:          "off",
+			HostRegexp:    ".*",
+			PathRegexp:    "^/" + name + "$",
+			Address:       backendAddress(backend),
+			Protocol:      "https",
+			TLSCertPath:   certPath,
+			TLSServerName: serverName,
+		}
+	}
+
+	p, err := New(auth.NewMockAuthenticator(), []*Service{
+		service("named", named, namedCert, certHost),
+		service("unnamed", unnamed, unnamedCert, ""),
+		service("plain", plain, writeCert(t, plain), ""),
+	}, nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, p.Close())
+	})
+
+	require.Equal(t, http.StatusOK, proxyGet(p, "/named").Code)
+
+	// The name of the first service is not used for the second, so its
+	// certificate is still checked for its IP, and refused.
+	require.Equal(t, http.StatusBadGateway, proxyGet(p, "/unnamed").Code)
+
+	// A backend that is verified for its address still is.
+	require.Equal(t, http.StatusOK, proxyGet(p, "/plain").Code)
+}
+
+// TestBackendServerNameInherited checks that a service without TLS options,
+// such as one created through the admin API or loaded from the database, is
+// verified for the tlsservername of the config service at its address.
+func TestBackendServerNameInherited(t *testing.T) {
+	t.Parallel()
+
+	const certHost = "backend.example"
+
+	backend, certPath := newNamedTLSBackend(t, certHost, false)
+
+	p, err := New(auth.NewMockAuthenticator(), []*Service{{
+		Name:          "config",
+		Auth:          "off",
+		HostRegexp:    ".*",
+		PathRegexp:    "^/config$",
+		Address:       backendAddress(backend),
+		Protocol:      "https",
+		TLSCertPath:   certPath,
+		TLSServerName: certHost,
+	}, {
+		Name:       "database",
+		Auth:       "off",
+		HostRegexp: ".*",
+		PathRegexp: "^/database$",
+		Address:    backendAddress(backend),
+		Protocol:   "https",
+	}}, nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, p.Close())
+	})
+
+	for _, path := range []string{"/config", "/database"} {
+		recorder := proxyGet(p, path)
+		require.Equal(t, http.StatusOK, recorder.Code)
+		require.Equal(
+			t, certHost+" HTTP/1.1", recorder.Body.String(),
+		)
+	}
+}
+
+// TestBackendServerNameConfig checks that a tlsservername that cannot be used
+// is refused when the services are loaded, and on a later update.
+func TestBackendServerNameConfig(t *testing.T) {
+	t.Parallel()
+
+	service := func(name, address, serverName string,
+		skipVerify bool) *Service {
+
+		return &Service{
+			Name:          name,
+			Auth:          "off",
+			HostRegexp:    ".*",
+			Address:       address,
+			Protocol:      "https",
+			TLSServerName: serverName,
+			TLSSkipVerify: skipVerify,
+		}
+	}
+	plain := func(service *Service, protocol string) *Service {
+		service.Protocol = protocol
+
+		return service
+	}
+
+	// A service whose dynamic pricer cannot be set up, to check that the
+	// names are checked before any pricer is.
+	priced := service("priced", "10.0.0.9:443", "", false)
+	priced.DynamicPrice = pricer.Config{
+		Enabled:     true,
+		GRPCAddress: "127.0.0.1:1",
+		TLSCertPath: filepath.Join(t.TempDir(), "missing"),
+	}
+
+	tests := []struct {
+		name     string
+		services []*Service
+		err      string
+	}{{
+		name: "tlsservername on an http service",
+		services: []*Service{plain(
+			service("a", "10.0.0.1:80", "a.example", false),
+			"http",
+		)},
+		err: `service "a": tlsservername is only valid with ` +
+			`protocol https`,
+	}, {
+		name: "tlsservername without a protocol",
+		services: []*Service{plain(
+			service("a", "10.0.0.1:80", "a.example", false), "",
+		)},
+		err: `service "a": tlsservername is only valid with ` +
+			`protocol https`,
+	}, {
+		name: "an http service at a named address",
+		services: []*Service{
+			plain(service("a", "10.0.0.1:443", "", false), "http"),
+			service("b", "10.0.0.1:443", "b.example", false),
+		},
+	}, {
+		name: "names checked before a pricer is set up",
+		services: []*Service{
+			priced,
+			service("a", "10.0.0.1:443", "a.example", false),
+			service("b", "10.0.0.1:443", "b.example", false),
+		},
+		err: `services "a" and "b" have the address 10.0.0.1:443 ` +
+			`but a different tlsservername`,
+	}, {
+		name: "tlsservername with tlsskipverify",
+		services: []*Service{
+			service("a", "10.0.0.1:443", "a.example", true),
+		},
+		err: `service "a": tlsservername and tlsskipverify ` +
+			`cannot both be set`,
+	}, {
+		name: "different names for one address",
+		services: []*Service{
+			service("a", "10.0.0.1:443", "a.example", false),
+			service("b", "10.0.0.1:443", "b.example", false),
+		},
+		err: `services "a" and "b" have the address 10.0.0.1:443 ` +
+			`but a different tlsservername`,
+	}, {
+		name: "a name and no name for one address",
+		services: []*Service{
+			service("a", "10.0.0.1:443", "", false),
+			service("b", "10.0.0.1:443", "b.example", false),
+			service("c", "10.0.0.1:443", "", false),
+		},
+	}, {
+		name: "different names and no name for one address",
+		services: []*Service{
+			service("a", "10.0.0.1:443", "", false),
+			service("b", "10.0.0.1:443", "b.example", false),
+			service("c", "10.0.0.1:443", "c.example", false),
+		},
+		err: `services "b" and "c" have the address 10.0.0.1:443 ` +
+			`but a different tlsservername`,
+	}, {
+		name: "the same name for one address",
+		services: []*Service{
+			service("a", "10.0.0.1:443", "a.example", false),
+			service("b", "10.0.0.1:443", "a.example", false),
+		},
+	}, {
+		name: "a name and tlsskipverify for one address",
+		services: []*Service{
+			service("a", "10.0.0.1:443", "", true),
+			service("b", "10.0.0.1:443", "b.example", false),
+		},
+	}, {
+		name: "different names for different addresses",
+		services: []*Service{
+			service("a", "10.0.0.1:443", "a.example", false),
+			service("b", "10.0.0.2:443", "b.example", false),
+		},
+	}}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			loaded, err := New(
+				auth.NewMockAuthenticator(), tc.services, nil,
+				nil,
+			)
+			if tc.err == "" {
+				require.NoError(t, err)
+				require.NoError(t, loaded.Close())
+			} else {
+				require.EqualError(t, err, tc.err)
+			}
+
+			// The admin API changes the services of a running
+			// proxy, which is checked the same way.
+			p, err := New(
+				auth.NewMockAuthenticator(), []*Service{
+					service("c", "10.0.0.3:443", "", false),
+				}, nil, nil,
+			)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				require.NoError(t, p.Close())
+			})
+
+			err = p.UpdateServices(tc.services)
+			if tc.err == "" {
+				require.NoError(t, err)
+			} else {
+				require.EqualError(t, err, tc.err)
+			}
+		})
+	}
+}
+
+// TestBackendServerNamePool checks that a backend with a tlsservername only
+// trusts the certificates of the https services with its address.
+func TestBackendServerNamePool(t *testing.T) {
+	t.Parallel()
+
+	const certHost = "lnd-alice"
+
+	tests := []struct {
+		name string
+
+		// protocol is the protocol of the other service that names
+		// the backend's certificate.
+		protocol string
+
+		// sameAddress puts the other service at the backend's address.
+		sameAddress bool
+
+		// served is whether the backend's response reaches the client.
+		served bool
+	}{{
+		name:     "certificate of a service at another address",
+		protocol: "https",
+	}, {
+		name:        "certificate of an http service at the address",
+		protocol:    "http",
+		sameAddress: true,
+	}, {
+		name:        "certificate of an https service at the address",
+		protocol:    "https",
+		sameAddress: true,
+		served:      true,
+	}}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Both certificates are for the same name. The service
+			// trusts the first, and the backend has the second.
+			_, firstCert := newNamedTLSBackend(t, certHost, false)
+			backend, backendCert := newNamedTLSBackend(
+				t, certHost, false,
+			)
+
+			named := &Service{
+				Name:          "named",
+				Auth:          "off",
+				HostRegexp:    ".*",
+				PathRegexp:    "^/named$",
+				Address:       backendAddress(backend),
+				Protocol:      "https",
+				TLSCertPath:   firstCert,
+				TLSServerName: certHost,
+			}
+			other := &Service{
+				Name:        "other",
+				Auth:        "off",
+				HostRegexp:  ".*",
+				PathRegexp:  "^/other$",
+				Address:     "127.0.0.1:1",
+				Protocol:    tc.protocol,
+				TLSCertPath: backendCert,
+			}
+			if tc.sameAddress {
+				other.Address = named.Address
+				if tc.protocol == "https" {
+					other.TLSServerName = certHost
+				}
+			}
+
+			p, err := New(
+				auth.NewMockAuthenticator(),
+				[]*Service{named, other}, nil, nil,
+			)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				require.NoError(t, p.Close())
+			})
+
+			code := proxyGet(p, "/named").Code
+			if tc.served {
+				require.Equal(t, http.StatusOK, code)
+			} else {
+				require.Equal(t, http.StatusBadGateway, code)
+			}
+		})
+	}
 }

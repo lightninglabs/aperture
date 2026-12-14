@@ -179,8 +179,9 @@ func TestMergeServicesFromDBPreservesConfig(t *testing.T) {
 
 // TestMergeServicesFromDBBackendTLSOptions verifies that a config service
 // with TLS options keeps the address in the config file over one saved through
-// the admin API, that tlsskipverify is dropped if the admin API saved another
-// protocol than https, and that aperture starts with the merged services.
+// the admin API, that tlsskipverify and tlsservername are dropped if the admin
+// API saved another protocol than https, and that aperture starts with the
+// merged services.
 func TestMergeServicesFromDBBackendTLSOptions(t *testing.T) {
 	_, certPath := newSelfSignedBackendCert(t)
 
@@ -195,6 +196,9 @@ func TestMergeServicesFromDBBackendTLSOptions(t *testing.T) {
 		},
 		"tlsskipverify": func(s *proxy.Service) {
 			s.TLSSkipVerify = true
+		},
+		"tlsservername": func(s *proxy.Service) {
+			s.TLSServerName = "lnd-alice"
 		},
 	}
 
@@ -266,8 +270,8 @@ func TestMergeServicesFromDBBackendTLSOptions(t *testing.T) {
 				}
 				require.Equal(t, wantAddress, merged[0].Address)
 
-				// A tlscertpath is kept, tlsskipverify only on
-				// an https backend.
+				// A tlscertpath is kept, tlsskipverify and
+				// tlsservername only on an https backend.
 				https := tc.protocol != "http"
 				require.Equal(
 					t, config.TLSCertPath,
@@ -276,6 +280,13 @@ func TestMergeServicesFromDBBackendTLSOptions(t *testing.T) {
 				require.Equal(
 					t, config.TLSSkipVerify && https,
 					merged[0].TLSSkipVerify,
+				)
+				wantName := ""
+				if https {
+					wantName = config.TLSServerName
+				}
+				require.Equal(
+					t, wantName, merged[0].TLSServerName,
 				)
 
 				// The config service itself is not changed.
@@ -291,6 +302,51 @@ func TestMergeServicesFromDBBackendTLSOptions(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestMergeServicesFromDBMovedName verifies that a config service with a
+// tlsservername, which a row saved through the admin API moved to the address
+// of a config service with another name, goes back to its config address with
+// its name, and that aperture starts.
+func TestMergeServicesFromDBMovedName(t *testing.T) {
+	db := aperturedb.NewTestDB(t)
+	_, _, _, _, store := initSQLStores(db.BaseDB)
+
+	require.NoError(t, store.UpsertService(
+		t.Context(), aperturedb.ServiceParams{
+			Name:       "one",
+			Address:    "b:8443",
+			Protocol:   "https",
+			HostRegexp: ".*",
+			PathRegexp: "^/one$",
+			Auth:       "off",
+		},
+	))
+
+	merged := mergeServicesFromDB([]*proxy.Service{{
+		Name:          "one",
+		Address:       "a:8443",
+		Protocol:      "https",
+		TLSServerName: "one.example",
+		HostRegexp:    ".*",
+		PathRegexp:    "^/one$",
+		Auth:          "off",
+	}, {
+		Name:          "two",
+		Address:       "b:8443",
+		Protocol:      "https",
+		TLSServerName: "two.example",
+		HostRegexp:    ".*",
+		PathRegexp:    "^/two$",
+		Auth:          "off",
+	}}, store)
+	require.Equal(t, "a:8443", merged[0].Address)
+	require.Equal(t, "one.example", merged[0].TLSServerName)
+	require.Equal(t, "two.example", merged[1].TLSServerName)
+
+	p, err := proxy.New(auth.NewMockAuthenticator(), merged, nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, p.Close())
 }
 
 // TestMergeServicesFromDBHTTPConfigService verifies that the TLS options of a
