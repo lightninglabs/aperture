@@ -96,8 +96,8 @@ func TestBackendTransportBounds(t *testing.T) {
 	require.True(t, ok)
 	backend, ok := fixing.next.(*backendRoundTripper)
 	require.True(t, ok)
-	transport := backend.verified["127.0.0.1:1"]
-	require.NotNil(t, transport)
+	require.Contains(t, backend.verified, "127.0.0.1:1")
+	transport := backend.verified["127.0.0.1:1"].current.Load()
 
 	// Certificates are verified, and no transport exists that would skip
 	// it, since no service asked for that.
@@ -423,9 +423,9 @@ func TestCertPoolSystemRoots(t *testing.T) {
 	))
 	t.Cleanup(backend.Close)
 
-	pool, err = certPool(
-		roots, []*Service{{TLSCertPath: writeCert(t, backend)}},
-	)
+	certs, err := readCertFiles([]string{writeCert(t, backend)})
+	require.NoError(t, err)
+	pool, err = certPool(roots, certs)
 	require.NoError(t, err)
 	require.False(t, pool.Equal(system))
 	require.True(t, roots.Equal(system))
@@ -1238,4 +1238,282 @@ func TestBackendServerNamePool(t *testing.T) {
 			}
 		})
 	}
+}
+
+// newRotatingTLSBackend starts a TLS backend that presents the certificate
+// held by cert at each handshake, so a test can replace it.
+func newRotatingTLSBackend(t *testing.T,
+	cert *atomic.Pointer[tls.Certificate]) *httptest.Server {
+
+	t.Helper()
+
+	backend := httptest.NewUnstartedServer(http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {},
+	))
+	backend.TLS = &tls.Config{
+		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config,
+			error) {
+
+			return &tls.Config{
+				Certificates: []tls.Certificate{*cert.Load()},
+			}, nil
+		},
+	}
+	backend.StartTLS()
+	t.Cleanup(backend.Close)
+
+	return backend
+}
+
+// writeCertFile writes the given certificate to a PEM file at path.
+func writeCertFile(t *testing.T, path string, cert tls.Certificate) {
+	t.Helper()
+
+	certPEM := pem.EncodeToMemory(&pem.Block{
+		Type:  "CERTIFICATE",
+		Bytes: cert.Certificate[0],
+	})
+	require.NoError(t, os.WriteFile(path, certPEM, 0600))
+}
+
+// TestBackendCertificateRotation checks that a backend that replaced its
+// certificate, and the tlscertpath file with it, is trusted again without a
+// restart.
+func TestBackendCertificateRotation(t *testing.T) {
+	t.Parallel()
+
+	first := selfSignedCert(t, "127.0.0.1")
+	var current atomic.Pointer[tls.Certificate]
+	current.Store(&first)
+	backend := newRotatingTLSBackend(t, &current)
+
+	certPath := filepath.Join(t.TempDir(), "tls.cert")
+	writeCertFile(t, certPath, first)
+
+	p, err := New(auth.NewMockAuthenticator(), []*Service{{
+		Name:        "svc",
+		Auth:        "off",
+		HostRegexp:  ".*",
+		PathRegexp:  ".*",
+		Address:     backendAddress(backend),
+		Protocol:    "https",
+		TLSCertPath: certPath,
+	}}, nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, p.Close())
+	})
+
+	require.Equal(t, http.StatusOK, proxyGet(p, "/path").Code)
+
+	// The backend replaces its certificate and the file, as lnd does
+	// when it regenerates an expired one, and its restart ends the open
+	// connection.
+	second := selfSignedCert(t, "127.0.0.1")
+	current.Store(&second)
+	writeCertFile(t, certPath, second)
+	backend.CloseClientConnections()
+
+	// The first request after that fails to verify, and the file is read
+	// again for the requests that follow.
+	require.Equal(t, http.StatusBadGateway, proxyGet(p, "/path").Code)
+	require.Equal(t, http.StatusOK, proxyGet(p, "/path").Code)
+}
+
+// TestAddressTransportReload checks when the certificate files of a backend
+// address are read again, and that files that cannot be used keep the current
+// transport.
+func TestAddressTransportReload(t *testing.T) {
+	t.Parallel()
+
+	first := selfSignedCert(t, "127.0.0.1")
+	var current atomic.Pointer[tls.Certificate]
+	current.Store(&first)
+	backend := newRotatingTLSBackend(t, &current)
+
+	certPath := filepath.Join(t.TempDir(), "tls.cert")
+	writeCertFile(t, certPath, first)
+
+	b, err := newBackendRoundTripper([]*Service{{
+		Name:        "svc",
+		Address:     backendAddress(backend),
+		Protocol:    "https",
+		TLSCertPath: certPath,
+	}}, x509.NewCertPool(), time.Second, time.Second)
+	require.NoError(t, err)
+	t.Cleanup(b.CloseIdleConnections)
+	a := b.verified[backendAddress(backend)]
+
+	get := func() error {
+		req, err := http.NewRequest(http.MethodGet, backend.URL, nil)
+		require.NoError(t, err)
+
+		resp, err := a.RoundTrip(req)
+		if err == nil {
+			require.NoError(t, resp.Body.Close())
+		}
+
+		return err
+	}
+	require.NoError(t, get())
+
+	start := a.current.Load()
+	now := time.Now()
+
+	// An unchanged file keeps the transport.
+	a.reloadCerts(now)
+	require.Same(t, start, a.current.Load())
+
+	// So do a file that holds no certificate and a missing file, and
+	// requests still go through.
+	require.NoError(t, os.WriteFile(certPath, []byte("not a cert"), 0600))
+	a.reloadCerts(now.Add(certReloadInterval))
+	require.Same(t, start, a.current.Load())
+	require.NoError(t, get())
+
+	require.NoError(t, os.Remove(certPath))
+	a.reloadCerts(now.Add(2 * certReloadInterval))
+	require.Same(t, start, a.current.Load())
+	require.NoError(t, get())
+
+	// A changed file is not read again within the interval after the last
+	// read.
+	second := selfSignedCert(t, "127.0.0.1")
+	writeCertFile(t, certPath, second)
+	a.reloadCerts(now.Add(3*certReloadInterval - time.Second))
+	require.Same(t, start, a.current.Load())
+
+	// After it, it is, and the new transport trusts the new certificate
+	// only.
+	a.reloadCerts(now.Add(3 * certReloadInterval))
+	require.NotSame(t, start, a.current.Load())
+
+	// Reading the new file again keeps the new transport.
+	rotated := a.current.Load()
+	a.reloadCerts(now.Add(4 * certReloadInterval))
+	require.Same(t, rotated, a.current.Load())
+
+	var verifyErr *tls.CertificateVerificationError
+	require.ErrorAs(t, get(), &verifyErr)
+
+	current.Store(&second)
+	backend.CloseClientConnections()
+	require.NoError(t, get())
+}
+
+// TestAddressTransportReloadOnVerifyError checks that the certificate files
+// are only read again after a request whose backend certificate failed to
+// verify, and then not again for each such request.
+func TestAddressTransportReloadOnVerifyError(t *testing.T) {
+	t.Parallel()
+
+	// Nothing listens at the first address, and the second has a
+	// certificate the service does not name.
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	closedAddr := lis.Addr().String()
+	require.NoError(t, lis.Close())
+
+	untrusted := selfSignedCert(t, "127.0.0.1")
+	var current atomic.Pointer[tls.Certificate]
+	current.Store(&untrusted)
+	backend := newRotatingTLSBackend(t, &current)
+
+	certPath := filepath.Join(t.TempDir(), "tls.cert")
+	writeCertFile(t, certPath, selfSignedCert(t, "127.0.0.1"))
+
+	service := func(name, address string) *Service {
+		return &Service{
+			Name:        name,
+			Address:     address,
+			Protocol:    "https",
+			TLSCertPath: certPath,
+		}
+	}
+	b, err := newBackendRoundTripper([]*Service{
+		service("closed", closedAddr),
+		service("untrusted", backendAddress(backend)),
+	}, x509.NewCertPool(), time.Second, time.Second)
+	require.NoError(t, err)
+	t.Cleanup(b.CloseIdleConnections)
+
+	lastReload := func(address string) time.Time {
+		a := b.verified[address]
+		a.mu.Lock()
+		defer a.mu.Unlock()
+
+		return a.lastReload
+	}
+	get := func(address string) {
+		req, err := http.NewRequest(
+			http.MethodGet, "https://"+address, nil,
+		)
+		require.NoError(t, err)
+
+		resp, err := b.RoundTrip(req)
+		if err == nil {
+			require.NoError(t, resp.Body.Close())
+		}
+		require.Error(t, err)
+	}
+
+	get(closedAddr)
+	require.True(t, lastReload(closedAddr).IsZero())
+
+	get(backendAddress(backend))
+	read := lastReload(backendAddress(backend))
+	require.False(t, read.IsZero())
+
+	get(backendAddress(backend))
+	require.Equal(t, read, lastReload(backendAddress(backend)))
+}
+
+// TestAddressTransportReloadClosesIdleConnections checks that a reload that
+// replaces the transport closes the idle connections of the replaced one.
+func TestAddressTransportReloadClosesIdleConnections(t *testing.T) {
+	t.Parallel()
+
+	first := selfSignedCert(t, "127.0.0.1")
+	var closed atomic.Int32
+	backend := httptest.NewUnstartedServer(http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {},
+	))
+	backend.TLS = &tls.Config{Certificates: []tls.Certificate{first}}
+	backend.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateClosed {
+			closed.Add(1)
+		}
+	}
+	backend.StartTLS()
+	t.Cleanup(backend.Close)
+
+	certPath := filepath.Join(t.TempDir(), "tls.cert")
+	writeCertFile(t, certPath, first)
+
+	b, err := newBackendRoundTripper([]*Service{{
+		Name:        "svc",
+		Address:     backendAddress(backend),
+		Protocol:    "https",
+		TLSCertPath: certPath,
+	}}, x509.NewCertPool(), time.Second, time.Second)
+	require.NoError(t, err)
+	t.Cleanup(b.CloseIdleConnections)
+	a := b.verified[backendAddress(backend)]
+
+	// The request leaves an idle connection on the current transport.
+	req, err := http.NewRequest(http.MethodGet, backend.URL, nil)
+	require.NoError(t, err)
+	resp, err := a.RoundTrip(req)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	require.Zero(t, closed.Load())
+
+	start := a.current.Load()
+	writeCertFile(t, certPath, selfSignedCert(t, "127.0.0.1"))
+	a.reloadCerts(time.Now())
+	require.NotSame(t, start, a.current.Load())
+
+	require.Eventually(t, func() bool {
+		return closed.Load() == 1
+	}, 5*time.Second, 10*time.Millisecond)
 }

@@ -317,7 +317,12 @@ services:
     # with the same address, and not for other addresses, so a service at
     # another address needs its own. If the file does not exist yet at
     # startup, aperture waits for the service to write it, for up to
-    # backendcerttimeout. A service that sets any of the TLS options here
+    # backendcerttimeout. When the backend's certificate fails to verify,
+    # the file is read again, at most once every 10 seconds per address,
+    # and a changed certificate is trusted from the next request on. A
+    # backend that replaces its certificate, such as lnd regenerating an
+    # expired one, then needs no restart of aperture, as long as the file
+    # here is replaced too. A service that sets any of the TLS options here
     # keeps the address above: the admin API cannot change it, and one
     # saved through the admin API is ignored, with a warning. The admin API
     # also refuses to delete a service, or switch it away from https, if

@@ -63,7 +63,9 @@ type Service struct {
 	// A backend whose certificate is not signed by a system root, such as
 	// a self-signed one, is verified against it. The certificate is
 	// trusted for every https service with this service's address, and
-	// not for other addresses.
+	// not for other addresses. The file is read again when the backend's
+	// certificate fails to verify, so a replaced certificate is trusted
+	// without a restart.
 	TLSCertPath string `long:"tlscertpath" description:"Path to the service's TLS certificate, to verify a backend that is not signed by a system root"`
 
 	// TLSSkipVerify turns off verification of the backend's certificate.

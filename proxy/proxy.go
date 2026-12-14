@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -18,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -1448,7 +1450,7 @@ type backendRoundTripper struct {
 	// the https services at that address only, so a certificate named by
 	// one service is not trusted for the backend of a service at another
 	// address.
-	verified map[string]*http.Transport
+	verified map[string]*addressTransport
 
 	// other is the transport for the other backends, which are reached
 	// over plain http. It only trusts the system roots, should it ever
@@ -1472,7 +1474,7 @@ func newBackendRoundTripper(services []*Service, roots *x509.CertPool,
 	error) {
 
 	b := &backendRoundTripper{
-		verified: make(map[string]*http.Transport),
+		verified: make(map[string]*addressTransport),
 		other: newBackendTransport(
 			roots, false, dialTimeout, tlsHandshakeTimeout,
 		),
@@ -1487,16 +1489,30 @@ func newBackendRoundTripper(services []*Service, roots *x509.CertPool,
 	// A transport pools its connections by address, and each has one
 	// server name, so each address gets its own.
 	for address, backend := range verifiedBackends(services, b.skipVerify) {
-		pool, err := certPool(roots, backend.services)
+		certPaths := certPaths(backend.services)
+		certs, err := readCertFiles(certPaths)
+		if err != nil {
+			return nil, err
+		}
+		pool, err := certPool(roots, certs)
 		if err != nil {
 			return nil, err
 		}
 
-		transport := newBackendTransport(
-			pool, false, dialTimeout, tlsHandshakeTimeout,
+		serverName := backend.serverName
+		newTransport := func(pool *x509.CertPool) *http.Transport {
+			transport := newBackendTransport(
+				pool, false, dialTimeout, tlsHandshakeTimeout,
+			)
+			transport.TLSClientConfig.ServerName = serverName
+
+			return transport
+		}
+
+		b.verified[address] = newAddressTransport(
+			address, roots, certPaths, certs, newTransport(pool),
+			newTransport,
 		)
-		transport.TLSClientConfig.ServerName = backend.serverName
-		b.verified[address] = transport
 	}
 
 	return b, nil
@@ -1641,12 +1657,132 @@ func (b *backendRoundTripper) RoundTrip(req *http.Request) (*http.Response,
 // CloseIdleConnections closes the idle connections of all its transports.
 func (b *backendRoundTripper) CloseIdleConnections() {
 	for _, transport := range b.verified {
-		transport.CloseIdleConnections()
+		transport.current.Load().CloseIdleConnections()
 	}
 	b.other.CloseIdleConnections()
 	if b.unverified != nil {
 		b.unverified.CloseIdleConnections()
 	}
+}
+
+// certReloadInterval is the least time between two reads of the certificate
+// files of a backend address after its certificate failed to verify.
+const certReloadInterval = 10 * time.Second
+
+// addressTransport is the transport for one https backend address whose
+// certificate is verified. When the backend's certificate fails to verify, it
+// reads the address's certificate files again, and if they changed, it
+// replaces its transport with one that trusts them. A backend that replaced
+// its certificate, and the file with it, is then trusted again without a
+// restart.
+type addressTransport struct {
+	// current is the transport requests are sent over.
+	current atomic.Pointer[http.Transport]
+
+	// address is the backend address.
+	address string
+
+	// roots are the root certificates a new transport trusts, besides
+	// the certificate files.
+	roots *x509.CertPool
+
+	// certPaths are the tlscertpath files of the https services at the
+	// address.
+	certPaths []string
+
+	// newTransport returns a transport for the address that trusts the
+	// given pool.
+	newTransport func(*x509.CertPool) *http.Transport
+
+	// mu guards certs and lastReload.
+	mu sync.Mutex
+
+	// certs are the certificate files the current transport trusts.
+	certs []certFile
+
+	// lastReload is when the certificate files were last read again. It
+	// is zero if they were not.
+	lastReload time.Time
+}
+
+// newAddressTransport returns the transport for a backend address that sends
+// requests over the given one, which trusts the given roots and certificates.
+func newAddressTransport(address string, roots *x509.CertPool,
+	certPaths []string, certs []certFile, transport *http.Transport,
+	newTransport func(*x509.CertPool) *http.Transport) *addressTransport {
+
+	a := &addressTransport{
+		address:      address,
+		roots:        roots,
+		certPaths:    certPaths,
+		newTransport: newTransport,
+		certs:        certs,
+	}
+	a.current.Store(transport)
+
+	return a
+}
+
+// RoundTrip sends the request over the current transport. If the backend's
+// certificate fails to verify, the certificate files are read again for the
+// requests that follow. The failed request is not sent again: nothing reached
+// the backend, but the request body is already closed.
+func (a *addressTransport) RoundTrip(req *http.Request) (*http.Response,
+	error) {
+
+	resp, err := a.current.Load().RoundTrip(req)
+
+	var verifyErr *tls.CertificateVerificationError
+	if errors.As(err, &verifyErr) {
+		a.reloadCerts(time.Now())
+	}
+
+	return resp, err
+}
+
+// reloadCerts reads the certificate files of the address again, and if they
+// changed, replaces the transport with one that trusts them. It reads them at
+// most once every certReloadInterval, so a backend that keeps failing does not
+// cause a read for each request. Files that cannot be read, or hold no
+// certificate, leave the current transport in place.
+func (a *addressTransport) reloadCerts(now time.Time) {
+	if len(a.certPaths) == 0 {
+		return
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	if !a.lastReload.IsZero() &&
+		now.Sub(a.lastReload) < certReloadInterval {
+
+		return
+	}
+	a.lastReload = now
+
+	certs, err := readCertFiles(a.certPaths)
+	if err == nil && slices.EqualFunc(certs, a.certs, sameCertFile) {
+		return
+	}
+
+	var pool *x509.CertPool
+	if err == nil {
+		pool, err = certPool(a.roots, certs)
+	}
+	if err != nil {
+		log.Warnf("Backend %v: unable to reload the tlscertpath "+
+			"certificates, keeping the current ones: %v",
+			a.address, err)
+
+		return
+	}
+
+	a.certs = certs
+	replaced := a.current.Swap(a.newTransport(pool))
+	replaced.CloseIdleConnections()
+
+	log.Infof("Backend %v: the tlscertpath certificates changed, "+
+		"using them from now on", a.address)
 }
 
 // director returns a function that rewrites an incoming request to be
@@ -1713,26 +1849,58 @@ func systemRoots() *x509.CertPool {
 	return roots
 }
 
-// certPool returns the certificates the certificate of a backend address is
-// verified against: the given roots, and the certificate of each given
-// service that has one. The roots are not changed.
-func certPool(roots *x509.CertPool, services []*Service) (*x509.CertPool,
-	error) {
+// certFile is a certificate file named by a tlscertpath.
+type certFile struct {
+	// path is the file's path.
+	path string
 
-	cp := roots.Clone()
+	// pem is the file's content.
+	pem []byte
+}
+
+// sameCertFile reports whether two reads of certificate files are the same.
+func sameCertFile(a, b certFile) bool {
+	return a.path == b.path && bytes.Equal(a.pem, b.pem)
+}
+
+// certPaths returns the tlscertpath of each given service that has one.
+func certPaths(services []*Service) []string {
+	var paths []string
 	for _, service := range services {
-		if service.TLSCertPath == "" {
-			continue
+		if service.TLSCertPath != "" {
+			paths = append(paths, service.TLSCertPath)
 		}
+	}
 
-		b, err := os.ReadFile(service.TLSCertPath)
+	return paths
+}
+
+// readCertFiles reads the certificate files at the given paths.
+func readCertFiles(paths []string) ([]certFile, error) {
+	certs := make([]certFile, 0, len(paths))
+	for _, path := range paths {
+		pem, err := os.ReadFile(path)
 		if err != nil {
 			return nil, err
 		}
 
-		if !cp.AppendCertsFromPEM(b) {
+		certs = append(certs, certFile{path: path, pem: pem})
+	}
+
+	return certs, nil
+}
+
+// certPool returns the certificates the certificate of a backend address is
+// verified against: the given roots, and the given certificate files. The
+// roots are not changed.
+func certPool(roots *x509.CertPool, certs []certFile) (*x509.CertPool,
+	error) {
+
+	cp := roots.Clone()
+	for _, cert := range certs {
+		if !cp.AppendCertsFromPEM(cert.pem) {
 			return nil, fmt.Errorf("%w: %s", errBadBackendCert,
-				service.TLSCertPath)
+				cert.path)
 		}
 	}
 
