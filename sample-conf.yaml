@@ -64,6 +64,10 @@ writetimeout: 30s
 # writetimeout is set. Set to 0s to disable.
 writestalltimeout: 1m
 
+# The longest time to wait at startup for an https service's tlscertpath file
+# to be written. Startup fails after this. Set to 0s to wait forever.
+backendcerttimeout: 5m
+
 # Interval at which WebSocket-level pings are sent to connected clients. This
 # keeps LNC connections alive through intermediary proxies and load balancers
 # that may drop idle WebSocket connections. Set to 0 to disable.
@@ -306,7 +310,9 @@ services:
     #   prefix: "/path/to/api"
 
     # If required, a path to the service's TLS certificate to successfully
-    # establish a secure connection.
+    # establish a secure connection. If the file does not exist yet at
+    # startup, aperture waits for the service to write it, for up to
+    # backendcerttimeout.
     tlscertpath: "path-to-optional-tls-cert/tls.cert"
 
     # A comma-delimited list of capabilities that will be granted for tokens of

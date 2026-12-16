@@ -38,6 +38,10 @@ const (
 	// maxServicePrice is the maximum price in satoshis that can be used
 	// to create an invoice through lnd.
 	maxServicePrice = btcutil.SatoshiPerBitcoin * 100000
+
+	// protocolHTTPS is the protocol of a service whose backend is reached
+	// over TLS.
+	protocolHTTPS = "https"
 )
 
 // RewriteConfig defines what should be rewritten in a proxied client request.

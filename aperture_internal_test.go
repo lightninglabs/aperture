@@ -1,6 +1,7 @@
 package aperture
 
 import (
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -556,7 +557,7 @@ func TestStartChecksSqliteDatabaseMoved(t *testing.T) {
 
 	configuredPath := filepath.Join(dir, "configured", "aperture.db")
 	a := NewAperture(&Config{
-		DatabaseBackend: "sqlite",
+		DatabaseBackend: sqliteBackend,
 		Prometheus:      &PrometheusConfig{},
 		Sqlite: &aperturedb.SqliteConfig{
 			DatabaseFileName: configuredPath,
@@ -567,4 +568,141 @@ func TestStartChecksSqliteDatabaseMoved(t *testing.T) {
 	require.ErrorContains(t, err, "does not exist, but one exists at the "+
 		"default path")
 	require.NoFileExists(t, configuredPath)
+}
+
+// sqliteBackend is the database backend the tests start aperture on.
+const sqliteBackend = "sqlite"
+
+// backendCertWaitConfig returns a config for an aperture on sqlite with an
+// admin listener and one service whose TLS certificate does not exist.
+func backendCertWaitConfig(t *testing.T) *Config {
+	t.Helper()
+
+	dir := t.TempDir()
+	cfg := NewConfig()
+	cfg.Insecure = true
+	cfg.BaseDir = dir
+	cfg.ListenAddr = freeAddr(t)
+	cfg.Authenticator.Disable = true
+	cfg.DatabaseBackend = sqliteBackend
+	cfg.Sqlite.DatabaseFileName = filepath.Join(dir, "aperture.db")
+	cfg.Admin = &AdminConfig{
+		Enabled:      true,
+		MacaroonPath: filepath.Join(dir, "admin.macaroon"),
+		ListenAddr:   freeAddr(t),
+	}
+	cfg.Services = []*proxy.Service{{
+		Name:        "svc",
+		Address:     "127.0.0.1:1",
+		Protocol:    "https",
+		HostRegexp:  ".*",
+		PathRegexp:  "^/svc$",
+		Auth:        "off",
+		TLSCertPath: filepath.Join(dir, "backend.cert"),
+	}}
+
+	return cfg
+}
+
+// requireAddrFree fails the test if something listens on addr.
+func requireAddrFree(t *testing.T, addr string) {
+	t.Helper()
+
+	lis, err := net.Listen("tcp", addr)
+	require.NoError(t, err, "%s is already bound", addr)
+	require.NoError(t, lis.Close())
+}
+
+// startResult runs Start in the background and returns a channel that gets
+// its result.
+func startResult(a *Aperture, shutdown <-chan struct{}) <-chan error {
+	result := make(chan error, 1)
+	go func() {
+		result <- a.Start(make(chan error, 2), shutdown)
+	}()
+
+	return result
+}
+
+// requireStartResult waits for the result of Start and fails the test if it
+// does not come within a few seconds.
+func requireStartResult(t *testing.T, result <-chan error) error {
+	t.Helper()
+
+	select {
+	case err := <-result:
+		return err
+
+	case <-time.After(5 * time.Second):
+		t.Fatalf("Start did not return")
+		return nil
+	}
+}
+
+// TestStartWaitsForBackendCertFirst checks that Start waits for a backend TLS
+// certificate before it sets up the challenger or binds the admin listener,
+// and that Stop cleans up after a wait that did not finish.
+func TestStartWaitsForBackendCertFirst(t *testing.T) {
+	t.Run("challenger is set up after the wait", func(t *testing.T) {
+		cfg := backendCertWaitConfig(t)
+		cfg.BackendCertTimeout = 200 * time.Millisecond
+
+		// The lnd challenger fails at once on its missing TLS file
+		// and macaroon, so Start would return that error if it set
+		// up the challenger before the wait.
+		dir := t.TempDir()
+		cfg.Authenticator.Disable = false
+		cfg.Authenticator.LndHost = "127.0.0.1:1"
+		cfg.Authenticator.TLSPath = filepath.Join(dir, "tls.cert")
+		cfg.Authenticator.MacDir = dir
+		cfg.Authenticator.Network = "regtest"
+
+		a := NewAperture(cfg)
+		err := requireStartResult(
+			t, startResult(a, make(chan struct{})),
+		)
+		require.ErrorContains(t, err, "gave up waiting for backend")
+		require.ErrorContains(t, err, cfg.Services[0].TLSCertPath)
+		require.NoError(t, a.Stop())
+	})
+
+	t.Run("admin listener is bound after the wait", func(t *testing.T) {
+		cfg := backendCertWaitConfig(t)
+		cfg.BackendCertTimeout = 200 * time.Millisecond
+
+		a := NewAperture(cfg)
+		err := requireStartResult(
+			t, startResult(a, make(chan struct{})),
+		)
+		require.ErrorContains(t, err, "gave up waiting for backend")
+		requireAddrFree(t, cfg.Admin.ListenAddr)
+		require.NoError(t, a.Stop())
+	})
+
+	t.Run("shutdown during the wait stops cleanly", func(t *testing.T) {
+		cfg := backendCertWaitConfig(t)
+		cfg.BackendCertTimeout = 0
+
+		shutdown := make(chan struct{})
+		a := NewAperture(cfg)
+		result := startResult(a, shutdown)
+
+		select {
+		case err := <-result:
+			t.Fatalf("Start returned before the certificate "+
+				"exists: %v", err)
+
+		case <-time.After(100 * time.Millisecond):
+		}
+
+		close(shutdown)
+		require.ErrorIs(
+			t, requireStartResult(t, result),
+			proxy.ErrBackendCertWaitStopped,
+		)
+
+		require.NoError(t, a.Stop())
+		requireAddrFree(t, cfg.Admin.ListenAddr)
+		requireAddrFree(t, cfg.ListenAddr)
+	})
 }

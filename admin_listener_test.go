@@ -377,7 +377,7 @@ func TestAdminListenAddrStart(t *testing.T) {
 	cfg.BaseDir = dir
 	cfg.ListenAddr = freeAddr(t)
 	cfg.Authenticator.Disable = true
-	cfg.DatabaseBackend = "sqlite"
+	cfg.DatabaseBackend = sqliteBackend
 	cfg.Sqlite.DatabaseFileName = filepath.Join(dir, "aperture.db")
 	adminAddr := freeAddr(t)
 	cfg.Admin = &AdminConfig{
