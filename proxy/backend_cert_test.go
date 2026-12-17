@@ -113,6 +113,77 @@ func TestWaitForBackendCerts(t *testing.T) {
 		require.NoError(t, err)
 	})
 
+	// The backend addresses of the tests on tlsskipverify.
+	const (
+		skipAddress  = "10.0.0.1:443"
+		otherAddress = "10.0.0.2:443"
+	)
+
+	t.Run("certificate at an address that skips verification",
+		func(t *testing.T) {
+			// Every https service at the address sets
+			// tlsskipverify, so the certificate is never read
+			// and a missing one is not waited for.
+			path := filepath.Join(t.TempDir(), "tls.cert")
+			skip := httpsService("skip", path)
+			skip.Address = skipAddress
+			skip.TLSSkipVerify = true
+			other := httpsService("other", "")
+			other.Address = skipAddress
+			other.TLSSkipVerify = true
+
+			services := []*Service{skip, other}
+			err := requireResult(t, waitResult(services, 0, nil))
+			require.NoError(t, err)
+		})
+
+	t.Run("certificate at an address that partly skips verification",
+		func(t *testing.T) {
+			// The certificate of the service that sets
+			// tlsskipverify is still trusted for the other
+			// service at its address, so it is waited for.
+			path := filepath.Join(t.TempDir(), "tls.cert")
+			skip := httpsService("skip", path)
+			skip.Address = skipAddress
+			skip.TLSSkipVerify = true
+			verified := httpsService("verified", "")
+			verified.Address = skipAddress
+
+			services := []*Service{skip, verified}
+			result := waitResult(services, 0, nil)
+			requireNoResult(
+				t, result, "before the certificate exists",
+			)
+
+			writeTestCert(t, path)
+			require.NoError(t, requireResult(t, result))
+		})
+
+	t.Run("certificate next to an address that skips verification",
+		func(t *testing.T) {
+			// Skipping verification at one address does not
+			// skip the certificate of another address.
+			dir := t.TempDir()
+			skip := httpsService(
+				"skip", filepath.Join(dir, "skip.cert"),
+			)
+			skip.Address = skipAddress
+			skip.TLSSkipVerify = true
+
+			path := filepath.Join(dir, "tls.cert")
+			verified := httpsService("verified", path)
+			verified.Address = otherAddress
+
+			services := []*Service{skip, verified}
+			result := waitResult(services, 0, nil)
+			requireNoResult(
+				t, result, "before the certificate exists",
+			)
+
+			writeTestCert(t, path)
+			require.NoError(t, requireResult(t, result))
+		})
+
 	t.Run("missing certificate is waited for", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "tls.cert")
 		services := []*Service{httpsService("svc", path)}

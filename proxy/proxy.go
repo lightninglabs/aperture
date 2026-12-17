@@ -1557,14 +1557,11 @@ func verifiedBackends(services []*Service,
 }
 
 // skipVerifyAddresses returns the backend addresses whose certificate is not
-// verified. A request is sent to an address, not to a service, so an address
-// is only in the set if every service that names it turned verification off.
-// Each service that turned verification off is logged, with whether the
-// option is in effect.
+// verified, as unverifiedAddresses does. Each service that turned verification
+// off is logged, with whether the option is in effect.
 func skipVerifyAddresses(services []*Service) map[string]struct{} {
 	mixed := mixedSkipVerify(services)
-
-	skip := make(map[string]struct{})
+	skip := unverifiedAddresses(services)
 	for _, service := range httpsServices(services) {
 		if !service.TLSSkipVerify {
 			continue
@@ -1580,10 +1577,32 @@ func skipVerifyAddresses(services []*Service) map[string]struct{} {
 			continue
 		}
 
-		skip[service.Address] = struct{}{}
 		log.Warnf("Service %v: the TLS certificate of the backend "+
 			"%v is not verified (tlsskipverify)", service.Name,
 			service.Address)
+	}
+
+	return skip
+}
+
+// unverifiedAddresses returns the https backend addresses whose certificate is
+// not verified. A request is sent to an address, not to a service, so an
+// address is only in the set if every https service that names it turned
+// verification off.
+func unverifiedAddresses(services []*Service) map[string]struct{} {
+	mixed := mixedSkipVerify(services)
+
+	skip := make(map[string]struct{})
+	for _, service := range httpsServices(services) {
+		if !service.TLSSkipVerify {
+			continue
+		}
+
+		if _, ok := mixed[service.Address]; ok {
+			continue
+		}
+
+		skip[service.Address] = struct{}{}
 	}
 
 	return skip

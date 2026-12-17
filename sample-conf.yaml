@@ -350,7 +350,8 @@ services:
     # service can then read and change what is sent to it, including any
     # configured headers, so use it for local testing only. Only valid with
     # protocol https. It only takes effect if every https service with the
-    # same address sets it. The admin API refuses to add a service at the
+    # same address sets it, and then their tlscertpath files are not read or
+    # waited for at startup. The admin API refuses to add a service at the
     # address of a service that sets it.
     # tlsskipverify: false
 
