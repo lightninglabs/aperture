@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -18,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -115,6 +117,11 @@ type Proxy struct {
 	// out and releases the lock rather than holding it while it runs.
 	servicesMtx  sync.RWMutex
 	proxyBackend *httputil.ReverseProxy
+
+	// backendTransport is the transport of proxyBackend, kept so the idle
+	// connections of a replaced one can be closed. servicesMtx protects
+	// it too.
+	backendTransport *backendRoundTripper
 
 	// challengeLimiter bounds the challenges issued per client network. It
 	// is nil when no limit is configured.
@@ -1241,13 +1248,13 @@ func (p *Proxy) UpdateServices(services []*Service) error {
 	}
 	services = prepared
 
-	certPool, err := certPool(services)
+	transport, err := newBackendRoundTripper(
+		services, systemRoots(), backendDialTimeout,
+		backendTLSHandshakeTimeout,
+	)
 	if err != nil {
 		return err
 	}
-	transport := newBackendTransport(
-		certPool, backendDialTimeout, backendTLSHandshakeTimeout,
-	)
 
 	proxyBackend := &httputil.ReverseProxy{
 		Director:  director(services),
@@ -1314,10 +1321,18 @@ func (p *Proxy) UpdateServices(services []*Service) error {
 	}
 
 	p.servicesMtx.Lock()
-	defer p.servicesMtx.Unlock()
-
+	replaced := p.backendTransport
 	p.services = services
 	p.proxyBackend = proxyBackend
+	p.backendTransport = transport
+	p.servicesMtx.Unlock()
+
+	// Requests still running on the replaced transports finish on them,
+	// but their idle connections would otherwise stay open until the idle
+	// timeout.
+	if replaced != nil {
+		replaced.CloseIdleConnections()
+	}
 
 	return nil
 }
@@ -1401,8 +1416,11 @@ func newBackendDialer(timeout time.Duration) *net.Dialer {
 // stops answering pings or reading. It does not otherwise bound the wait for a
 // response: a backend may hold the response headers of a stream until it has
 // something to send.
-func newBackendTransport(certPool *x509.CertPool, dialTimeout,
-	tlsHandshakeTimeout time.Duration) *http.Transport {
+//
+// A backend's certificate is verified against certPool, unless skipVerify is
+// set.
+func newBackendTransport(certPool *x509.CertPool, skipVerify bool,
+	dialTimeout, tlsHandshakeTimeout time.Duration) *http.Transport {
 
 	return &http.Transport{
 		ForceAttemptHTTP2:   true,
@@ -1411,7 +1429,7 @@ func newBackendTransport(certPool *x509.CertPool, dialTimeout,
 		IdleConnTimeout:     backendIdleConnTimeout,
 		TLSClientConfig: &tls.Config{
 			RootCAs:            certPool,
-			InsecureSkipVerify: true,
+			InsecureSkipVerify: skipVerify, //nolint:gosec
 		},
 		HTTP2: &http.HTTP2Config{
 			SendPingTimeout:  backendPingInterval,
@@ -1419,6 +1437,352 @@ func newBackendTransport(certPool *x509.CertPool, dialTimeout,
 			WriteByteTimeout: backendWriteByteTimeout,
 		},
 	}
+}
+
+// backendRoundTripper sends a request to its backend over a transport that
+// verifies the backend's certificate, unless verification is turned off for
+// the backend's address.
+type backendRoundTripper struct {
+	// verified holds, for each https backend address whose certificate is
+	// verified, the transport for that address. It verifies the backend's
+	// certificate for the address's tlsservername, or else for the host
+	// in the address. It trusts the system roots and the certificates of
+	// the https services at that address only, so a certificate named by
+	// one service is not trusted for the backend of a service at another
+	// address.
+	verified map[string]*addressTransport
+
+	// other is the transport for the other backends, which are reached
+	// over plain http. It only trusts the system roots, should it ever
+	// see an https backend.
+	other *http.Transport
+
+	// unverified is the transport that accepts any certificate. It is nil
+	// when verification is not turned off for any address.
+	unverified *http.Transport
+
+	// skipVerify is the set of backend addresses whose certificate is not
+	// verified.
+	skipVerify map[string]struct{}
+}
+
+// newBackendRoundTripper returns the round tripper for requests to the backends
+// of the given services. The certificate of a backend is verified against the
+// given roots and the certificates of the https services at its address.
+func newBackendRoundTripper(services []*Service, roots *x509.CertPool,
+	dialTimeout, tlsHandshakeTimeout time.Duration) (*backendRoundTripper,
+	error) {
+
+	b := &backendRoundTripper{
+		verified: make(map[string]*addressTransport),
+		other: newBackendTransport(
+			roots, false, dialTimeout, tlsHandshakeTimeout,
+		),
+		skipVerify: skipVerifyAddresses(services),
+	}
+	if len(b.skipVerify) > 0 {
+		b.unverified = newBackendTransport(
+			nil, true, dialTimeout, tlsHandshakeTimeout,
+		)
+	}
+
+	// A transport pools its connections by address, and each has one
+	// server name, so each address gets its own.
+	for address, backend := range verifiedBackends(services, b.skipVerify) {
+		certPaths := certPaths(backend.services)
+		certs, err := readCertFiles(certPaths)
+		if err != nil {
+			return nil, err
+		}
+		pool, err := certPool(roots, certs)
+		if err != nil {
+			return nil, err
+		}
+
+		serverName := backend.serverName
+		newTransport := func(pool *x509.CertPool) *http.Transport {
+			transport := newBackendTransport(
+				pool, false, dialTimeout, tlsHandshakeTimeout,
+			)
+			transport.TLSClientConfig.ServerName = serverName
+
+			return transport
+		}
+
+		b.verified[address] = newAddressTransport(
+			address, roots, certPaths, certs, newTransport(pool),
+			newTransport,
+		)
+	}
+
+	return b, nil
+}
+
+// verifiedBackend is an https backend address whose certificate is verified.
+type verifiedBackend struct {
+	// serverName is the name the backend's certificate is verified for.
+	// It is empty for the host in the address.
+	serverName string
+
+	// services are the https services with the address.
+	services []*Service
+}
+
+// verifiedBackends returns the https backend addresses whose certificate is
+// verified. The name of an address is the one its services set. Services
+// without a name take it, and prepareServices refuses services of one address
+// that set different names.
+func verifiedBackends(services []*Service,
+	skipVerify map[string]struct{}) map[string]*verifiedBackend {
+
+	backends := make(map[string]*verifiedBackend)
+	for _, service := range httpsServices(services) {
+		if _, ok := skipVerify[service.Address]; ok {
+			continue
+		}
+
+		backend, ok := backends[service.Address]
+		if !ok {
+			backend = &verifiedBackend{}
+			backends[service.Address] = backend
+		}
+
+		backend.services = append(backend.services, service)
+		if service.TLSServerName != "" {
+			backend.serverName = service.TLSServerName
+		}
+	}
+
+	return backends
+}
+
+// skipVerifyAddresses returns the backend addresses whose certificate is not
+// verified. A request is sent to an address, not to a service, so an address
+// is only in the set if every service that names it turned verification off.
+// Each service that turned verification off is logged, with whether the
+// option is in effect.
+func skipVerifyAddresses(services []*Service) map[string]struct{} {
+	mixed := mixedSkipVerify(services)
+
+	skip := make(map[string]struct{})
+	for _, service := range httpsServices(services) {
+		if !service.TLSSkipVerify {
+			continue
+		}
+
+		if mix, ok := mixed[service.Address]; ok {
+			log.Warnf("Service %v: tlsskipverify is ignored, the "+
+				"certificate of the backend %v is verified "+
+				"because the services %q with that address "+
+				"do not set it", service.Name, service.Address,
+				mix.verified)
+
+			continue
+		}
+
+		skip[service.Address] = struct{}{}
+		log.Warnf("Service %v: the TLS certificate of the backend "+
+			"%v is not verified (tlsskipverify)", service.Name,
+			service.Address)
+	}
+
+	return skip
+}
+
+// skipVerifyMix holds the names of the services with and without tlsskipverify
+// at one https backend address.
+type skipVerifyMix struct {
+	// skipped are the services that set tlsskipverify.
+	skipped []string
+
+	// verified are the services that do not.
+	verified []string
+}
+
+// mixedSkipVerify returns the https backend addresses that both services with
+// and without tlsskipverify name, with the names of those services.
+func mixedSkipVerify(services []*Service) map[string]*skipVerifyMix {
+	byAddress := make(map[string]*skipVerifyMix)
+	for _, service := range httpsServices(services) {
+		mix, ok := byAddress[service.Address]
+		if !ok {
+			mix = &skipVerifyMix{}
+			byAddress[service.Address] = mix
+		}
+
+		if service.TLSSkipVerify {
+			mix.skipped = append(mix.skipped, service.Name)
+		} else {
+			mix.verified = append(mix.verified, service.Name)
+		}
+	}
+
+	for address, mix := range byAddress {
+		if len(mix.skipped) == 0 || len(mix.verified) == 0 {
+			delete(byAddress, address)
+		}
+	}
+
+	return byAddress
+}
+
+// httpsServices returns the services whose backend is reached over TLS. The
+// TLS options of the other services have no effect.
+func httpsServices(services []*Service) []*Service {
+	var https []*Service
+	for _, service := range services {
+		if service.Protocol == protocolHTTPS {
+			https = append(https, service)
+		}
+	}
+
+	return https
+}
+
+// RoundTrip sends the request over the transport for its backend address.
+func (b *backendRoundTripper) RoundTrip(req *http.Request) (*http.Response,
+	error) {
+
+	if _, ok := b.skipVerify[req.URL.Host]; ok {
+		return b.unverified.RoundTrip(req)
+	}
+
+	if transport, ok := b.verified[req.URL.Host]; ok {
+		return transport.RoundTrip(req)
+	}
+
+	return b.other.RoundTrip(req)
+}
+
+// CloseIdleConnections closes the idle connections of all its transports.
+func (b *backendRoundTripper) CloseIdleConnections() {
+	for _, transport := range b.verified {
+		transport.current.Load().CloseIdleConnections()
+	}
+	b.other.CloseIdleConnections()
+	if b.unverified != nil {
+		b.unverified.CloseIdleConnections()
+	}
+}
+
+// certReloadInterval is the least time between two reads of the certificate
+// files of a backend address after its certificate failed to verify.
+const certReloadInterval = 10 * time.Second
+
+// addressTransport is the transport for one https backend address whose
+// certificate is verified. When the backend's certificate fails to verify, it
+// reads the address's certificate files again, and if they changed, it
+// replaces its transport with one that trusts them. A backend that replaced
+// its certificate, and the file with it, is then trusted again without a
+// restart.
+type addressTransport struct {
+	// current is the transport requests are sent over.
+	current atomic.Pointer[http.Transport]
+
+	// address is the backend address.
+	address string
+
+	// roots are the root certificates a new transport trusts, besides
+	// the certificate files.
+	roots *x509.CertPool
+
+	// certPaths are the tlscertpath files of the https services at the
+	// address.
+	certPaths []string
+
+	// newTransport returns a transport for the address that trusts the
+	// given pool.
+	newTransport func(*x509.CertPool) *http.Transport
+
+	// mu guards certs and lastReload.
+	mu sync.Mutex
+
+	// certs are the certificate files the current transport trusts.
+	certs []certFile
+
+	// lastReload is when the certificate files were last read again. It
+	// is zero if they were not.
+	lastReload time.Time
+}
+
+// newAddressTransport returns the transport for a backend address that sends
+// requests over the given one, which trusts the given roots and certificates.
+func newAddressTransport(address string, roots *x509.CertPool,
+	certPaths []string, certs []certFile, transport *http.Transport,
+	newTransport func(*x509.CertPool) *http.Transport) *addressTransport {
+
+	a := &addressTransport{
+		address:      address,
+		roots:        roots,
+		certPaths:    certPaths,
+		newTransport: newTransport,
+		certs:        certs,
+	}
+	a.current.Store(transport)
+
+	return a
+}
+
+// RoundTrip sends the request over the current transport. If the backend's
+// certificate fails to verify, the certificate files are read again for the
+// requests that follow. The failed request is not sent again: nothing reached
+// the backend, but the request body is already closed.
+func (a *addressTransport) RoundTrip(req *http.Request) (*http.Response,
+	error) {
+
+	resp, err := a.current.Load().RoundTrip(req)
+
+	var verifyErr *tls.CertificateVerificationError
+	if errors.As(err, &verifyErr) {
+		a.reloadCerts(time.Now())
+	}
+
+	return resp, err
+}
+
+// reloadCerts reads the certificate files of the address again, and if they
+// changed, replaces the transport with one that trusts them. It reads them at
+// most once every certReloadInterval, so a backend that keeps failing does not
+// cause a read for each request. Files that cannot be read, or hold no
+// certificate, leave the current transport in place.
+func (a *addressTransport) reloadCerts(now time.Time) {
+	if len(a.certPaths) == 0 {
+		return
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	if !a.lastReload.IsZero() &&
+		now.Sub(a.lastReload) < certReloadInterval {
+
+		return
+	}
+	a.lastReload = now
+
+	certs, err := readCertFiles(a.certPaths)
+	if err == nil && slices.EqualFunc(certs, a.certs, sameCertFile) {
+		return
+	}
+
+	var pool *x509.CertPool
+	if err == nil {
+		pool, err = certPool(a.roots, certs)
+	}
+	if err != nil {
+		log.Warnf("Backend %v: unable to reload the tlscertpath "+
+			"certificates, keeping the current ones: %v",
+			a.address, err)
+
+		return
+	}
+
+	a.certs = certs
+	replaced := a.current.Swap(a.newTransport(pool))
+	replaced.CloseIdleConnections()
+
+	log.Infof("Backend %v: the tlscertpath certificates changed, "+
+		"using them from now on", a.address)
 }
 
 // director returns a function that rewrites an incoming request to be
@@ -1469,22 +1833,74 @@ func directRequest(req *http.Request, services []*Service) {
 	}
 }
 
-// certPool builds a pool of x509 certificates from the backend services.
-func certPool(services []*Service) (*x509.CertPool, error) {
-	cp := x509.NewCertPool()
-	for _, service := range services {
-		if service.TLSCertPath == "" {
-			continue
-		}
+// systemRoots returns the system root certificates. If they cannot be loaded,
+// it logs a warning and returns an empty pool, so backends are only verified
+// against their tlscertpath.
+func systemRoots() *x509.CertPool {
+	roots, err := x509.SystemCertPool()
+	if err != nil {
+		log.Warnf("Unable to load the system root certificates, "+
+			"backends are verified against their tlscertpath "+
+			"only: %v", err)
 
-		b, err := os.ReadFile(service.TLSCertPath)
+		return x509.NewCertPool()
+	}
+
+	return roots
+}
+
+// certFile is a certificate file named by a tlscertpath.
+type certFile struct {
+	// path is the file's path.
+	path string
+
+	// pem is the file's content.
+	pem []byte
+}
+
+// sameCertFile reports whether two reads of certificate files are the same.
+func sameCertFile(a, b certFile) bool {
+	return a.path == b.path && bytes.Equal(a.pem, b.pem)
+}
+
+// certPaths returns the tlscertpath of each given service that has one.
+func certPaths(services []*Service) []string {
+	var paths []string
+	for _, service := range services {
+		if service.TLSCertPath != "" {
+			paths = append(paths, service.TLSCertPath)
+		}
+	}
+
+	return paths
+}
+
+// readCertFiles reads the certificate files at the given paths.
+func readCertFiles(paths []string) ([]certFile, error) {
+	certs := make([]certFile, 0, len(paths))
+	for _, path := range paths {
+		pem, err := os.ReadFile(path)
 		if err != nil {
 			return nil, err
 		}
 
-		if !cp.AppendCertsFromPEM(b) {
+		certs = append(certs, certFile{path: path, pem: pem})
+	}
+
+	return certs, nil
+}
+
+// certPool returns the certificates the certificate of a backend address is
+// verified against: the given roots, and the given certificate files. The
+// roots are not changed.
+func certPool(roots *x509.CertPool, certs []certFile) (*x509.CertPool,
+	error) {
+
+	cp := roots.Clone()
+	for _, cert := range certs {
+		if !cp.AppendCertsFromPEM(cert.pem) {
 			return nil, fmt.Errorf("%w: %s", errBadBackendCert,
-				service.TLSCertPath)
+				cert.path)
 		}
 	}
 

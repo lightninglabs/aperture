@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/btcsuite/btcd/btcutil/v2"
@@ -59,7 +60,28 @@ type Service struct {
 	Name string `long:"name" description:"Name of the L402-enabled service"`
 
 	// TLSCertPath is the optional path to the service's TLS certificate.
-	TLSCertPath string `long:"tlscertpath" description:"Path to the service's TLS certificate"`
+	// A backend whose certificate is not signed by a system root, such as
+	// a self-signed one, is verified against it. The certificate is
+	// trusted for every https service with this service's address, and
+	// not for other addresses. The file is read again when the backend's
+	// certificate fails to verify, so a replaced certificate is trusted
+	// without a restart.
+	TLSCertPath string `long:"tlscertpath" description:"Path to the service's TLS certificate, to verify a backend that is not signed by a system root"`
+
+	// TLSSkipVerify turns off verification of the backend's certificate.
+	// Anyone on the path to the backend can then read and change what is
+	// sent to it, so it is for local testing only. It is only valid for an
+	// https service, and only takes effect if every https service at the
+	// address sets it.
+	TLSSkipVerify bool `long:"tlsskipverify" description:"Do not verify the backend's TLS certificate. For local testing only"`
+
+	// TLSServerName is the name the backend's certificate is verified
+	// for, and sent as the TLS server name, instead of the host in
+	// Address. It is for a backend reached by a name or IP that its
+	// certificate does not cover. A service at the same address that does
+	// not set one takes it. It is only valid for an https service, and
+	// cannot be set with TLSSkipVerify.
+	TLSServerName string `long:"tlsservername" description:"Name to verify the backend's TLS certificate for, instead of the host in the address"`
 
 	// Address is the service's IP address and port.
 	Address string `long:"address" description:"service instance rpc address"`
@@ -288,6 +310,12 @@ func cloneServices(services []*Service) []*Service {
 //
 //nolint:gocyclo
 func prepareServices(services []*Service) error {
+	// Check the TLS options of all services before any is prepared, so a
+	// refused set leaves nothing open, such as a dynamic pricer's client.
+	if err := validateBackendTLS(services); err != nil {
+		return err
+	}
+
 	for _, service := range services {
 		if err := ValidateServiceName(service.Name); err != nil {
 			return err
@@ -518,6 +546,174 @@ func prepareServices(services []*Service) error {
 		service.pricer = pricer.NewDefaultPricer(service.Price)
 	}
 	return nil
+}
+
+// HasBackendTLSOptions reports whether the service sets any option for the TLS
+// connection to its backend. The admin API can neither show nor set them.
+func (s *Service) HasBackendTLSOptions() bool {
+	return s.TLSCertPath != "" || s.TLSSkipVerify || s.TLSServerName != ""
+}
+
+// ValidateBackendTLSChange checks a change of the services of a running proxy,
+// such as one made through the admin API, before it is applied. On top of the
+// checks UpdateServices makes, it refuses a change that leaves services with
+// and without tlsskipverify at one https backend address. The certificate of
+// such an address is verified, so the change would turn verification back on
+// for the services that turned it off. An address that already had both
+// before the change is not refused, so that it does not block other changes.
+// It also refuses a change that takes the tlscertpath or tlsservername of an
+// https backend address away from the https services still there.
+func ValidateBackendTLSChange(current, updated []*Service) error {
+	if err := validateBackendTLS(updated); err != nil {
+		return err
+	}
+
+	before := mixedSkipVerify(current)
+	after := mixedSkipVerify(updated)
+	for _, service := range httpsServices(updated) {
+		mix, ok := after[service.Address]
+		if !ok {
+			continue
+		}
+		if _, ok := before[service.Address]; ok {
+			continue
+		}
+
+		return fmt.Errorf("services %q set tlsskipverify for the "+
+			"backend %v and services %q do not: the services of "+
+			"an address must all set it or all not", mix.skipped,
+			service.Address, mix.verified)
+	}
+
+	return validateTLSOptionsKept(current, updated)
+}
+
+// addressTLS holds which https services of one backend address set each TLS
+// option.
+type addressTLS struct {
+	// services are the https services at the address.
+	services []string
+
+	// certPaths are the services that set tlscertpath.
+	certPaths []string
+
+	// serverNames are the services that set tlsservername.
+	serverNames []string
+}
+
+// httpsAddressTLS returns, by address, which https services of each backend
+// address set each TLS option.
+func httpsAddressTLS(services []*Service) map[string]*addressTLS {
+	byAddress := make(map[string]*addressTLS)
+	for _, service := range httpsServices(services) {
+		opts, ok := byAddress[service.Address]
+		if !ok {
+			opts = &addressTLS{}
+			byAddress[service.Address] = opts
+		}
+
+		opts.services = append(opts.services, service.Name)
+		if service.TLSCertPath != "" {
+			opts.certPaths = append(opts.certPaths, service.Name)
+		}
+		if service.TLSServerName != "" {
+			opts.serverNames = append(
+				opts.serverNames, service.Name,
+			)
+		}
+	}
+
+	return byAddress
+}
+
+// validateTLSOptionsKept refuses a change that takes the TLS options of an
+// https backend address away from the https services still there. A service
+// uses the tlscertpath of every https service at its address, and takes the
+// address's tlsservername if it sets none, so a service created through the
+// admin API, which cannot set either, may use those of a config service.
+// Deleting that service, or switching it to http, would leave the others with
+// a backend they no longer trust.
+func validateTLSOptionsKept(current, updated []*Service) error {
+	before := httpsAddressTLS(current)
+	after := httpsAddressTLS(updated)
+	for _, address := range slices.Sorted(maps.Keys(before)) {
+		was, now := before[address], after[address]
+		if now == nil {
+			continue
+		}
+
+		if len(was.certPaths) > 0 && len(now.certPaths) == 0 {
+			return fmt.Errorf("services %q at the https backend "+
+				"%v use the tlscertpath of services %q: "+
+				"change or delete them first", now.services,
+				address, was.certPaths)
+		}
+
+		if len(was.serverNames) > 0 && len(now.serverNames) == 0 {
+			return fmt.Errorf("services %q at the https backend "+
+				"%v use the tlsservername of services %q: "+
+				"change or delete them first", now.services,
+				address, was.serverNames)
+		}
+	}
+
+	return nil
+}
+
+// validateServerNames checks that the https services of one backend address do
+// not set different tlsservernames. A request is sent to an address, not to a
+// service, so an address has one name its certificate is verified for. A
+// service without a name takes the name of its address. That lets a service
+// created through the admin API, which cannot set a name, share the address of
+// a config service that does.
+func validateServerNames(services []*Service) error {
+	byAddress := make(map[string]*Service)
+	for _, service := range httpsServices(services) {
+		if service.TLSServerName == "" {
+			continue
+		}
+
+		other, ok := byAddress[service.Address]
+		if !ok {
+			byAddress[service.Address] = service
+
+			continue
+		}
+
+		if other.TLSServerName != service.TLSServerName {
+			return fmt.Errorf("services %q and %q have the "+
+				"address %v but a different tlsservername",
+				other.Name, service.Name, service.Address)
+		}
+	}
+
+	return nil
+}
+
+// validateBackendTLS checks the options for the TLS connection to the backend
+// of each service.
+func validateBackendTLS(services []*Service) error {
+	for _, service := range services {
+		if service.TLSSkipVerify && service.Protocol != protocolHTTPS {
+			return fmt.Errorf("service %q: tlsskipverify is only "+
+				"valid with protocol https", service.Name)
+		}
+
+		if service.TLSServerName != "" &&
+			service.Protocol != protocolHTTPS {
+
+			return fmt.Errorf("service %q: tlsservername is only "+
+				"valid with protocol https", service.Name)
+		}
+
+		if service.TLSSkipVerify && service.TLSServerName != "" {
+			return fmt.Errorf("service %q: tlsservername and "+
+				"tlsskipverify cannot both be set",
+				service.Name)
+		}
+	}
+
+	return validateServerNames(services)
 }
 
 // expandHeaderEnv replaces ${NAME} environment references in a header value

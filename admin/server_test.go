@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -323,6 +324,219 @@ func TestUpdateServiceRejectsInvalidAuth(t *testing.T) {
 	)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "invalid freebie count")
+}
+
+// newSkipVerifyTestServer returns a server whose services are a config service
+// at an https address that turned verification off, and an admin service at
+// another https address. Every change it applies goes through the proxy's own
+// checks, as in aperture.
+func newSkipVerifyTestServer(t *testing.T) (*Server,
+	func() []*proxy.Service) {
+
+	t.Helper()
+
+	var mu sync.Mutex
+	services := []*proxy.Service{{
+		Name:          "skipped",
+		Address:       "10.0.0.1:443",
+		Protocol:      "https",
+		HostRegexp:    ".*",
+		PathRegexp:    "^/skipped$",
+		TLSSkipVerify: true,
+	}, {
+		Name:       "verified",
+		Address:    "10.0.0.2:443",
+		Protocol:   "https",
+		HostRegexp: ".*",
+		PathRegexp: "^/verified$",
+	}}
+
+	get := func() []*proxy.Service {
+		mu.Lock()
+		defer mu.Unlock()
+
+		return slices.Clone(services)
+	}
+
+	return NewServer(ServerConfig{
+		Services: get,
+		UpdateServices: func(s []*proxy.Service) error {
+			mu.Lock()
+			defer mu.Unlock()
+			services = s
+
+			return nil
+		},
+	}), get
+}
+
+// TestUpdateServiceKeepsSkipVerifyAddress checks that the admin API refuses to
+// change the address of a service that turned verification off, and still
+// changes its other fields.
+func TestUpdateServiceKeepsSkipVerifyAddress(t *testing.T) {
+	t.Parallel()
+
+	s, services := newSkipVerifyTestServer(t)
+	before := services()
+
+	_, err := s.UpdateService(context.Background(),
+		&adminrpc.UpdateServiceRequest{
+			Name:    "skipped",
+			Address: "10.0.0.3:443",
+		},
+	)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.ErrorContains(
+		t, err, `service "skipped" sets TLS options in the config `+
+			`file, so its address can only be changed there`,
+	)
+	require.Equal(t, before, services())
+
+	// The same address, or no address, is not a change.
+	price := int64(5)
+	for _, address := range []string{"10.0.0.1:443", ""} {
+		_, err = s.UpdateService(context.Background(),
+			&adminrpc.UpdateServiceRequest{
+				Name:    "skipped",
+				Address: address,
+				Price:   &price,
+			},
+		)
+		require.NoError(t, err)
+	}
+	require.Equal(t, "10.0.0.1:443", services()[0].Address)
+	require.True(t, services()[0].TLSSkipVerify)
+	require.EqualValues(t, 5, services()[0].Price)
+}
+
+// TestServiceAtSkipVerifyAddress checks that the admin API refuses to put a
+// service that verifies the certificate at the address of one that turned
+// verification off.
+func TestServiceAtSkipVerifyAddress(t *testing.T) {
+	t.Parallel()
+
+	const errMixed = `services ["skipped"] set tlsskipverify for the ` +
+		`backend 10.0.0.1:443 and services ["%s"] do not: the ` +
+		`services of an address must all set it or all not`
+
+	s, services := newSkipVerifyTestServer(t)
+	before := services()
+
+	_, err := s.CreateService(context.Background(),
+		&adminrpc.CreateServiceRequest{
+			Name:       "added",
+			Address:    "10.0.0.1:443",
+			PathRegexp: "^/added$",
+			Protocol:   "https",
+		},
+	)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.ErrorContains(t, err, fmt.Sprintf(errMixed, "added"))
+
+	_, err = s.UpdateService(context.Background(),
+		&adminrpc.UpdateServiceRequest{
+			Name:    "verified",
+			Address: "10.0.0.1:443",
+		},
+	)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.ErrorContains(t, err, fmt.Sprintf(errMixed, "verified"))
+	require.Equal(t, before, services())
+
+	// An http service does not use TLS, so it may share the address.
+	_, err = s.CreateService(context.Background(),
+		&adminrpc.CreateServiceRequest{
+			Name:       "plain",
+			Address:    "10.0.0.1:443",
+			PathRegexp: "^/plain$",
+			Protocol:   "http",
+		},
+	)
+	require.NoError(t, err)
+
+	// But it cannot then switch to https.
+	_, err = s.UpdateService(context.Background(),
+		&adminrpc.UpdateServiceRequest{
+			Name:     "plain",
+			Protocol: "https",
+		},
+	)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.ErrorContains(t, err, fmt.Sprintf(errMixed, "plain"))
+
+	// Nor can the service that turned verification off switch to http.
+	_, err = s.UpdateService(context.Background(),
+		&adminrpc.UpdateServiceRequest{
+			Name:     "skipped",
+			Protocol: "http",
+		},
+	)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.ErrorContains(
+		t, err, `service "skipped": tlsskipverify is only valid `+
+			`with protocol https`,
+	)
+}
+
+// TestServiceAtNamedAddress checks that a service created through the admin API
+// may share the address of a config service with a tlsservername, and that a
+// service with a name is not moved to an address with another name.
+func TestServiceAtNamedAddress(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	services := []*proxy.Service{{
+		Name:          "named",
+		Address:       "10.0.0.1:443",
+		Protocol:      "https",
+		HostRegexp:    ".*",
+		PathRegexp:    "^/named$",
+		TLSServerName: "a.example",
+	}, {
+		Name:          "other-named",
+		Address:       "10.0.0.2:443",
+		Protocol:      "https",
+		HostRegexp:    ".*",
+		PathRegexp:    "^/other-named$",
+		TLSServerName: "b.example",
+	}}
+	s := NewServer(ServerConfig{
+		Services: func() []*proxy.Service {
+			mu.Lock()
+			defer mu.Unlock()
+
+			return slices.Clone(services)
+		},
+		UpdateServices: func(s []*proxy.Service) error {
+			mu.Lock()
+			defer mu.Unlock()
+			services = s
+
+			return nil
+		},
+	})
+
+	_, err := s.CreateService(context.Background(),
+		&adminrpc.CreateServiceRequest{
+			Name:       "added",
+			Address:    "10.0.0.1:443",
+			Protocol:   "https",
+			PathRegexp: "^/added$",
+		},
+	)
+	require.NoError(t, err)
+
+	_, err = s.UpdateService(context.Background(),
+		&adminrpc.UpdateServiceRequest{
+			Name:    "other-named",
+			Address: "10.0.0.1:443",
+		},
+	)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.ErrorContains(
+		t, err, `service "other-named" sets TLS options in the `+
+			`config file, so its address can only be changed there`,
+	)
 }
 
 func TestDeleteService(t *testing.T) {

@@ -309,11 +309,50 @@ services:
     # rewrite:
     #   prefix: "/path/to/api"
 
-    # If required, a path to the service's TLS certificate to successfully
-    # establish a secure connection. If the file does not exist yet at
+    # The certificate of an https service is verified against the system
+    # root certificates. A service whose certificate is not signed by one of
+    # them, such as a self-signed one, needs the path to its certificate
+    # here. The certificate must be valid for the host in the address above,
+    # or for tlsservername if set. It is trusted for every https service
+    # with the same address, and not for other addresses, so a service at
+    # another address needs its own. If the file does not exist yet at
     # startup, aperture waits for the service to write it, for up to
-    # backendcerttimeout.
+    # backendcerttimeout. When the backend's certificate fails to verify,
+    # the file is read again, at most once every 10 seconds per address,
+    # and a changed certificate is trusted from the next request on. A
+    # backend that replaces its certificate, such as lnd regenerating an
+    # expired one, then needs no restart of aperture, as long as the file
+    # here is replaced too. A service that sets any of the TLS options here
+    # keeps the address above: the admin API cannot change it, and one
+    # saved through the admin API is ignored, with a warning. The admin API
+    # also refuses to delete a service, or switch it away from https, if
+    # that leaves the other https services at its address with no
+    # tlscertpath, or with no tlsservername. A service created through the
+    # admin API has no TLS options of its own. To trust a certificate for
+    # one, set tlscertpath on an https service here with the same address,
+    # or add a service here with its name, its address and a tlscertpath.
+    # lnd's own certificate covers only localhost, its hostname and its
+    # interface IPs. For an lnd backend reached by another name, such as a
+    # Docker or Kubernetes service name, set tlsservername to one of those,
+    # or add the name with lnd's tlsextradomain (tlsextraip for an address)
+    # and regenerate the certificate.
     tlscertpath: "path-to-optional-tls-cert/tls.cert"
+
+    # The name to verify the service's TLS certificate for, instead of the
+    # host in the address. Use it when the certificate does not cover the
+    # host the service is reached by. A service with the same address that
+    # does not set a name, such as one created through the admin API, takes
+    # this one. Services with the same address cannot set different names.
+    # Only valid with protocol https, and not with tlsskipverify.
+    # tlsservername: "lnd-alice"
+
+    # Do not verify the service's TLS certificate. Anyone on the path to the
+    # service can then read and change what is sent to it, including any
+    # configured headers, so use it for local testing only. Only valid with
+    # protocol https. It only takes effect if every https service with the
+    # same address sets it. The admin API refuses to add a service at the
+    # address of a service that sets it.
+    # tlsskipverify: false
 
     # A comma-delimited list of capabilities that will be granted for tokens of
     # the service at the base tier.

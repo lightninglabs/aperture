@@ -353,7 +353,8 @@ func (a *Aperture) Start(errChan chan error, shutdown <-chan struct{}) error {
 
 	// Load persisted services from the database and merge with config
 	// file services. DB services take precedence (by name) over config
-	// file services so that runtime changes survive restarts.
+	// file services so that runtime changes survive restarts, except the
+	// address of a service with TLS options (see bindBackendTLSOptions).
 	initialServices := mergeServicesFromDB(a.cfg.Services, svcStore)
 
 	// A backend may write its TLS certificate only once it is up, so wait
@@ -1785,8 +1786,9 @@ func initSQLStores(db *aperturedb.BaseDB) (
 
 // mergeServicesFromDB loads persisted services from the database and merges
 // them with config file services. Persisted fields override matching config
-// fields so that runtime changes survive restarts. Fields not represented in
-// the database and config services without a matching row are preserved.
+// fields so that runtime changes survive restarts, except the address of a
+// service with TLS options (see bindBackendTLSOptions). Fields not represented
+// in the database and config services without a matching row are preserved.
 func mergeServicesFromDB(configServices []*proxy.Service,
 	svcStore *aperturedb.ServicesStore) []*proxy.Service {
 
@@ -1866,7 +1868,47 @@ func serviceFromDBRow(row aperturedb.ServiceRow,
 	service.Auth = auth.Level(row.Auth)
 	service.AuthScheme = row.AuthScheme
 
+	if configService != nil {
+		bindBackendTLSOptions(service, configService)
+	}
+
 	return service
+}
+
+// bindBackendTLSOptions keeps the TLS options a config service sets for its
+// backend with the backend they were written for. The options are for the
+// backend at the address in the config file, and the admin API can neither
+// show them nor move a service that sets one, so the config file owns the
+// address of such a service: an address saved through the admin API is
+// ignored, with a warning. tlsskipverify and tlsservername are only valid with
+// protocol https, so they are dropped, with a warning, rather than stopping
+// aperture, if the admin API saved another protocol for an https config
+// service. A tlscertpath has no effect there and is kept, so it applies again
+// if the service is switched back to https.
+func bindBackendTLSOptions(service, configService *proxy.Service) {
+	if !service.HasBackendTLSOptions() {
+		return
+	}
+
+	if service.Address != configService.Address {
+		log.Warnf("Service %v: the address %v saved through the "+
+			"admin API is ignored, the service sets TLS options "+
+			"in the config file, so it uses the config address %v",
+			service.Name, service.Address, configService.Address)
+
+		service.Address = configService.Address
+	}
+
+	if configService.Protocol == "https" && service.Protocol != "https" &&
+		(service.TLSSkipVerify || service.TLSServerName != "") {
+
+		log.Warnf("Service %v: tlsskipverify and tlsservername in the "+
+			"config file are ignored, the protocol saved through "+
+			"the admin API is %v", service.Name, service.Protocol)
+
+		service.TLSSkipVerify = false
+		service.TLSServerName = ""
+	}
 }
 
 // normalizeDialAddr replaces a wildcard or empty host in an address with
