@@ -1,0 +1,74 @@
+name: gateway
+
+# gateway, the Lightning Labs PR review bot. Adapted from the
+# lightninglabs/gateway-action templates/gateway.yml shim.
+#
+# The public gateway-action mints an App token and checks out the private
+# gateway runtime at execution time. Only this entry point is public.
+#
+# Triggers:
+#   - issue_comment.created: a /gateway <command> comment on a PR
+#     (for example /gateway review)
+#   - pull_request_review_comment.created: /gateway dismiss, promote or
+#     explain as a reply on a finding thread
+#   - pull_request.review_requested: the Re-request review button
+#   - pull_request.closed: cleanup on close or merge
+#
+# There is no pull_request.opened trigger, so fork PRs, which get no
+# secrets, never start failing runs.
+on:
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
+  pull_request:
+    types: [review_requested, closed]
+
+permissions:
+  # The job token is only used for a read-only permission lookup on the
+  # caller, before any App or Claude credential is used. The action mints
+  # its own App token afterwards.
+  contents: read
+
+jobs:
+  review:
+    # Comment events fire for every comment. Only start a runner for a
+    # /gateway command from a repo or org member or the PR author, since
+    # nobody else may run one. This only saves runners: the runtime still
+    # checks every command against the collaborators API.
+    if: >-
+      ${{
+        github.event_name == 'pull_request' ||
+        (github.event_name == 'issue_comment'
+          && github.event.issue.pull_request != null
+          && contains(github.event.comment.body, '/gateway')
+          && (contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
+            || github.event.comment.user.login == github.event.issue.user.login)) ||
+        (github.event_name == 'pull_request_review_comment'
+          && contains(github.event.comment.body, '/gateway')
+          && (contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
+            || github.event.comment.user.login == github.event.pull_request.user.login))
+      }}
+    runs-on: ubuntu-latest
+    # A GitHub timeout cancels the job before gateway can post an error,
+    # and reviews have run past 15 minutes, so leave room.
+    timeout-minutes: 30
+    steps:
+      - uses: lightninglabs/gateway-action@254f0cbd39bcf5fe7ef29120267f7e33a3f0db9b # v0.7.2
+        with:
+          # Pin the private runtime to a commit as well, so a runtime
+          # upgrade always comes in through a PR here, not a moved tag.
+          runtime_ref: abe5c3a2149a1be17f141989b5bb0833857145e3 # gateway v0.7.2
+          event_name:      ${{ github.event_name }}
+          event_action:    ${{ github.event.action }}
+          repo:            ${{ github.repository }}
+          pr_number:       ${{ github.event.issue.number || github.event.pull_request.number }}
+          actor:           ${{ github.event.sender.login }}
+          comment_body:    ${{ github.event.comment.body }}
+          comment_id:      ${{ github.event.comment.id }}
+          comment_in_reply_to: ${{ github.event.comment.in_reply_to_id }}
+          # installation_id is left out: the runtime finds the App
+          # installation for this repo from app_id and private_key.
+          app_id:                  ${{ secrets.GATEWAY_APP_ID }}
+          private_key:             ${{ secrets.GATEWAY_PRIVATE_KEY }}
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
