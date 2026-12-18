@@ -20,9 +20,14 @@ const dashboardProxyPrefix = "/api/proxy/"
 // directLoopback reports whether the request was sent straight to aperture
 // by a process on this machine. A loopback peer address alone is not enough:
 // a local reverse proxy connects from loopback for every request it relays,
-// including requests from the public internet, so the request must also carry
-// none of the headers such a proxy adds.
+// including requests from the public internet, so the request must also have
+// none of the headers such a proxy adds. A request that arrived over Tor never
+// counts, since the Tor daemon also connects from loopback.
 func directLoopback(r *http.Request) bool {
+	if netutil.OverTor(r) {
+		return false
+	}
+
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		return false

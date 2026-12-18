@@ -177,3 +177,47 @@ func TestForwardingHeaders(t *testing.T) {
 		"X-Real-IP", "Forwarded", "Via",
 	}, ForwardingHeaders)
 }
+
+// TestOverTor checks that OverTor reports only the requests MarkTorRequests
+// served.
+func TestOverTor(t *testing.T) {
+	t.Parallel()
+
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	require.False(t, OverTor(r))
+
+	var marked bool
+	MarkTorRequests(http.HandlerFunc(
+		func(_ http.ResponseWriter, r *http.Request) {
+			marked = OverTor(r)
+		},
+	)).ServeHTTP(httptest.NewRecorder(), r)
+	require.True(t, marked)
+	require.False(t, OverTor(r))
+}
+
+// TestClientIPOverTor checks that the header of a request on the Tor listener
+// is never read, even from a trusted loopback peer.
+func TestClientIPOverTor(t *testing.T) {
+	t.Parallel()
+
+	trusted, err := ParseTrustedProxies([]string{"127.0.0.1"})
+	require.NoError(t, err)
+
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.RemoteAddr = "127.0.0.1:1000"
+	r.Header.Set("X-Forwarded-For", "198.51.100.7")
+
+	// Off the Tor listener, the trusted peer's header names the client.
+	require.True(t, net.ParseIP("198.51.100.7").Equal(
+		ClientIP(r, trusted),
+	))
+
+	var got net.IP
+	MarkTorRequests(http.HandlerFunc(
+		func(_ http.ResponseWriter, r *http.Request) {
+			got = ClientIP(r, trusted)
+		},
+	)).ServeHTTP(httptest.NewRecorder(), r)
+	require.True(t, net.ParseIP("127.0.0.1").Equal(got), "got %v", got)
+}
