@@ -188,6 +188,10 @@ Changes that need attention when upgrading from an earlier version:
   unrecognized value such as `no` used to make the service free. The admin
   API used to accept and store a larger freebie count, so correct such a value
   before upgrading.
+* On a metered service with `auth: "freebie N"`, requests a credential
+  authenticates are now metered as on `auth: "on"`: a token with no balance
+  left gets a fresh challenge even while its address has free requests left,
+  and a session request settles at its actual cost.
 * A dynamic-price token whose resource name (its `service_name`) contains a
   `,` may have been minted authorizing more than the one resource. Such tokens
   are no longer minted, but upgrading does not invalidate existing ones; revoke
