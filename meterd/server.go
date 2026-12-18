@@ -417,7 +417,9 @@ func (s *Server) AuthorizeRequest(_ context.Context,
 	// The reservation covers the prompt as well as the completion. The
 	// settle estimate is the realistic cost a response without usage is
 	// debited, kept apart from the generous bound used for admission.
-	estimate, settle := s.reservationEstimate(req.HttpRequestText, ceiling)
+	estimate, settle, limit := s.reservationEstimate(
+		req.HttpRequestText, ceiling,
+	)
 
 	auth, found, err := s.store.Authorize(req.TokenId, estimate)
 	if err != nil {
@@ -432,13 +434,16 @@ func (s *Server) AuthorizeRequest(_ context.Context,
 
 		s.recordPayment(req.TokenId, req.HttpRequestText)
 
-		// The reserved and settle estimates ride back to aperture,
+		// The reserved and settle estimates go back to aperture,
 		// which echoes them in the matching usage report so the exact
 		// reservation is released rather than an approximate default.
+		// The completion limit lets aperture hold the backend to what
+		// was reserved.
 		return &pricesrpc.AuthorizeRequestResponse{
 			Allowed:          true,
 			ReservedEstimate: estimate,
 			SettleEstimate:   settle,
+			CompletionLimit:  limit,
 		}, nil
 	}
 
@@ -516,8 +521,9 @@ func (s *Server) completionEstimate(maxTokens int64) int64 {
 	return s.cfg.EstimatedTokens
 }
 
-// reservationEstimate returns the tokens to reserve for a request and the
-// tokens to settle at if its response carries no usage object.
+// reservationEstimate returns the tokens to reserve for a request, the tokens
+// to settle at if its response has no usage object, and the completion tokens
+// per choice the reservation covers.
 //
 // The reservation is the body size as a prompt bound (the whole ceiling if the
 // size is unknown) plus the completion estimate times n, clamped to [1,
@@ -526,8 +532,14 @@ func (s *Server) completionEstimate(maxTokens int64) int64 {
 // clamped to [1, reservation], so a stream the client walks away from is
 // debited a realistic figure rather than the admission bound. With the size
 // unknown it equals the reservation.
+//
+// The completion limit is the completion estimate, lowered so n choices fit
+// the ceiling. Aperture caps the forwarded request at it, since a request that
+// names no max_tokens could otherwise generate far more than the default it
+// was reserved at. It is zero, leaving the request as sent, only when the
+// completion estimate is.
 func (s *Server) reservationEstimate(httpRequestText string,
-	ceiling int64) (int64, int64) {
+	ceiling int64) (int64, int64, int64) {
 
 	if ceiling <= 0 {
 		ceiling = s.cfg.BundleTokens
@@ -554,9 +566,11 @@ func (s *Server) reservationEstimate(httpRequestText string,
 	// Compare by division so the product cannot overflow.
 	maxTokens, choices := completionFromRequestText(httpRequestText)
 	completion := min(max(s.completionEstimate(maxTokens), 0), ceiling)
+	limit := completion
 	if choices > 1 {
 		if completion > ceiling/choices {
 			completion = ceiling
+			limit = max(ceiling/choices, 1)
 		} else {
 			completion *= choices
 		}
@@ -566,7 +580,7 @@ func (s *Server) reservationEstimate(httpRequestText string,
 	reserve := max(min(min(prompt, ceiling)+completion, ceiling), 1)
 	settle := max(min(min(settlePrompt, ceiling)+completion, reserve), 1)
 
-	return reserve, settle
+	return reserve, settle, limit
 }
 
 // ceilDiv returns n divided by d, rounded up, for a non-negative n and a

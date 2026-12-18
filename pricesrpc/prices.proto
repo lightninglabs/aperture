@@ -127,6 +127,13 @@ message AuthorizeRequestResponse {
     // which is sized generously for admission. Aperture echoes it in the
     // matching ReportUsageRequest.
     int64 settle_estimate = 6;
+
+    // The most completion tokens per choice the reservation was sized for.
+    // When positive, aperture lowers a larger max_tokens or
+    // max_completion_tokens in the forwarded body to it, and adds a limit
+    // to a completions request that names none, so the backend cannot
+    // generate more than was reserved. Zero leaves the body as sent.
+    int64 completion_limit = 7;
 }
 
 message ReportUsageRequest {
