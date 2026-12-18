@@ -29,6 +29,9 @@ const (
 
 	// sessionStatusOpen is the status string for an open session.
 	sessionStatusOpen = "open"
+
+	// sessionStatusClosed is the status string for a closed session.
+	sessionStatusClosed = "closed"
 )
 
 // MPPSessionAuthenticator is an authenticator that implements the Payment HTTP
@@ -99,6 +102,7 @@ var _ Authenticator = (*MPPSessionAuthenticator)(nil)
 var _ ReceiptProvider = (*MPPSessionAuthenticator)(nil)
 var _ PricedChallenger = (*MPPSessionAuthenticator)(nil)
 var _ SessionSettler = (*MPPSessionAuthenticator)(nil)
+var _ SessionController = (*MPPSessionAuthenticator)(nil)
 
 // MPPSessionConfig holds the configuration for the session authenticator.
 type MPPSessionConfig struct {
@@ -316,16 +320,26 @@ func (a *MPPSessionAuthenticator) handleOpen(ctx context.Context,
 		}
 	}
 
+	// The request that opens the session is served like any bearer
+	// request, so it pays the same per-request price out of the deposit.
+	price, err := openRequestPrice(&sessReq, depositSats)
+	if err != nil {
+		log.Debugf("MPP Session: Refusing open: %v", err)
+		return false
+	}
+
 	// Create the session. The store claims the deposit payment hash as part
 	// of the same write, which is what keeps this deposit from being
 	// re-presented later as a top-up: the session ID colliding on a
 	// repeated open is not on its own enough, since the action a credential
-	// names lives in the payload the challenge HMAC does not cover.
+	// names lives in the payload the challenge HMAC does not cover. The
+	// opening request's price is spent in the same write.
 	sessionID := hex.EncodeToString(paymentHash[:])
 	session := &Session{
 		SessionID:     sessionID,
 		PaymentHash:   paymentHash,
 		DepositSats:   depositSats,
+		SpentSats:     price,
 		ReturnInvoice: payload.ReturnInvoice,
 		Status:        "open",
 	}
@@ -335,9 +349,30 @@ func (a *MPPSessionAuthenticator) handleOpen(ctx context.Context,
 		return false
 	}
 
-	log.Infof("MPP Session: Opened session %s with deposit %d sats",
-		sessionID, depositSats)
+	log.Infof("MPP Session: Opened session %s with deposit %d sats, "+
+		"charging the opening request %d sats", sessionID, depositSats,
+		price)
 	return true
+}
+
+// openRequestPrice returns what the request that opens a session pays out of
+// its deposit: the per-request amount the challenge quoted. A challenge with
+// no amount charges nothing. A deposit below the amount, which this server no
+// longer mints, pays what it has rather than leave the buyer with a paid
+// deposit and no session to refund it from.
+func openRequestPrice(sessReq *mpp.SessionRequest,
+	depositSats int64) (int64, error) {
+
+	if sessReq.Amount == "" {
+		return 0, nil
+	}
+
+	price, err := strconv.ParseInt(sessReq.Amount, 10, 64)
+	if err != nil || price < 0 {
+		return 0, fmt.Errorf("invalid amount %q", sessReq.Amount)
+	}
+
+	return min(price, depositSats), nil
 }
 
 // handleBearer verifies a bearer action credential against an existing
@@ -779,6 +814,12 @@ func (a *MPPSessionAuthenticator) FreshChallengeHeaderWithPrices(
 		depositSats = prices.SessionDeposit
 	}
 
+	// The deposit must cover at least one request, the one that opens the
+	// session included, as the session spec requires.
+	if depositSats < servicePrice {
+		depositSats = servicePrice
+	}
+
 	// Create a deposit invoice.
 	paymentRequest, paymentHash, err := a.challenger.NewChallenge(
 		ctx, depositSats,
@@ -840,6 +881,27 @@ func (a *MPPSessionAuthenticator) FreshChallengeHeaderWithPrices(
 func (a *MPPSessionAuthenticator) ReceiptHeader(header *http.Header,
 	serviceName string) http.Header {
 
+	return a.receiptHeader(header, serviceName, a.cachedCloseResult)
+}
+
+// cachedCloseResult returns the close result cached for a session, or nil.
+func (a *MPPSessionAuthenticator) cachedCloseResult(
+	sessionID string) *closeResult {
+
+	cr, err := a.closeResults.Get(sessionID)
+	if err != nil {
+		return nil
+	}
+
+	return cr
+}
+
+// receiptHeader builds the receipt ReceiptHeader returns, reading a close's
+// refund through lookupClose.
+func (a *MPPSessionAuthenticator) receiptHeader(header *http.Header,
+	serviceName string,
+	lookupClose func(sessionID string) *closeResult) http.Header {
+
 	cred, err := mpp.ParseCredential(header)
 	if err != nil {
 		return nil
@@ -879,8 +941,7 @@ func (a *MPPSessionAuthenticator) ReceiptHeader(header *http.Header,
 		// Retrieve the cached close result for this session. The
 		// LRU cache naturally evicts old entries, so there is no
 		// need for explicit deletion.
-		cr, err := a.closeResults.Get(payload.SessionID)
-		if err == nil {
+		if cr := lookupClose(payload.SessionID); cr != nil {
 			sessReceipt.RefundSats = cr.refundSats
 			sessReceipt.RefundStatus = cr.refundStatus
 		}
@@ -998,9 +1059,10 @@ func (a *MPPSessionAuthenticator) verifyReceiptCredential(cred *mpp.Credential,
 	}
 }
 
-// BearerSessionID returns the session a bearer credential in the header draws
-// against, along with the per-unit amount its challenge quoted, which is what
-// handleBearer has already deducted from the balance.
+// BearerSessionID returns the session a bearer or open credential in the
+// header draws against, along with what handleBearer or handleOpen has already
+// deducted from the balance for it: the per-unit amount its challenge quoted,
+// capped at the deposit for an open.
 //
 // The credential is verified here rather than assumed good, even though Accept
 // has already run. A request can carry credentials for several schemes at once
@@ -1038,14 +1100,30 @@ func (a *MPPSessionAuthenticator) BearerSessionID(ctx context.Context,
 		return "", 0, false
 	}
 
-	if payload.Action != mpp.SessionActionBearer ||
-		payload.SessionID == "" || payload.Preimage == "" {
-
+	var sessReq mpp.SessionRequest
+	err = mpp.DecodeRequest(cred.Challenge.Request, &sessReq)
+	if err != nil {
 		return "", 0, false
 	}
 
-	var sessReq mpp.SessionRequest
-	if err := mpp.DecodeRequest(cred.Challenge.Request, &sessReq); err != nil {
+	// A bearer names its session in the payload. An open names it by the
+	// deposit it pays, which is the hash in its challenge.
+	sessionID := payload.SessionID
+	switch payload.Action {
+	case mpp.SessionActionBearer:
+
+	case mpp.SessionActionOpen:
+		hash, err := lntypes.MakeHashFromStr(sessReq.PaymentHash)
+		if err != nil {
+			return "", 0, false
+		}
+		sessionID = hex.EncodeToString(hash[:])
+
+	default:
+		return "", 0, false
+	}
+
+	if sessionID == "" || payload.Preimage == "" {
 		return "", 0, false
 	}
 
@@ -1054,11 +1132,26 @@ func (a *MPPSessionAuthenticator) BearerSessionID(ctx context.Context,
 		return "", 0, false
 	}
 
-	// The session ID rides in the payload, which the challenge HMAC does
-	// not cover, so possession of the deposit preimage is what ties this
-	// credential to that session. It is the same proof handleBearer
-	// demands.
-	session, err := a.sessionStore.GetSession(ctx, payload.SessionID)
+	// An open paid what handleOpen charged it, which a deposit below the
+	// amount caps.
+	if payload.Action == mpp.SessionActionOpen {
+		depositSats, err := strconv.ParseInt(
+			sessReq.DepositAmount, 10, 64,
+		)
+		if err != nil {
+			return "", 0, false
+		}
+		charged, err = openRequestPrice(&sessReq, depositSats)
+		if err != nil {
+			return "", 0, false
+		}
+	}
+
+	// A bearer's session ID rides in the payload, which the challenge HMAC
+	// does not cover, so possession of the deposit preimage is what ties
+	// this credential to that session. It is the same proof handleBearer
+	// and handleOpen demand.
+	session, err := a.sessionStore.GetSession(ctx, sessionID)
 	if err != nil || session.Status != sessionStatusOpen {
 		return "", 0, false
 	}
@@ -1068,7 +1161,96 @@ func (a *MPPSessionAuthenticator) BearerSessionID(ctx context.Context,
 		return "", 0, false
 	}
 
-	return payload.SessionID, charged, true
+	return sessionID, charged, true
+}
+
+// SessionControlAction returns the action of a session credential in the
+// header that tops up or closes a session, and false for any other header.
+//
+// NOTE: This is part of the SessionController interface.
+func (a *MPPSessionAuthenticator) SessionControlAction(
+	header *http.Header) (mpp.SessionAction, bool) {
+
+	cred, err := mpp.ParseCredential(header)
+	if err != nil {
+		return "", false
+	}
+
+	if cred.Challenge.Method != mpp.MethodLightning ||
+		cred.Challenge.Intent != mpp.IntentSession {
+
+		return "", false
+	}
+
+	var payload mpp.SessionPayload
+	if err := json.Unmarshal(cred.Payload, &payload); err != nil {
+		return "", false
+	}
+
+	switch payload.Action {
+	case mpp.SessionActionTopUp, mpp.SessionActionClose:
+		return payload.Action, true
+
+	default:
+		return "", false
+	}
+}
+
+// sessionControlBody is the body the session spec has the server answer a
+// top-up or close with. A close reports its refund, zero included.
+type sessionControlBody struct {
+	Status       string `json:"status"`
+	RefundSats   *int64 `json:"refundSats,omitempty"`
+	RefundStatus string `json:"refundStatus,omitempty"`
+}
+
+// SessionControlAnswer returns the JSON body and the receipt that answer a
+// top-up or close credential in the header: {"status":"ok"} for a top-up, and
+// for a close its status with the refund it started. The body and the receipt
+// of a close report the same refund, read once, since the refund runs on its
+// own and can finish in between. A close whose result is no longer cached
+// answers with its status alone.
+//
+// NOTE: This is part of the SessionController interface.
+func (a *MPPSessionAuthenticator) SessionControlAnswer(header *http.Header,
+	serviceName string) ([]byte, http.Header, bool) {
+
+	action, ok := a.SessionControlAction(header)
+	if !ok {
+		return nil, nil, false
+	}
+
+	body := sessionControlBody{Status: "ok"}
+	lookupClose := a.cachedCloseResult
+	if action == mpp.SessionActionClose {
+		body.Status = sessionStatusClosed
+
+		cred, err := mpp.ParseCredential(header)
+		if err != nil {
+			return nil, nil, false
+		}
+		var payload mpp.SessionPayload
+		if err := json.Unmarshal(cred.Payload, &payload); err != nil {
+			return nil, nil, false
+		}
+
+		cr := a.cachedCloseResult(payload.SessionID)
+		lookupClose = func(string) *closeResult {
+			return cr
+		}
+		if cr != nil {
+			refund := cr.refundSats
+			body.RefundSats = &refund
+			body.RefundStatus = cr.refundStatus
+		}
+	}
+
+	data, err := json.Marshal(body)
+	if err != nil {
+		return nil, nil, false
+	}
+
+	return data, a.receiptHeader(header, serviceName, lookupClose), true
 }
 
 // SettleSessionRequest reconciles a request that was charged chargedSats at

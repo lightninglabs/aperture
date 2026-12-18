@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -296,6 +297,10 @@ func buildSessionCredential(t *testing.T, challenge mpp.ChallengeEcho,
 	return h
 }
 
+// testSessionAmount is the per-request amount buildSessionChallenge quotes. The
+// request that opens a session and every bearer request pay it.
+const testSessionAmount = 2
+
 // buildSessionChallenge creates a challenge with valid HMAC for testing.
 func buildSessionChallenge(t *testing.T, hmacSecret []byte,
 	paymentHash lntypes.Hash,
@@ -304,7 +309,7 @@ func buildSessionChallenge(t *testing.T, hmacSecret []byte,
 	t.Helper()
 
 	sessReq := &mpp.SessionRequest{
-		Amount:         "2",
+		Amount:         strconv.Itoa(testSessionAmount),
 		Currency:       mpp.CurrencySat,
 		DepositInvoice: "lnbcrt1deposit...",
 		PaymentHash:    hex.EncodeToString(paymentHash[:]),
@@ -389,6 +394,63 @@ func TestSessionOpenAccept(t *testing.T) {
 	require.Equal(t, "open", session.Status)
 	require.Equal(t, int64(300), session.DepositSats)
 	require.Equal(t, returnInvoice, session.ReturnInvoice)
+
+	// The opening request is served like a bearer request, so it pays the
+	// challenge's amount out of the deposit.
+	require.EqualValues(t, testSessionAmount, session.SpentSats)
+}
+
+// TestSessionOpenChargesAtMostTheDeposit verifies that a deposit below the
+// per-request amount still opens its session, paying what it has, so a buyer
+// who paid it is never left without a session to close and be refunded from.
+func TestSessionOpenChargesAtMostTheDeposit(t *testing.T) {
+	auth, store, _, hmacSecret := newTestSessionAuth(t)
+	preimage, paymentHash := testPreimageAndHash(t)
+	auth.checker.(*mockInvoiceChecker).settledHashes[paymentHash] = true
+
+	const deposit = testSessionAmount - 1
+	challenge, sessionID := buildSessionChallenge(
+		t, hmacSecret, paymentHash, deposit,
+	)
+	open := buildSessionCredential(t, challenge, &mpp.SessionPayload{
+		Action:        mpp.SessionActionOpen,
+		Preimage:      hex.EncodeToString(preimage[:]),
+		ReturnInvoice: testReturnInvoice(t, paymentHash),
+	})
+	require.True(t, auth.Accept(&open, "test-service"))
+
+	session, err := store.GetSession(context.Background(), sessionID)
+	require.NoError(t, err)
+	require.EqualValues(t, deposit, session.SpentSats)
+
+	// The opening request settles against what it was charged.
+	_, charged, ok := auth.BearerSessionID(context.Background(), &open)
+	require.True(t, ok)
+	require.EqualValues(t, deposit, charged)
+}
+
+// TestSessionChallengeDepositCoversOneRequest verifies that a pricer quoting a
+// deposit below its per-request amount gets a challenge whose deposit is raised
+// to that amount, as the session spec requires.
+func TestSessionChallengeDepositCoversOneRequest(t *testing.T) {
+	auth, _, _, _ := newTestSessionAuth(t)
+
+	header, err := auth.FreshChallengeHeaderWithPrices(
+		"test-service", ChallengePrices{
+			SessionUnit:    50,
+			SessionDeposit: 20,
+		},
+	)
+	require.NoError(t, err)
+
+	challenges, err := mpp.ParseChallengeHeaders(header)
+	require.NoError(t, err)
+	require.Len(t, challenges, 1)
+
+	var sessReq mpp.SessionRequest
+	require.NoError(t, mpp.DecodeRequest(challenges[0].Request, &sessReq))
+	require.Equal(t, "50", sessReq.Amount)
+	require.Equal(t, "50", sessReq.DepositAmount)
 }
 
 // TestMPPSessionBindsChallengeToService verifies that a session challenge paid
@@ -447,11 +509,12 @@ func TestSessionBearerAccept(t *testing.T) {
 	bearerH := buildSessionCredential(t, challenge, bearerPayload)
 	require.True(t, auth.Accept(&bearerH, "test-service"))
 
-	// Verify session balance was deducted. The challenge has amount="2".
+	// Verify session balance was deducted: the challenge's amount for the
+	// opening request and again for the bearer.
 	session, err := store.GetSession(context.Background(), sessionID)
 	require.NoError(t, err)
 	require.Equal(t, "open", session.Status)
-	require.Equal(t, int64(2), session.SpentSats)
+	require.EqualValues(t, 2*testSessionAmount, session.SpentSats)
 }
 
 // TestSessionBearerWrongPreimage verifies that a bearer with wrong preimage is
@@ -575,7 +638,10 @@ func TestSessionCloseWithRefund(t *testing.T) {
 	// Verify refund was sent to the return invoice.
 	sender.mu.Lock()
 	require.NotEmpty(t, sender.payments[0].invoice)
-	require.Equal(t, int64(200), sender.payments[0].amtSats) // 300-100
+	// 300 deposited, less the opening request's charge and the 100 spent.
+	require.EqualValues(
+		t, 300-testSessionAmount-100, sender.payments[0].amtSats,
+	)
 	sender.mu.Unlock()
 }
 
@@ -802,14 +868,16 @@ func TestSessionConcurrentBearerAccept(t *testing.T) {
 	close(start)
 	wg.Wait()
 
-	// Verify no balance overdraft. Each bearer deducts 2 sats (the
-	// amount in the challenge). 50 requests * 2 sats = 100 sats.
+	// Verify no balance overdraft. The opening request and each bearer
+	// deduct the challenge's amount, for 51 charges in all.
 	session, err := store.GetSession(
 		context.Background(), sessionID,
 	)
 	require.NoError(t, err)
 	require.Equal(t, int64(10000), session.DepositSats)
-	require.Equal(t, int64(100), session.SpentSats)
+	require.EqualValues(
+		t, (numRequests+1)*testSessionAmount, session.SpentSats,
+	)
 	require.True(t, session.SpentSats <= session.DepositSats)
 }
 
