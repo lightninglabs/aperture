@@ -33,6 +33,11 @@ type AuthorizeResult struct {
 	// response ends without a usage object. It is echoed back in the
 	// matching usage report.
 	SettleEstimate int64
+
+	// CompletionLimit is the most completion tokens per choice the
+	// reservation covers. When positive, aperture lowers the completion
+	// limit of the forwarded body to it. Zero leaves the body as sent.
+	CompletionLimit int64
 }
 
 // Usage describes the outcome of a proxied request to a metered service, as

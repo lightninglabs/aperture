@@ -329,8 +329,14 @@ type AuthorizeRequestResponse struct {
 	// which is sized generously for admission. Aperture echoes it in the
 	// matching ReportUsageRequest.
 	SettleEstimate int64 `protobuf:"varint,6,opt,name=settle_estimate,json=settleEstimate,proto3" json:"settle_estimate,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// The most completion tokens per choice the reservation was sized for.
+	// When positive, aperture lowers a larger max_tokens or
+	// max_completion_tokens in the forwarded body to it, and adds a limit
+	// to a completions request that names none, so the backend cannot
+	// generate more than was reserved. Zero leaves the body as sent.
+	CompletionLimit int64 `protobuf:"varint,7,opt,name=completion_limit,json=completionLimit,proto3" json:"completion_limit,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *AuthorizeRequestResponse) Reset() {
@@ -401,6 +407,13 @@ func (x *AuthorizeRequestResponse) GetRetryLater() bool {
 func (x *AuthorizeRequestResponse) GetSettleEstimate() int64 {
 	if x != nil {
 		return x.SettleEstimate
+	}
+	return 0
+}
+
+func (x *AuthorizeRequestResponse) GetCompletionLimit() int64 {
+	if x != nil {
+		return x.CompletionLimit
 	}
 	return 0
 }
@@ -929,7 +942,7 @@ const file_prices_proto_rawDesc = "" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12*\n" +
 	"\x11http_request_text\x18\x02 \x01(\tR\x0fhttpRequestText\x12\x19\n" +
 	"\btoken_id\x18\x03 \x01(\tR\atokenId\x12!\n" +
-	"\fservice_name\x18\x04 \x01(\tR\vserviceName\"\xe2\x01\n" +
+	"\fservice_name\x18\x04 \x01(\tR\vserviceName\"\x8d\x02\n" +
 	"\x18AuthorizeRequestResponse\x12\x18\n" +
 	"\aallowed\x18\x01 \x01(\bR\aallowed\x12\x1d\n" +
 	"\n" +
@@ -938,7 +951,8 @@ const file_prices_proto_rawDesc = "" +
 	"\x11reserved_estimate\x18\x04 \x01(\x03R\x10reservedEstimate\x12\x1f\n" +
 	"\vretry_later\x18\x05 \x01(\bR\n" +
 	"retryLater\x12'\n" +
-	"\x0fsettle_estimate\x18\x06 \x01(\x03R\x0esettleEstimate\"\xec\x02\n" +
+	"\x0fsettle_estimate\x18\x06 \x01(\x03R\x0esettleEstimate\x12)\n" +
+	"\x10completion_limit\x18\a \x01(\x03R\x0fcompletionLimit\"\xec\x02\n" +
 	"\x12ReportUsageRequest\x12\x19\n" +
 	"\btoken_id\x18\x01 \x01(\tR\atokenId\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12!\n" +
