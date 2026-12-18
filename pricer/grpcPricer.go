@@ -288,7 +288,8 @@ func (c GRPCPricer) ReportUsage(ctx context.Context, usage *Usage) error {
 // QuoteSession asks the price server what one request drawn against a prepaid
 // session should cost. It is part of the SessionPricer interface.
 func (c GRPCPricer) QuoteSession(ctx context.Context, r *http.Request,
-	sessionID string, serviceName string) (*SessionQuote, error) {
+	sessionID string, serviceName string,
+	fields *RequestFields) (*SessionQuote, error) {
 
 	reqText, err := dumpRequest(r)
 	if err != nil {
@@ -301,6 +302,7 @@ func (c GRPCPricer) QuoteSession(ctx context.Context, r *http.Request,
 			HttpRequestText: reqText,
 			ServiceName:     serviceName,
 			SessionId:       sessionID,
+			RequestFields:   fields.toRPC(),
 		},
 	)
 	if err != nil {
@@ -310,11 +312,12 @@ func (c GRPCPricer) QuoteSession(ctx context.Context, r *http.Request,
 	return &SessionQuote{
 		UnitPriceSats: resp.UnitPriceSats,
 		DepositSats:   resp.DepositSats,
+		MaxTokens:     resp.MaxTokens,
 	}, nil
 }
 
 // SettleSession asks the price server what a completed response actually cost,
-// so aperture can reconcile it against the estimate it already deducted from
+// so aperture can reconcile it against the amount it already deducted from
 // the session balance. It is part of the SessionPricer interface.
 func (c GRPCPricer) SettleSession(ctx context.Context,
 	usage *SessionUsage) (int64, error) {
@@ -331,6 +334,7 @@ func (c GRPCPricer) SettleSession(ctx context.Context,
 			ResponseTail:    usage.ResponseTail,
 			EstimateSats:    usage.EstimateSats,
 			HttpRequestText: usage.RequestText,
+			RequestFields:   usage.Fields.toRPC(),
 		},
 	)
 	if err != nil {

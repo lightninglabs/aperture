@@ -235,10 +235,15 @@ store owns the balance: the deposit credited at open, the estimated deduction
 per bearer request, the top-up credits, the refund at close. The price server
 is consulted twice per request rather than asked to keep state:
 
-- `QuoteSession` prices one request up front, and aperture deducts that
-  estimate from the session balance when it admits the bearer (a request
+- `QuoteSession` prices the most one request can cost, and aperture deducts
+  that quote from the session balance when it admits the bearer (a request
   riding the open session, presenting its ID and deposit preimage rather
-  than a fresh payment).
+  than a fresh payment). The quote counts one prompt token per
+  `promptbytespertoken` bytes of body at the full input rate, plus
+  `max_tokens` (or `estimatedtokens` when the request sets none) for each of
+  its `n` choices at the output rate. A quote has to be a maximum because the
+  deposit is all a session holds: a shortfall found after the response could
+  not be collected.
 - `SettleSession` runs when the response finishes, with the same captured
   tail the bundle flow uses. The price server recomputes the true cost from
   the reported usage, and aperture reconciles the estimate against it, so the
@@ -336,10 +341,10 @@ idle window described above) and the authenticator flags `enablempp` and
 `enablesessions` for the Payment doors.
 
 On the meterd side: `bundletokens` (bundle size), `estimatedtokens` (the
-completion part of the reservation, and of the settle estimate for a stream
-without usage, when a request names no `max_tokens`),
-`promptbytespertoken` (body bytes per prompt token in the reservation,
-default 1; does not bound images), `reservationttl` (how long a reservation is
+completion part of the reservation, of a session quote, and of the settle
+estimate for a stream without usage, when a request names no `max_tokens`),
+`promptbytespertoken` (body bytes per prompt token in the reservation and in a
+session quote, default 1; does not bound images), `reservationttl` (how long a reservation is
 held before it is presumed leaked),
 `usagetailbytes` (tail capture, up to 1 MiB), and the per-model rates.
 
