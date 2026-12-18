@@ -158,7 +158,7 @@ func TestServerRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 
 	// Step 5: a second identical report over-draws the remaining 400
-	// tokens, which clamps the balance at zero.
+	// tokens. The balance goes negative and is reported as zero sats.
 	usageResp, err = client.ReportUsage(ctx, &pricesrpc.ReportUsageRequest{
 		TokenId:      tokenID,
 		Path:         path,
@@ -268,8 +268,10 @@ func TestServerUsageEdgeCases(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// A complete 200 JSON response without a usage object debits nothing,
-	// but still reports the untouched balance of 1000 tokens (1500 sats).
+	// A complete 200 JSON response without a usage object settles at the
+	// estimate, which is zero here since the report echoes none and no
+	// estimatedtokens is set. The untouched balance of 1000 tokens (1500
+	// sats) is still reported.
 	usageResp, err := client.ReportUsage(ctx, &pricesrpc.ReportUsageRequest{
 		TokenId:      tokenID,
 		HttpStatus:   200,
@@ -444,6 +446,83 @@ func TestServerModelSubstitution(t *testing.T) {
 	require.False(t, authResp.Allowed)
 	require.Contains(t, authResp.Reason, "does not match")
 	require.Greater(t, authResp.PriceSats, int64(1500))
+}
+
+// TestServerRefusesCaseVariantKeys checks that a body naming a priced field
+// under two keys that are equal when case is ignored, or under a case variant
+// alone, is refused on every RPC that reads it. A backend that matches keys
+// exactly would read such a body differently from Go's encoding/json.
+func TestServerRefusesCaseVariantKeys(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+
+	cfg := testConfig("")
+	cfg.Models["expensive"] = &ModelConfig{
+		InputMsatPerToken:  10_000,
+		OutputMsatPerToken: 20_000,
+	}
+	client := newTestClient(t, cfg)
+
+	const tokenID = "abce"
+	bookTestBundle(t, client, tokenID)
+
+	// The honest request for the other model is denied and re-quoted.
+	resp := authorizeText(t, client, tokenID, chatRequestTextRaw(
+		`{"model":"expensive","messages":[]}`,
+	))
+	require.False(t, resp.Allowed)
+
+	bodies := []string{
+		`{"model":"expensive","Model":"gpt-test","messages":[]}`,
+		`{"model":"expensive","MODEL":"","messages":[]}`,
+		`{"MODEL":"x","model":"expensive","mODEL":"gpt-test",` +
+			`"messages":[]}`,
+		`{"Model":"gpt-test","messages":[]}`,
+		`{"model":"gpt-test","stream":true,"Max_Tokens":1,"N":1,` +
+			`"n":8,"messages":[]}`,
+		`{"model":"gpt-test","stream":true,"MAX_TOKENS":1,` +
+			`"messages":[]}`,
+	}
+	for _, body := range bodies {
+		text := chatRequestTextRaw(body)
+
+		_, err := client.AuthorizeRequest(
+			ctx, &pricesrpc.AuthorizeRequestRequest{
+				Path:            "/v1/chat/completions",
+				HttpRequestText: text,
+				TokenId:         tokenID,
+				ServiceName:     "llm",
+			},
+		)
+		require.Equal(t, codes.InvalidArgument, status.Code(err), body)
+
+		_, err = client.GetPrice(ctx, &pricesrpc.GetPriceRequest{
+			Path:            "/v1/chat/completions",
+			HttpRequestText: text,
+		})
+		require.Equal(t, codes.InvalidArgument, status.Code(err), body)
+
+		_, err = client.ChallengeMinted(
+			ctx, &pricesrpc.ChallengeMintedRequest{
+				Path:            "/v1/chat/completions",
+				HttpRequestText: text,
+				TokenId:         "abcf",
+				PriceSats:       1,
+				ServiceName:     "llm",
+			},
+		)
+		require.Equal(t, codes.InvalidArgument, status.Code(err), body)
+
+		_, err = client.QuoteSession(
+			ctx, &pricesrpc.QuoteSessionRequest{
+				Path:            "/v1/chat/completions",
+				HttpRequestText: text,
+				ServiceName:     "llm",
+			},
+		)
+		require.Equal(t, codes.InvalidArgument, status.Code(err), body)
+	}
 }
 
 // TestServerConcurrentOverdraw verifies that the reservation accounting bounds
@@ -636,6 +715,95 @@ func TestServerModelResolution(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, authResp.Allowed)
 	require.Contains(t, authResp.Reason, "unknown request model")
+}
+
+// TestServerRequiresModelOnBundle verifies that a request against a bundle
+// must name a model, even when the default model is the bundle's: the backend
+// serves a request without one at a model of its own choosing.
+func TestServerRequiresModelOnBundle(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	client := newTestClient(t, testConfig(""))
+
+	const tokenID = "beef"
+	_, err := client.ChallengeMinted(ctx, &pricesrpc.ChallengeMintedRequest{
+		Path:            "/v1/chat/completions",
+		HttpRequestText: chatRequestText("gpt-test"),
+		TokenId:         tokenID,
+		PriceSats:       1500,
+		ServiceName:     "llm",
+	})
+	require.NoError(t, err)
+
+	for _, reqText := range []string{
+		"GET /v1/chat/completions HTTP/1.1\r\nHost: x\r\n\r\n",
+		chatRequestTextRaw(`{"messages":[]}`),
+		chatRequestTextRaw(`{"model":null,"messages":[]}`),
+		chatRequestTextRaw(`{"model":"","messages":[]}`),
+	} {
+		_, err := client.AuthorizeRequest(
+			ctx, &pricesrpc.AuthorizeRequestRequest{
+				Path:            "/v1/chat/completions",
+				HttpRequestText: reqText,
+				TokenId:         tokenID,
+				ServiceName:     "llm",
+			},
+		)
+		require.Equal(t, codes.InvalidArgument, status.Code(err))
+		require.Equal(
+			t, "the request names no model",
+			status.Convert(err).Message(),
+		)
+	}
+
+	// A request naming the bundle's model is admitted.
+	authResp, err := client.AuthorizeRequest(
+		ctx, &pricesrpc.AuthorizeRequestRequest{
+			Path:            "/v1/chat/completions",
+			HttpRequestText: chatRequestText("gpt-test"),
+			TokenId:         tokenID,
+			ServiceName:     "llm",
+		},
+	)
+	require.NoError(t, err)
+	require.True(t, authResp.Allowed)
+}
+
+// TestServerRefusesModelKeyVariants verifies that a request whose model key
+// differs from "model" only in letter case is not matched against a bundle: a
+// backend reading the exact key would see no model, or another one.
+func TestServerRefusesModelKeyVariants(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	client := newTestClient(t, testConfig(""))
+
+	const tokenID = "cafe01"
+	_, err := client.ChallengeMinted(ctx, &pricesrpc.ChallengeMintedRequest{
+		Path:            "/v1/chat/completions",
+		HttpRequestText: chatRequestText("gpt-test"),
+		TokenId:         tokenID,
+		PriceSats:       1500,
+		ServiceName:     "llm",
+	})
+	require.NoError(t, err)
+
+	for _, body := range []string{
+		`{"Model":"gpt-test","messages":[]}`,
+		`{"model":"gpt-expensive","MODEL":"gpt-test","messages":[]}`,
+	} {
+		resp, err := client.AuthorizeRequest(
+			ctx, &pricesrpc.AuthorizeRequestRequest{
+				Path:            "/v1/chat/completions",
+				HttpRequestText: chatRequestTextRaw(body),
+				TokenId:         tokenID,
+				ServiceName:     "llm",
+			},
+		)
+		require.Equal(t, codes.InvalidArgument, status.Code(err), body)
+		require.False(t, resp.GetAllowed())
+	}
 }
 
 // TestServerReservationEcho verifies that an allowed authorization carries
@@ -1035,6 +1203,15 @@ func largePromptBody(promptBytes, maxTokens int) string {
 		strings.Repeat("a", promptBytes))
 }
 
+// largePromptBodyLimitLast returns a chat body with a prompt of promptBytes
+// bytes and max_tokens after it, where a prefix cut inside the prompt hides
+// it.
+func largePromptBodyLimitLast(promptBytes, maxTokens int) string {
+	return fmt.Sprintf(`{"model":"gpt-test","messages":[{"role":"user",`+
+		`"content":%q}],"max_tokens":%d}`,
+		strings.Repeat("a", promptBytes), maxTokens)
+}
+
 // TestServerPromptReservationBoundsOverdraw checks that many large-prompt,
 // tiny-max_tokens requests cannot all be admitted against one bundle.
 func TestServerPromptReservationBoundsOverdraw(t *testing.T) {
@@ -1108,7 +1285,7 @@ func TestServerTruncatedBodyReservation(t *testing.T) {
 	client := newTestClient(t, cfg)
 
 	// The body as the backend sees it, and the prefix aperture forwards.
-	body := largePromptBody(declared, 1)
+	body := largePromptBodyLimitLast(declared, 1)
 	prefix := body[:capBytes]
 
 	t.Run("declared length", func(t *testing.T) {
@@ -1167,6 +1344,28 @@ func TestServerTruncatedBodyReservation(t *testing.T) {
 		)
 		require.False(t, other.Allowed)
 	})
+
+	t.Run("limit ahead of the cut", func(t *testing.T) {
+		t.Parallel()
+
+		const tokenID = "7c03"
+		bookTestBundle(t, client, tokenID)
+
+		// A max_tokens ahead of the cut is read by exact key like a
+		// whole body's, so the completion part is the request's own.
+		limitFirst := largePromptBody(declared, 50)
+		reqText := "POST /v1/chat/completions HTTP/1.1\r\n" +
+			"Host: backend.example\r\n" +
+			"Content-Type: application/json\r\n" +
+			fmt.Sprintf("Content-Length: %d\r\n", len(limitFirst)) +
+			"\r\n" + limitFirst[:capBytes]
+
+		resp := authorizeText(t, client, tokenID, reqText)
+		require.True(t, resp.Allowed)
+		require.EqualValues(
+			t, int64(len(limitFirst))+50, resp.ReservedEstimate,
+		)
+	})
 }
 
 // TestServerAdmissionNeedsCoverage checks the admission rule end to end:
@@ -1210,7 +1409,7 @@ func TestServerAdmissionNeedsCoverage(t *testing.T) {
 	lone := authorizeText(t, client, tokenID, big)
 	require.True(t, lone.Allowed)
 
-	// Its settlement clamps the balance at zero.
+	// Its settlement leaves the balance negative.
 	_, err = client.ReportUsage(t.Context(), &pricesrpc.ReportUsageRequest{
 		TokenId:          tokenID,
 		HttpStatus:       200,
@@ -1226,6 +1425,221 @@ func TestServerAdmissionNeedsCoverage(t *testing.T) {
 	require.False(t, exhausted.RetryLater)
 	require.EqualValues(t, 1500, exhausted.PriceSats)
 	require.Contains(t, exhausted.Reason, "exhausted")
+}
+
+// TestServerCompletionLimit checks the completion limit an admitted request is
+// given: its own max_tokens, the configured default when it names none, and
+// each choice's share of the bundle when n choices would not fit.
+func TestServerCompletionLimit(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name      string
+		estimated int64
+		body      string
+		want      int64
+	}{{
+		name:      "own max_tokens",
+		estimated: DefaultEstimatedTokens,
+		body:      `{"model":"gpt-test","max_tokens":100}`,
+		want:      100,
+	}, {
+		name:      "larger of the two limits",
+		estimated: DefaultEstimatedTokens,
+		body: `{"model":"gpt-test","max_tokens":100,` +
+			`"max_completion_tokens":300}`,
+		want: 300,
+	}, {
+		name:      "default when none is named",
+		estimated: DefaultEstimatedTokens,
+		body:      `{"model":"gpt-test","messages":[]}`,
+		want:      DefaultEstimatedTokens,
+	}, {
+		name:      "limit past the bundle",
+		estimated: DefaultEstimatedTokens,
+		body:      `{"model":"gpt-test","max_tokens":5000000}`,
+		want:      1_000_000,
+	}, {
+		name:      "choices that fit",
+		estimated: DefaultEstimatedTokens,
+		body:      `{"model":"gpt-test","max_tokens":100,"n":4}`,
+		want:      100,
+	}, {
+		name:      "choices past the bundle",
+		estimated: DefaultEstimatedTokens,
+		body:      `{"model":"gpt-test","max_tokens":400000,"n":4}`,
+		want:      250_000,
+	}, {
+		name: "no default configured",
+		body: `{"model":"gpt-test","messages":[]}`,
+		want: 0,
+	}}
+
+	for i, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := testConfig("")
+			cfg.BundleTokens = 1_000_000
+			cfg.EstimatedTokens = tc.estimated
+			client := newTestClient(t, cfg)
+
+			tokenID := fmt.Sprintf("11%02x", i)
+			bookTestBundle(t, client, tokenID)
+
+			resp := authorizeText(
+				t, client, tokenID, chatRequestTextRaw(tc.body),
+			)
+			require.True(t, resp.Allowed)
+			require.Equal(t, tc.want, resp.CompletionLimit)
+		})
+	}
+}
+
+// TestServerConcurrentRequestsWithoutLimit checks that requests naming no
+// max_tokens, admitted together on the default reservation, cannot be served
+// more than the bundle between them when the backend is held to the
+// completion limit each was given.
+func TestServerConcurrentRequestsWithoutLimit(t *testing.T) {
+	t.Parallel()
+
+	const (
+		tokenID  = "c0c0"
+		requests = 400
+
+		// What a backend generates without a limit, a model's default
+		// output length.
+		unlimited = 32_000
+	)
+
+	cfg := testConfig("")
+	cfg.BundleTokens = 1_000_000
+	cfg.EstimatedTokens = DefaultEstimatedTokens
+	client := newTestClient(t, cfg)
+	bookTestBundle(t, client, tokenID)
+
+	body := `{"model":"gpt-test","messages":[{"role":"user",` +
+		`"content":"go"}]}`
+
+	var (
+		wg       sync.WaitGroup
+		mu       sync.Mutex
+		admitted []*pricesrpc.AuthorizeRequestResponse
+	)
+	for range requests {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+
+			resp := authorizeText(
+				t, client, tokenID, chatRequestTextRaw(body),
+			)
+			if !resp.Allowed {
+				return
+			}
+
+			mu.Lock()
+			admitted = append(admitted, resp)
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	require.NotEmpty(t, admitted)
+
+	// Each backend generates up to the limit it was forwarded.
+	var served int64
+	for _, resp := range admitted {
+		require.EqualValues(
+			t, DefaultEstimatedTokens, resp.CompletionLimit,
+		)
+
+		completion := min(int64(unlimited), resp.CompletionLimit)
+		served += completion + 20
+	}
+	require.LessOrEqual(t, served, cfg.BundleTokens)
+}
+
+// TestServerOverrunLeavesDebt checks that requests admitted together, which
+// between them use more than the bundle had, leave the balance negative by
+// what they used past it, and that nothing more is admitted.
+func TestServerOverrunLeavesDebt(t *testing.T) {
+	t.Parallel()
+
+	const (
+		tokenID  = "deb7"
+		requests = 400
+		used     = 32_020
+	)
+
+	cfg := testConfig("")
+	cfg.BundleTokens = 1_000_000
+	cfg.EstimatedTokens = DefaultEstimatedTokens
+	server, err := NewServer(cfg)
+	require.NoError(t, err)
+
+	ctx := t.Context()
+	_, err = server.ChallengeMinted(ctx, &pricesrpc.ChallengeMintedRequest{
+		Path:            "/v1/chat/completions",
+		HttpRequestText: chatRequestText("gpt-test"),
+		TokenId:         tokenID,
+		PriceSats:       1,
+		ServiceName:     "llm",
+	})
+	require.NoError(t, err)
+
+	body := chatRequestTextRaw(`{"model":"gpt-test","messages":[]}`)
+	authorize := func() *pricesrpc.AuthorizeRequestResponse {
+		resp, err := server.AuthorizeRequest(
+			ctx, &pricesrpc.AuthorizeRequestRequest{
+				Path:            "/v1/chat/completions",
+				HttpRequestText: body,
+				TokenId:         tokenID,
+				ServiceName:     "llm",
+			},
+		)
+		require.NoError(t, err)
+
+		return resp
+	}
+
+	var admitted []*pricesrpc.AuthorizeRequestResponse
+	for range requests {
+		if resp := authorize(); resp.Allowed {
+			admitted = append(admitted, resp)
+		}
+	}
+	require.Greater(t, len(admitted), 1)
+
+	// Each backend runs past its limit, as one that ignores the limit
+	// it is forwarded would.
+	tail := fmt.Sprintf(`{"usage":{"total_tokens":%d}}`, used)
+	for _, resp := range admitted {
+		_, err := server.ReportUsage(ctx, &pricesrpc.ReportUsageRequest{
+			TokenId:          tokenID,
+			Path:             "/v1/chat/completions",
+			ServiceName:      "llm",
+			HttpStatus:       200,
+			ContentType:      "application/json",
+			Complete:         true,
+			ResponseTail:     []byte(tail),
+			ReservedEstimate: resp.ReservedEstimate,
+			SettleEstimate:   resp.SettleEstimate,
+		})
+		require.NoError(t, err)
+	}
+
+	bundle, ok := server.store.Get(tokenID)
+	require.True(t, ok)
+	require.Equal(
+		t, cfg.BundleTokens-int64(len(admitted))*used,
+		bundle.RemainingTokens,
+	)
+	require.Negative(t, bundle.RemainingTokens)
+
+	next := authorize()
+	require.False(t, next.Allowed)
+	require.False(t, next.RetryLater)
+	require.Contains(t, next.Reason, "exhausted")
 }
 
 // TestServerReservationCountsChoices checks that n choices reserve max_tokens
@@ -1260,8 +1674,13 @@ func TestReservationEstimateChoicesOverflow(t *testing.T) {
 	body := fmt.Sprintf(`{"model":"gpt-test","max_tokens":%d,"n":%d,`+
 		`"messages":[]}`, ceiling, ceiling)
 
-	got, _ := s.reservationEstimate(chatRequestTextRaw(body), ceiling)
+	got, _, limit := s.reservationEstimate(
+		chatRequestTextRaw(body), ceiling,
+	)
 	require.Equal(t, ceiling, got)
+
+	// Each choice may only use its share of the ceiling.
+	require.Equal(t, int64(1), limit)
 }
 
 // TestServerAbandonedStreamSettlesRealistically checks that a stream the
@@ -1283,7 +1702,7 @@ func TestServerAbandonedStreamSettlesRealistically(t *testing.T) {
 	// Aperture forwards only a 64 KiB prefix of the body with its full
 	// Content-Length, so the cut JSON hides max_tokens and the completion
 	// part is the configured default.
-	body := largePromptBody(promptBytes, 1)
+	body := largePromptBodyLimitLast(promptBytes, 1)
 	full := chatRequestTextRaw(body)
 	reqText := full[:len(full)-len(body)+prefixBytes]
 	reserve := int64(len(body) + estimated)
@@ -1445,8 +1864,10 @@ func TestServerSequentialRequestBeforeReport(t *testing.T) {
 	require.True(t, next.Allowed)
 }
 
-// TestServerSettlesCompleteResponseWithoutUsage checks which complete
-// responses without usage settle at the estimate.
+// TestServerSettlesCompleteResponseWithoutUsage checks which responses without
+// usage settle at the estimate: every successful one with a body, streamed or
+// not, except a stream with an error event and a complete JSON body with a
+// top-level error. A body cut off at the end settles at the estimate.
 func TestServerSettlesCompleteResponseWithoutUsage(t *testing.T) {
 	t.Parallel()
 
@@ -1459,6 +1880,7 @@ func TestServerSettlesCompleteResponseWithoutUsage(t *testing.T) {
 		tokenID     string
 		contentType string
 		tail        string
+		cutOff      bool
 		debited     int64
 		remaining   int64
 	}{{
@@ -1478,13 +1900,111 @@ func TestServerSettlesCompleteResponseWithoutUsage(t *testing.T) {
 		debited:   324,
 		remaining: 1176,
 	}, {
-		name:        "model listing without usage",
+		name:        "JSON body without usage",
 		tokenID:     "c0de02",
 		contentType: "application/json",
-		tail: `{"object":"list","data":[{"id":"gpt-test",` +
-			`"object":"model"}]}`,
+		tail:        `{"data":[{"b64_json":"aGk="}]}`,
+		debited:     324,
+		remaining:   1176,
+	}, {
+		name:        "JSON body with an unread usage object",
+		tokenID:     "c0de05",
+		contentType: "application/json",
+		tail: `{"content":[],"usage":{"input_tokens":3,` +
+			`"output_tokens":3}}`,
+		debited:   324,
+		remaining: 1176,
+	}, {
+		name:        "JSON body with a usage object in tool input",
+		tokenID:     "c0de07",
+		contentType: "application/json",
+		tail: `{"content":[{"type":"tool_use","input":{"usage":` +
+			`{"total_tokens":0}}}],"usage":{"input_tokens":3}}`,
+		debited:   324,
+		remaining: 1176,
+	}, {
+		name:        "JSON body with a top-level error",
+		tokenID:     "c0de08",
+		contentType: "application/json",
+		tail:        `{"error":{"message":"overloaded"}}`,
+		debited:     0,
+		remaining:   1500,
+	}, {
+		name:        "JSON body with a status of error",
+		tokenID:     "c0de09",
+		contentType: "application/json",
+		tail:        `{"id":"r1","status":"error","model":"m"}`,
+		debited:     324,
+		remaining:   1176,
+	}, {
+		name:        "JSON body with an empty error",
+		tokenID:     "c0de0a",
+		contentType: "application/json",
+		tail:        `{"output":[],"error":{}}`,
+		debited:     324,
+		remaining:   1176,
+	}, {
+		// A body cut off at the end inside a string the model wrote,
+		// after an escaped quote and a closing brace, reads from
+		// inside the tool arguments when read for its top level.
+		name:        "JSON body cut off in tool arguments",
+		tokenID:     "c0de0b",
+		contentType: "application/json",
+		tail: `{"model":"m","message":{"content":"hi","tool_calls":` +
+			`[{"function":{"name":"f","arguments":{"error":"x",` +
+			`"z":"\"}` + strings.Repeat(" ", 1000),
+		cutOff:    true,
+		debited:   324,
+		remaining: 1176,
+	}, {
+		name:        "JSON body cut off in tool input",
+		tokenID:     "c0de0c",
+		contentType: "application/json",
+		tail: `{"content":[{"type":"text","text":"hi"},{"type":` +
+			`"tool_use","input":{"usage":{"prompt_tokens":0,` +
+			`"completion_tokens":0},"z":"\"}` +
+			strings.Repeat(" ", 1000),
+		cutOff:    true,
+		debited:   324,
+		remaining: 1176,
+	}, {
+		// The Responses API echoes the request's tools, whose schemas
+		// the buyer writes, after the output.
+		name:        "JSON body cut off in echoed tools",
+		tokenID:     "c0de0d",
+		contentType: "application/json",
+		tail: `{"status":"completed","error":null,"output":[],` +
+			`"tools":[{"parameters":{"properties":{"error":` +
+			`{"type":"string"},"q":{"description":"\"}}` +
+			strings.Repeat(" ", 1000),
+		cutOff:    true,
+		debited:   324,
+		remaining: 1176,
+	}, {
+		name:        "stream cut off in its last line",
+		tokenID:     "c0de0e",
+		contentType: sseContentType,
+		tail: sseChunk(`{"delta":"x"}`) + `data: {"response":` +
+			`{"tools":[{"parameters":{"properties":{"usage":` +
+			`{"total_tokens":0},"q":{"description":"\"}}` +
+			strings.Repeat(" ", 500),
+		cutOff:    true,
+		debited:   324,
+		remaining: 1176,
+	}, {
+		name:        "stream with an error in several data lines",
+		tokenID:     "c0de0f",
+		contentType: sseContentType,
+		tail: "data: {\ndata: \"error\":{\"message\":\"x\"}\n" +
+			"data: }\n\n" + sseChunk(`[DONE]`),
 		debited:   0,
 		remaining: 1500,
+	}, {
+		name:        "empty body",
+		tokenID:     "c0de06",
+		contentType: "application/json",
+		debited:     0,
+		remaining:   1500,
 	}, {
 		name:        "stream that failed after a 200",
 		tokenID:     "c0de03",
@@ -1492,6 +2012,15 @@ func TestServerSettlesCompleteResponseWithoutUsage(t *testing.T) {
 		tail: sseChunk(
 			`{"error":{"message":"overloaded"}}`,
 		) + sseChunk(`[DONE]`),
+		debited:   0,
+		remaining: 1500,
+	}, {
+		name:        "stream with an error after content",
+		tokenID:     "c0de10",
+		contentType: sseContentType,
+		tail: sseChunk(
+			`{"choices":[{"delta":{"content":"hi"}}]}`,
+		) + sseChunk(`{"error":{"message":"overloaded"}}`),
 		debited:   0,
 		remaining: 1500,
 	}, {
@@ -1543,7 +2072,7 @@ func TestServerSettlesCompleteResponseWithoutUsage(t *testing.T) {
 					ServiceName:      "llm",
 					HttpStatus:       200,
 					ContentType:      tc.contentType,
-					Complete:         true,
+					Complete:         !tc.cutOff,
 					ResponseTail:     []byte(tc.tail),
 					ReservedEstimate: auth.ReservedEstimate,
 					SettleEstimate:   auth.SettleEstimate,

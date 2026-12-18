@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lightninglabs/aperture/l402"
@@ -68,6 +69,10 @@ type meteringInfo struct {
 	// settleEstimate is the token count the pricer debits if the response
 	// ends without a usage object, echoed back in the usage report.
 	settleEstimate int64
+
+	// released is set by the first releaseReservation call, so the
+	// reservation is given back at most once.
+	released atomic.Bool
 }
 
 const (
@@ -114,6 +119,24 @@ func (s *Service) meteredPricer() (pricer.MeteredPricer, bool) {
 	mp, ok := s.pricer.(pricer.MeteredPricer)
 
 	return mp, ok
+}
+
+// refusesUpgrade reports whether the service refuses the request because it
+// asks to upgrade the connection while the service is metered. Metering reads
+// what was served from a response body, and the response to an upgrade is a
+// connection instead. An Upgrade header with no protocol asks for nothing.
+func (s *Service) refusesUpgrade(r *http.Request) bool {
+	if _, metered := s.meteredPricer(); !metered {
+		return false
+	}
+
+	for _, value := range r.Header.Values("Upgrade") {
+		if strings.TrimSpace(value) != "" {
+			return true
+		}
+	}
+
+	return false
 }
 
 // usageTailBytes returns the configured cap for the captured response body
@@ -335,10 +358,34 @@ func (p *Proxy) checkMeteredAccess(w http.ResponseWriter, r *http.Request,
 		return r, false
 	}
 
-	// Ask the upstream to end a stream with its usage, so the pricer can
-	// debit what was served rather than an estimate. This runs before
+	// Refuse a body the backend could read differently from the pricer,
+	// and ask the upstream to end a stream with its usage, so the pricer
+	// can debit what was served rather than an estimate. This runs before
 	// authorization so the pricer sizes the body the backend receives.
-	if err := requestStreamUsage(r); err != nil {
+	body, err := prepareMeteredBody(r)
+	switch {
+	case errors.Is(err, errAmbiguousBody):
+		log.Debugf("Refusing metered request for token %s: %v",
+			tokenID, err)
+		addCorsHeaders(w.Header())
+		sendDirectResponse(
+			w, r, http.StatusBadRequest, ambiguousBodyMessage,
+		)
+
+		return r, false
+
+	case errors.Is(err, errBodyTooLarge):
+		log.Debugf("Refusing metered request for token %s: %v",
+			tokenID, err)
+		addCorsHeaders(w.Header())
+		sendDirectResponse(
+			w, r, http.StatusRequestEntityTooLarge,
+			bodyTooLargeMessage,
+		)
+
+		return r, false
+
+	case err != nil:
 		log.Errorf("Error preparing metered request for token %s: %v",
 			tokenID, err)
 		sendDirectResponse(
@@ -403,13 +450,25 @@ func (p *Proxy) checkMeteredAccess(w http.ResponseWriter, r *http.Request,
 		return r, false
 	}
 
+	// Hold the backend to the completion length the reservation covers.
+	if body != nil && result.CompletionLimit > 0 {
+		data, limited := withCompletionLimit(
+			body.data, r.URL.Path, result.CompletionLimit,
+		)
+		if limited {
+			body.data = data
+			body.install(r, true)
+		}
+	}
+
 	// Strip the client's Accept-Encoding so the upstream response is
 	// observed as plaintext. If the client's Accept-Encoding were
-	// forwarded, the backend could return a gzip body, the usage tail
-	// would be compressed bytes with no parseable usage object, and the
-	// bundle would never be debited: unlimited free inference. With the
-	// header removed, Go's http.Transport adds its own Accept-Encoding:
-	// gzip and transparently decompresses, so res.Body yields plaintext.
+	// forwarded, the backend could return a gzip body, and the usage tail
+	// would be compressed bytes with no parseable usage object, so the
+	// response would settle at the estimate rather than its usage. With
+	// the header removed, Go's http.Transport adds its own
+	// Accept-Encoding: gzip and transparently decompresses, so res.Body
+	// yields plaintext.
 	r.Header.Del("Accept-Encoding")
 
 	// The request may proceed. Annotate it so the response modifier
@@ -559,10 +618,11 @@ func attachUsageObserver(res *http.Response) {
 		return
 	}
 
-	// Hijacked protocol upgrades bypass the regular body copy, so there is
-	// no meaningful usage to observe. The reservation still has to come
-	// back, though, so report an empty, incomplete usage rather than
-	// dropping it.
+	// A metered request never asks to upgrade, since the proxy refuses
+	// one that does, so the reverse proxy refuses a switch of protocols
+	// and answers 502. There is no body to observe, but the reservation
+	// has to come back, so report an empty, incomplete usage. The error
+	// handler's release that follows does nothing.
 	if res.StatusCode == http.StatusSwitchingProtocols {
 		releaseReservation(info, res.StatusCode)
 		return
@@ -572,6 +632,7 @@ func attachUsageObserver(res *http.Response) {
 		inner:    res.Body,
 		info:     info,
 		tail:     newTailBuffer(info.tailBytes),
+		framed:   bodyIsFramed(res),
 		schedule: defaultReportSchedule,
 		usage: pricer.Usage{
 			TokenID:          info.tokenID,
@@ -584,6 +645,16 @@ func attachUsageObserver(res *http.Response) {
 			SettleEstimate:   info.settleEstimate,
 		},
 	}
+}
+
+// bodyIsFramed reports whether the end of a response body is known, so that a
+// clean EOF means the backend sent all of it: the body has a length, chunked
+// framing, HTTP/2 framing, or gzip framing the transport checked when it
+// decompressed it. An HTTP/1.x body with none of these ends when the
+// connection closes, which a dropped connection does too.
+func bodyIsFramed(res *http.Response) bool {
+	return res.ContentLength >= 0 || len(res.TransferEncoding) > 0 ||
+		res.ProtoMajor >= 2 || res.Uncompressed
 }
 
 // releaseReservation reports an empty, incomplete usage for a metered request
@@ -600,8 +671,17 @@ func attachUsageObserver(res *http.Response) {
 // The report carries no body, so the pricer debits nothing and releases the
 // reservation in full, which is the right outcome for a request the backend
 // never served.
+//
+// A request is released at most once. The reverse proxy refuses a switch of
+// protocols the request did not ask for through its error handler, after the
+// response observer has already released it, and a second release could give
+// back another request's reservation of the same size.
 func releaseReservation(info *meteringInfo, httpStatus int) {
 	if info == nil || info.pricer == nil || info.reservedEstimate == 0 {
+		return
+	}
+
+	if info.released.Swap(true) {
 		return
 	}
 
@@ -627,11 +707,14 @@ type usageObservingBody struct {
 	usage    pricer.Usage
 	schedule reportSchedule
 
+	// framed is whether EOF means the body is complete. See bodyIsFramed.
+	framed bool
+
 	reportOnce sync.Once
 }
 
 // Read passes through to the wrapped body while capturing the tail. On EOF
-// the usage is reported as complete.
+// the usage is reported, as complete if the body is framed.
 func (b *usageObservingBody) Read(p []byte) (int, error) {
 	n, err := b.inner.Read(p)
 	if n > 0 {
@@ -639,7 +722,7 @@ func (b *usageObservingBody) Read(p []byte) (int, error) {
 	}
 
 	if err == io.EOF {
-		b.report(true)
+		b.report(b.framed)
 	}
 
 	return n, err

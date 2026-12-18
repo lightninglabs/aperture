@@ -3,6 +3,7 @@ package meterd
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/lightninglabs/aperture/pricesrpc"
@@ -210,9 +211,37 @@ func TestSettleSessionFallsBackToEstimate(t *testing.T) {
 		},
 		wantSat: 42,
 	}, {
+		// A body cut off at the end inside a string in tool input is
+		// not read from inside the tool input.
+		name: "JSON body cut off in tool input",
+		mutate: func(r *pricesrpc.SettleSessionRequest) {
+			r.Complete = false
+			r.ContentType = "application/json"
+			r.ResponseTail = []byte(`{"content":[{"type":` +
+				`"tool_use","input":{"usage":{` +
+				`"prompt_tokens":0,"completion_tokens":0},` +
+				`"z":"\"}` + strings.Repeat(" ", 100))
+		},
+		wantSat: 42,
+	}, {
 		name: "a model the seller never priced",
 		mutate: func(r *pricesrpc.SettleSessionRequest) {
 			r.HttpRequestText = chatRequestText("gpt-unpriced")
+			r.ResponseTail = []byte(sseChunk(
+				`{"choices":[],"usage":{"prompt_tokens":10,` +
+					`"completion_tokens":10,` +
+					`"total_tokens":20}}`,
+			))
+		},
+		wantSat: 42,
+	}, {
+		// A body a backend can read as another model than Go's
+		// encoding/json does is not priced at either model's rates.
+		name: "a case variant of the model key",
+		mutate: func(r *pricesrpc.SettleSessionRequest) {
+			r.HttpRequestText = chatRequestTextRaw(
+				`{"model":"gpt-unpriced","Model":"gpt-test"}`,
+			)
 			r.ResponseTail = []byte(sseChunk(
 				`{"choices":[],"usage":{"prompt_tokens":10,` +
 					`"completion_tokens":10,` +

@@ -33,9 +33,9 @@ func TestUsageDetailsAreOptional(t *testing.T) {
 			contentType = sseContentType
 			bare, extra = sseChunk(bare), sseChunk(extra)
 		}
-		want, found := extractUsage(contentType, []byte(bare))
+		want, found := extractUsage(contentType, []byte(bare), true)
 		require.True(t, found)
-		got, found := extractUsage(contentType, []byte(extra))
+		got, found := extractUsage(contentType, []byte(extra), true)
 		require.True(t, found)
 		require.Equal(t, want, got)
 

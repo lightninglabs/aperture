@@ -279,7 +279,10 @@ func TestCheckSessionMeteringAnnotates(t *testing.T) {
 	)
 	r.Header.Set("Accept-Encoding", "gzip")
 
-	annotated := p.checkSessionMetering(r, target)
+	annotated, proceed := p.checkSessionMetering(
+		httptest.NewRecorder(), r, target,
+	)
+	require.True(t, proceed)
 
 	info, ok := annotated.Context().Value(
 		sessionMeteringContextKey{},
@@ -300,6 +303,60 @@ func TestCheckSessionMeteringAnnotates(t *testing.T) {
 	body, err := io.ReadAll(annotated.Body)
 	require.NoError(t, err)
 	require.Equal(t, `{"model":"gpt-test"}`, string(body))
+}
+
+// TestCheckSessionMeteringRefusesAmbiguousBody asserts a bearer request whose
+// JSON body could be read as another model than the pricer reads is refused
+// before it reaches the backend, since its settlement prices the model the
+// pricer reads.
+func TestCheckSessionMeteringRefusesAmbiguousBody(t *testing.T) {
+	t.Parallel()
+
+	for _, body := range []string{
+		`{"model":"expensive","Model":"cheap"}`,
+		`{"model":"cheap","messages":[],"model":"expensive"}`,
+		`{"model":"cheap","x":NaN,"model":"expensive"}`,
+	} {
+		p := &Proxy{authenticator: newFakeSessionSettler()}
+		target := newSessionService(newFakeSessionPricer())
+
+		r := httptest.NewRequest(
+			http.MethodPost, "/v1/chat/completions",
+			strings.NewReader(body),
+		)
+
+		w := httptest.NewRecorder()
+		_, proceed := p.checkSessionMetering(w, r, target)
+		require.False(t, proceed, body)
+		require.Equal(t, http.StatusBadRequest, w.Code, body)
+	}
+}
+
+// TestCheckSessionMeteringRefusesLargeBody asserts a bearer request whose body
+// is over the cap, and so cannot be checked, is refused before it reaches the
+// backend.
+func TestCheckSessionMeteringRefusesLargeBody(t *testing.T) {
+	t.Parallel()
+
+	for size, code := range map[int]int{
+		maxStreamUsageBodyBytes:     0,
+		maxStreamUsageBodyBytes + 1: http.StatusRequestEntityTooLarge,
+	} {
+		p := &Proxy{authenticator: newFakeSessionSettler()}
+		target := newSessionService(newFakeSessionPricer())
+
+		r := httptest.NewRequest(
+			http.MethodPost, "/v1/chat/completions",
+			strings.NewReader(paddedBody(size)),
+		)
+
+		w := httptest.NewRecorder()
+		_, proceed := p.checkSessionMetering(w, r, target)
+		require.Equal(t, code == 0, proceed, size)
+		if code != 0 {
+			require.Equal(t, code, w.Code, size)
+		}
+	}
 }
 
 // TestL402AuthenticationSkipsSessionMetering verifies that an attached MPP
@@ -368,7 +425,10 @@ func TestCheckSessionMeteringSkips(t *testing.T) {
 			)
 			r.Header.Set("Accept-Encoding", "gzip")
 
-			annotated := p.checkSessionMetering(r, target)
+			annotated, proceed := p.checkSessionMetering(
+				httptest.NewRecorder(), r, target,
+			)
+			require.True(t, proceed)
 
 			_, ok := annotated.Context().Value(
 				sessionMeteringContextKey{},
@@ -408,10 +468,11 @@ func sessionResponse(t *testing.T, info *sessionMeteringInfo, status int,
 	ctx := context.WithValue(r.Context(), sessionMeteringContextKey{}, info)
 
 	res := &http.Response{
-		StatusCode: status,
-		Header:     make(http.Header),
-		Body:       io.NopCloser(strings.NewReader(body)),
-		Request:    r.WithContext(ctx),
+		StatusCode:    status,
+		Header:        make(http.Header),
+		Body:          io.NopCloser(strings.NewReader(body)),
+		ContentLength: int64(len(body)),
+		Request:       r.WithContext(ctx),
 	}
 	res.Header.Set("Content-Type", "text/event-stream")
 
@@ -470,6 +531,31 @@ func TestSessionSettlementOnCompletedResponse(t *testing.T) {
 		charged:   7,
 		actual:    19,
 	}, got)
+}
+
+// TestSessionSettlementOnUnframedResponse asserts a body with no length and no
+// chunked framing settles as incomplete even when read to EOF, since its end
+// cannot be told from a dropped connection.
+func TestSessionSettlementOnUnframedResponse(t *testing.T) {
+	t.Parallel()
+
+	fake := newFakeSessionPricer()
+	settler := newFakeSessionSettler()
+	res := sessionResponse(
+		t, sessionInfo(fake, settler), http.StatusOK,
+		"data: {\"usage\":{\"total_tokens\":40}}\n\ndata: [DONE]\n\n",
+	)
+	res.ContentLength = -1
+
+	attachSessionObserver(res)
+
+	_, err := io.ReadAll(res.Body)
+	require.NoError(t, err)
+	require.NoError(t, res.Body.Close())
+
+	usage := requireSettlement(t, fake)
+	require.False(t, usage.Complete)
+	requireReconciliation(t, settler)
 }
 
 // TestSessionSettlementOnAbortedResponse asserts a client that hangs up

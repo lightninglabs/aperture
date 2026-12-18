@@ -2,6 +2,7 @@ package meterd
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -52,19 +53,26 @@ func TestStoreBookDebitExhaust(t *testing.T) {
 	require.True(t, found)
 	require.EqualValues(t, 400, after.RemainingTokens)
 
-	// Over-debiting clamps the balance at zero rather than going
-	// negative.
+	// Over-debiting leaves the overrun on record as a negative balance
+	// rather than dropping it at zero.
 	after, found, err = s.Debit("token1", 600, 0)
 	require.NoError(t, err)
 	require.True(t, found)
-	require.EqualValues(t, 0, after.RemainingTokens)
+	require.EqualValues(t, -200, after.RemainingTokens)
 
-	// The exhausted bundle is still known, but has no balance left.
+	// The exhausted bundle is still known, but admits nothing.
 	auth, found, err = s.Authorize("token1", 0)
 	require.NoError(t, err)
 	require.True(t, found)
 	require.False(t, auth.Admitted)
-	require.EqualValues(t, 0, auth.Available)
+	require.EqualValues(t, -200, auth.Available)
+
+	// The balance stops at the smallest int64 rather than wrapping.
+	after, _, err = s.Debit("token1", math.MaxInt64, 0)
+	require.NoError(t, err)
+	after, _, err = s.Debit("token1", math.MaxInt64, 0)
+	require.NoError(t, err)
+	require.EqualValues(t, int64(math.MinInt64), after.RemainingTokens)
 }
 
 // TestStoreIdempotentBooking verifies that booking the same token twice does
