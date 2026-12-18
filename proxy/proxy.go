@@ -27,6 +27,7 @@ import (
 	"github.com/lightninglabs/aperture/l402"
 	"github.com/lightninglabs/aperture/mpp"
 	"github.com/lightninglabs/aperture/netutil"
+	"golang.org/x/net/http2"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -1162,9 +1163,21 @@ func publicResourceName(header *http.Header, serviceName,
 // cancellation while the request is still wanted comes from the proxy or the
 // backend, and a backend error that happens to coincide with a cancellation is
 // still a backend error.
+//
+// A client that resets its HTTP/2 stream while the proxy is still reading the
+// request body cancels the request's context and fails the read with a stream
+// error. Either of the two can end the request first.
 func requestCanceled(r *http.Request, err error) bool {
-	return errors.Is(r.Context().Err(), context.Canceled) &&
-		errors.Is(err, context.Canceled)
+	if !errors.Is(r.Context().Err(), context.Canceled) {
+		return false
+	}
+
+	var streamErr http2.StreamError
+	if errors.As(err, &streamErr) {
+		return streamErr.Code == http2.ErrCodeCancel
+	}
+
+	return errors.Is(err, context.Canceled)
 }
 
 // cutOffByWriteTimeout reports whether a canceled request was most likely

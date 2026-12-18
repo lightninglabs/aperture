@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,6 +15,8 @@ import (
 
 	"github.com/btcsuite/btclog/v2"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/h2c" //nolint:staticcheck // Serve as aperture does.
 )
 
 const (
@@ -302,6 +306,101 @@ func TestProxyErrorLogBackendFailure(t *testing.T) {
 	require.NotContains(t, logged, proxyCancelText)
 }
 
+// TestLogProxyErrorStreamReset checks that the error the proxy reads from the
+// body of a request whose HTTP/2 stream the client reset counts as a
+// cancellation. Whether the proxy fails with that error or with the canceled
+// context is a race, so the test reads the body itself. It covers both HTTP/2
+// servers aperture uses, as their stream errors can be of different types.
+func TestLogProxyErrorStreamReset(t *testing.T) {
+	tests := []struct {
+		name string
+		h2c  bool
+	}{
+		{name: "TLS"},
+		{name: "h2c", h2c: true},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			output := captureProxyLog(t)
+
+			p := &Proxy{}
+			arrived := make(chan struct{})
+			bodyErr := make(chan error, 1)
+			handler := http.HandlerFunc(
+				func(_ http.ResponseWriter, r *http.Request) {
+					close(arrived)
+					_, err := io.Copy(io.Discard, r.Body)
+					p.logProxyError(r, err)
+					bodyErr <- err
+				},
+			)
+
+			front := httptest.NewUnstartedServer(handler)
+			client := &http.Client{}
+			if test.h2c {
+				front.Config.Handler = h2c.NewHandler( //nolint:staticcheck
+					handler, &http2.Server{}, //nolint:staticcheck
+				)
+				front.Start()
+
+				protocols := new(http.Protocols)
+				protocols.SetUnencryptedHTTP2(true)
+				client.Transport = &http.Transport{
+					Protocols: protocols,
+				}
+			} else {
+				front.EnableHTTP2 = true
+				front.StartTLS()
+				client = front.Client()
+			}
+			t.Cleanup(front.Close)
+			t.Cleanup(client.CloseIdleConnections)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			// The body stays open, like the one of a streaming
+			// RPC.
+			body, bodyWriter := io.Pipe()
+			defer bodyWriter.Close()
+			req, err := http.NewRequestWithContext(
+				ctx, http.MethodPost, front.URL, body,
+			)
+			require.NoError(t, err)
+
+			failed := make(chan error, 1)
+			go func() {
+				resp, err := client.Do(req)
+				if err == nil {
+					resp.Body.Close()
+				}
+				failed <- err
+			}()
+
+			select {
+			case <-arrived:
+			case <-time.After(errorLogTimeout):
+				t.Fatal("request did not arrive")
+			}
+			cancel()
+
+			select {
+			case err := <-bodyErr:
+				require.ErrorContains(t, err, "CANCEL")
+				require.NotErrorIs(t, err, context.Canceled)
+			case <-time.After(errorLogTimeout):
+				t.Fatal("reading the body did not fail")
+			}
+			require.ErrorIs(t, <-failed, context.Canceled)
+
+			logged := output.String()
+			require.Contains(t, logged, proxyCancelText)
+			require.NotContains(t, logged, proxyErrText)
+		})
+	}
+}
+
 // TestLogProxyError checks which failures of a proxied request count as a
 // cancellation, and that the logged path cannot pass for another log line.
 func TestLogProxyError(t *testing.T) {
@@ -362,6 +461,35 @@ func TestLogProxyError(t *testing.T) {
 			err:      refused,
 			wantErr:  true,
 			wantText: "connection refused",
+		},
+		{
+			name: "stream reset by the client",
+			ctx:  canceledCtx,
+			err: fmt.Errorf("read: %w", http2.StreamError{
+				StreamID: 1,
+				Code:     http2.ErrCodeCancel,
+			}),
+			wantText: proxyCancelText,
+		},
+		{
+			// The backend reset the stream, the request is still
+			// wanted.
+			name: "stream reset on a live request",
+			ctx:  context.Background(),
+			err: http2.StreamError{
+				StreamID: 1,
+				Code:     http2.ErrCodeCancel,
+			},
+			wantErr: true,
+		},
+		{
+			name: "other stream error on a canceled request",
+			ctx:  canceledCtx,
+			err: http2.StreamError{
+				StreamID: 1,
+				Code:     http2.ErrCodeInternal,
+			},
+			wantErr: true,
 		},
 		{
 			name:    "expired deadline",
