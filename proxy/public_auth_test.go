@@ -156,7 +156,8 @@ func (p *publicAuthPricer) GetPrice(_ context.Context,
 }
 
 func (p *publicAuthPricer) AuthorizeRequest(_ context.Context,
-	_ *http.Request, _, _ string) (*pricer.AuthorizeResult, error) {
+	_ *http.Request, _, _ string, _ int64) (*pricer.AuthorizeResult,
+	error) {
 
 	p.authorizations++
 	return &pricer.AuthorizeResult{Allowed: true}, nil

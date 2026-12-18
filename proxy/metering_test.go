@@ -102,7 +102,8 @@ func (f *fakeMeteredPricer) ChallengeMinted(_ context.Context,
 }
 
 func (f *fakeMeteredPricer) AuthorizeRequest(_ context.Context,
-	_ *http.Request, _ string, _ string) (*pricer.AuthorizeResult, error) {
+	_ *http.Request, _ string, _ string, _ int64) (*pricer.AuthorizeResult,
+	error) {
 
 	return f.authorizeResult, f.authorizeErr
 }
@@ -538,7 +539,7 @@ func (f *flakyPricer) ChallengeMinted(context.Context, *http.Request, string,
 }
 
 func (f *flakyPricer) AuthorizeRequest(context.Context, *http.Request, string,
-	string) (*pricer.AuthorizeResult, error) {
+	string, int64) (*pricer.AuthorizeResult, error) {
 
 	return &pricer.AuthorizeResult{Allowed: true}, nil
 }
@@ -812,9 +813,42 @@ func TestMeteringTokenIDFromPaymentCredential(t *testing.T) {
 			t, mpp.IntentCharge,
 		)
 
-		tokenID, err := meteringTokenIDFromAuthHeader(&header)
+		tokenID, paidSats, err := meteringTokenIDFromAuthHeader(
+			&header,
+		)
 		require.NoError(t, err)
 		require.Equal(t, wantHash, tokenID)
+
+		// The amount comes from the challenge the credential
+		// answers.
+		require.EqualValues(t, 2000, paidSats)
+	})
+
+	t.Run("an L402 names no paid amount", func(t *testing.T) {
+		mac, wantTokenID := newTestMacaroon(t)
+		header := make(http.Header)
+		header.Set("Authorization", authHeaderForMacaroon(t, mac))
+
+		tokenID, paidSats, err := meteringTokenIDFromAuthHeader(
+			&header,
+		)
+		require.NoError(t, err)
+		require.Equal(t, wantTokenID, tokenID)
+		require.Zero(t, paidSats)
+	})
+
+	t.Run("an amount not in satoshis is not read", func(t *testing.T) {
+		for _, req := range []*mpp.ChargeRequest{
+			{Amount: "2000", Currency: "usd"},
+			{Amount: "2000.5", Currency: mpp.CurrencySat},
+			{Amount: "-2000", Currency: mpp.CurrencySat},
+			{Currency: mpp.CurrencySat},
+		} {
+			encoded, err := mpp.EncodeRequest(req)
+			require.NoError(t, err)
+			require.Zero(t, chargeAmountSats(encoded))
+		}
+		require.Zero(t, chargeAmountSats("not-base64url!!!"))
 	})
 
 	t.Run("session is not metered here", func(t *testing.T) {
@@ -822,14 +856,14 @@ func TestMeteringTokenIDFromPaymentCredential(t *testing.T) {
 		// metering a bearer request would charge the buyer twice.
 		header, _ := paymentCredentialHeader(t, mpp.IntentSession)
 
-		_, err := meteringTokenIDFromAuthHeader(&header)
+		_, _, err := meteringTokenIDFromAuthHeader(&header)
 		require.ErrorIs(t, err, errNoMeteredCredential)
 	})
 
 	t.Run("no credential at all is simply unmetered", func(t *testing.T) {
 		header := make(http.Header)
 
-		_, err := meteringTokenIDFromAuthHeader(&header)
+		_, _, err := meteringTokenIDFromAuthHeader(&header)
 		require.ErrorIs(t, err, errNoMeteredCredential)
 	})
 
@@ -839,7 +873,7 @@ func TestMeteringTokenIDFromPaymentCredential(t *testing.T) {
 		header := make(http.Header)
 		header.Set("Authorization", "Payment not-base64url!!!")
 
-		_, err := meteringTokenIDFromAuthHeader(&header)
+		_, _, err := meteringTokenIDFromAuthHeader(&header)
 		require.Error(t, err)
 		require.NotErrorIs(t, err, errNoMeteredCredential)
 	})
@@ -1050,7 +1084,7 @@ func TestMeteringSeesEveryL402HeaderForm(t *testing.T) {
 			header := make(http.Header)
 			header.Set(headerName, macHex)
 
-			got, err := meteringTokenIDFromAuthHeader(&header)
+			got, _, err := meteringTokenIDFromAuthHeader(&header)
 			require.NoError(t, err)
 			require.Equal(t, tokenID, got)
 		})
@@ -1062,7 +1096,7 @@ func TestMeteringSeesEveryL402HeaderForm(t *testing.T) {
 		header := make(http.Header)
 		header.Set("Macaroon", "not-a-macaroon")
 
-		_, err := meteringTokenIDFromAuthHeader(&header)
+		_, _, err := meteringTokenIDFromAuthHeader(&header)
 		require.Error(t, err)
 		require.NotErrorIs(t, err, errNoMeteredCredential)
 	})
@@ -1077,7 +1111,7 @@ func TestMeteringSeesEveryL402HeaderForm(t *testing.T) {
 			)
 			credHeader.Set("Macaroon", "not-a-macaroon")
 
-			got, err := meteringTokenIDFromAuthHeader(&credHeader)
+			got, _, err := meteringTokenIDFromAuthHeader(&credHeader)
 			require.NoError(t, err)
 			require.Equal(t, hash, got)
 		})

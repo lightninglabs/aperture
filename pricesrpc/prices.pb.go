@@ -243,7 +243,17 @@ type AuthorizeRequestRequest struct {
 	// The hex-encoded L402 token ID the request authenticated with.
 	TokenId string `protobuf:"bytes,3,opt,name=token_id,json=tokenId,proto3" json:"token_id,omitempty"`
 	// The name of the aperture service the request is for.
-	ServiceName   string `protobuf:"bytes,4,opt,name=service_name,json=serviceName,proto3" json:"service_name,omitempty"`
+	ServiceName string `protobuf:"bytes,4,opt,name=service_name,json=serviceName,proto3" json:"service_name,omitempty"`
+	// The amount in satoshis the request's credential paid, when aperture
+	// can read it from the verified credential, or zero when it cannot. A
+	// Payment charge credential names its amount in the challenge it
+	// answers; an L402 does not. Aperture has verified the payment, so a
+	// pricer that has no bundle for the token, for example because the
+	// booking expired before the payment arrived, may book one worth this
+	// amount rather than refuse the request. It may do so only if it never
+	// forgets a bundle a request has used, or a credential whose bundle is
+	// spent would be booked a fresh one.
+	PaidSats      int64 `protobuf:"varint,5,opt,name=paid_sats,json=paidSats,proto3" json:"paid_sats,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -304,6 +314,13 @@ func (x *AuthorizeRequestRequest) GetServiceName() string {
 		return x.ServiceName
 	}
 	return ""
+}
+
+func (x *AuthorizeRequestRequest) GetPaidSats() int64 {
+	if x != nil {
+		return x.PaidSats
+	}
+	return 0
 }
 
 type AuthorizeRequestResponse struct {
@@ -924,12 +941,13 @@ const file_prices_proto_rawDesc = "" +
 	"\n" +
 	"price_sats\x18\x04 \x01(\x03R\tpriceSats\x12!\n" +
 	"\fservice_name\x18\x05 \x01(\tR\vserviceName\"\x19\n" +
-	"\x17ChallengeMintedResponse\"\x97\x01\n" +
+	"\x17ChallengeMintedResponse\"\xb4\x01\n" +
 	"\x17AuthorizeRequestRequest\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12*\n" +
 	"\x11http_request_text\x18\x02 \x01(\tR\x0fhttpRequestText\x12\x19\n" +
 	"\btoken_id\x18\x03 \x01(\tR\atokenId\x12!\n" +
-	"\fservice_name\x18\x04 \x01(\tR\vserviceName\"\xe2\x01\n" +
+	"\fservice_name\x18\x04 \x01(\tR\vserviceName\x12\x1b\n" +
+	"\tpaid_sats\x18\x05 \x01(\x03R\bpaidSats\"\xe2\x01\n" +
 	"\x18AuthorizeRequestResponse\x12\x18\n" +
 	"\aallowed\x18\x01 \x01(\bR\aallowed\x12\x1d\n" +
 	"\n" +

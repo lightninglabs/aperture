@@ -94,9 +94,12 @@ type MeteredPricer interface {
 		serviceName string, priceSats int64) error
 
 	// AuthorizeRequest decides whether an authenticated request may
-	// proceed, based on the token's remaining balance.
+	// proceed, based on the token's remaining balance. paidSats is the
+	// amount the verified credential paid when the credential names it,
+	// and zero otherwise.
 	AuthorizeRequest(ctx context.Context, req *http.Request,
-		tokenID string, serviceName string) (*AuthorizeResult, error)
+		tokenID string, serviceName string,
+		paidSats int64) (*AuthorizeResult, error)
 
 	// ReportUsage reports the outcome of a proxied request so the pricer
 	// can debit the token's balance.

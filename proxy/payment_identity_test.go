@@ -34,16 +34,20 @@ func (paymentAuthenticator) FreshChallengeHeader(_ context.Context,
 	return http.Header{}, nil
 }
 
-// meteringRecorder records the token each metered request is charged to.
+// meteringRecorder records the token each metered request is charged to, and
+// the amount its credential paid.
 type meteringRecorder struct {
 	*fakeMeteredPricer
 	tokenIDs []string
+	paidSats []int64
 }
 
 func (m *meteringRecorder) AuthorizeRequest(_ context.Context,
-	_ *http.Request, tokenID, _ string) (*pricer.AuthorizeResult, error) {
+	_ *http.Request, tokenID, _ string,
+	paidSats int64) (*pricer.AuthorizeResult, error) {
 
 	m.tokenIDs = append(m.tokenIDs, tokenID)
+	m.paidSats = append(m.paidSats, paidSats)
 	return &pricer.AuthorizeResult{Allowed: true}, nil
 }
 
@@ -230,5 +234,40 @@ func TestPaymentCredentialCarriesNoL402Identity(t *testing.T) {
 			)
 			require.Equal(t, status, response.Code)
 		}
+	})
+}
+
+// TestMeteredPricerGetsPaidAmount checks that the pricer learns the amount a
+// Payment charge credential paid, read from the challenge it answers, and no
+// amount for an L402, whose credential does not name one.
+func TestMeteredPricerGetsPaidAmount(t *testing.T) {
+	t.Run("Payment", func(t *testing.T) {
+		payment, paymentTokenID := newPaymentCredential(t)
+		p, received, metering := newPaymentProxy(t, nil)
+		response := servePublicAuthRequest(
+			p, "/resource", "192.0.2.1", http.Header{
+				"Authorization": {payment},
+			},
+		)
+		require.Equal(t, http.StatusNoContent, response.Code)
+		<-received
+
+		require.Equal(t, []string{paymentTokenID}, metering.tokenIDs)
+		require.Equal(t, []int64{1}, metering.paidSats)
+	})
+
+	t.Run("L402", func(t *testing.T) {
+		token := newPublicAuthToken(t, 40)
+		p, received, metering := newPaymentProxy(t, nil, token.id)
+		response := servePublicAuthRequest(
+			p, "/resource", "192.0.2.1", http.Header{
+				"Authorization": {token.l402Value},
+			},
+		)
+		require.Equal(t, http.StatusNoContent, response.Code)
+		<-received
+
+		require.Equal(t, []string{token.id.String()}, metering.tokenIDs)
+		require.Equal(t, []int64{0}, metering.paidSats)
 	})
 }

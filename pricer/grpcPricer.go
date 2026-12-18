@@ -237,7 +237,8 @@ func (c GRPCPricer) ChallengeMinted(ctx context.Context, r *http.Request,
 // proceed, based on the token's remaining balance. It is part of the
 // MeteredPricer interface.
 func (c GRPCPricer) AuthorizeRequest(ctx context.Context, r *http.Request,
-	tokenID string, serviceName string) (*AuthorizeResult, error) {
+	tokenID string, serviceName string,
+	paidSats int64) (*AuthorizeResult, error) {
 
 	reqText, err := dumpRequest(r)
 	if err != nil {
@@ -250,6 +251,7 @@ func (c GRPCPricer) AuthorizeRequest(ctx context.Context, r *http.Request,
 			HttpRequestText: reqText,
 			TokenId:         tokenID,
 			ServiceName:     serviceName,
+			PaidSats:        paidSats,
 		},
 	)
 	if err != nil {

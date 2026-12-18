@@ -51,6 +51,21 @@ type ReservationExpirer interface {
 	ReservationsExpire() bool
 }
 
+// BundleKeeper is an optional interface a Store implements to report that it
+// never forgets a bundle a request has used: it keeps it across restarts and
+// deletes only bundles no request has used. Only then does the server book a
+// bundle for a paid token that has none, since a store that forgets used
+// bundles, such as one held only in memory, would sell a spent credential a
+// fresh balance. A store that does not implement it is taken to forget them.
+// The same holds for a store whose state is reset or rolled back while a
+// Payment charge credential it has seen can still be presented, so that must
+// not happen to a store that reports true.
+type BundleKeeper interface {
+	// KeepsUsedBundles reports whether every bundle a request has used
+	// is kept.
+	KeepsUsedBundles() bool
+}
+
 // Authorization is the outcome of a Store.Authorize call.
 type Authorization struct {
 	// Remaining is the bundle's unspent balance at decision time.
@@ -84,8 +99,9 @@ func AdmitReservation(remaining, reserved, estimate int64) bool {
 }
 
 // Compile-time checks that JSONStore satisfies Store and reports whether its
-// reservations expire.
+// reservations expire and whether it keeps used bundles.
 var (
 	_ Store              = (*JSONStore)(nil)
 	_ ReservationExpirer = (*JSONStore)(nil)
+	_ BundleKeeper       = (*JSONStore)(nil)
 )

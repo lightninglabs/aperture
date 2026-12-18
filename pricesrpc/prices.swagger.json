@@ -233,6 +233,11 @@
         "service_name": {
           "type": "string",
           "description": "The name of the aperture service the request is for."
+        },
+        "paid_sats": {
+          "type": "string",
+          "format": "int64",
+          "description": "The amount in satoshis the request's credential paid, when aperture\ncan read it from the verified credential, or zero when it cannot. A\nPayment charge credential names its amount in the challenge it\nanswers; an L402 does not. Aperture has verified the payment, so a\npricer that has no bundle for the token, for example because the\nbooking expired before the payment arrived, may book one worth this\namount rather than refuse the request. It may do so only if it never\nforgets a bundle a request has used, or a credential whose bundle is\nspent would be booked a fresh one."
         }
       }
     },

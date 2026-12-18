@@ -253,8 +253,8 @@ type serializingPricer struct {
 }
 
 func (s *serializingPricer) AuthorizeRequest(ctx context.Context,
-	r *http.Request, tokenID, serviceName string) (*pricer.AuthorizeResult,
-	error) {
+	r *http.Request, tokenID, serviceName string,
+	paidSats int64) (*pricer.AuthorizeResult, error) {
 
 	text, err := pricer.SerializeRequest(r)
 	if err != nil {
@@ -263,7 +263,7 @@ func (s *serializingPricer) AuthorizeRequest(ctx context.Context,
 	s.reqText = text
 
 	return s.fakeMeteredPricer.AuthorizeRequest(
-		ctx, r, tokenID, serviceName,
+		ctx, r, tokenID, serviceName, paidSats,
 	)
 }
 

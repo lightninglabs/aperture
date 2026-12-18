@@ -100,6 +100,37 @@ func bundleQuoteSats(bundleTokens int64, rates *ModelConfig) int64 {
 	return blendedValueSats(bundleTokens, rates, true)
 }
 
+// paidBundleTokens returns the tokens a payment of paidSats buys at the
+// model's blended rate, rounded down so the bundle is never worth more than
+// the payment. A model with no price has no rate to divide by, so it gets
+// the given standard bundle size.
+func paidBundleTokens(paidSats int64, config *ModelConfig,
+	bundleTokens int64) int64 {
+
+	rateSum := config.rates().rateSum()
+	if rateSum.Sign() <= 0 {
+		return bundleTokens
+	}
+
+	value := new(big.Int).Mul(
+		big.NewInt(paidSats), big.NewInt(2*perThousandTokens*1000),
+	)
+
+	return satInt64(quotient(value, rateSum, false))
+}
+
+// paidCoversQuote reports whether a paid amount covers a bundle quote, less
+// paidQuoteTolerancePercent of it.
+func paidCoversQuote(paidSats, quoteSats int64) bool {
+	paid := new(big.Int).Mul(big.NewInt(paidSats), big.NewInt(100))
+	needed := new(big.Int).Mul(
+		big.NewInt(quoteSats),
+		big.NewInt(100-paidQuoteTolerancePercent),
+	)
+
+	return paid.Cmp(needed) >= 0
+}
+
 // weightedDebit converts the value of a split usage count into bundle tokens,
 // rounded up. A cached prompt token contributes its discounted value rather
 // than the full fresh-input value.
