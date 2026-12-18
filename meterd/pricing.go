@@ -119,6 +119,69 @@ func weightedDebit(counts *usageCounts, config *ModelConfig) (int64, bool) {
 	return satInt64(debit), true
 }
 
+// promptBundleTokens converts prompt tokens into the bundle tokens to count
+// them as in an estimate, rounded up. See estimateBundleTokens.
+func promptBundleTokens(tokens int64, config *ModelConfig) int64 {
+	if config == nil {
+		return max(tokens, 0)
+	}
+
+	r := config.rates()
+
+	return estimateBundleTokens(tokens, r.input, r.rateSum())
+}
+
+// completionBundleTokens converts completion tokens into the bundle tokens to
+// count them as in an estimate, rounded up. See estimateBundleTokens.
+func completionBundleTokens(tokens int64, config *ModelConfig) int64 {
+	if config == nil {
+		return max(tokens, 0)
+	}
+
+	r := config.rates()
+
+	return estimateBundleTokens(tokens, r.output, r.rateSum())
+}
+
+// estimateBundleTokens counts tokens of one direction in bundle tokens, the
+// larger of the two ways a usage report can debit them. A report that splits
+// prompt from completion debits a token at its direction's rate against the
+// blended rate a bundle token is worth, which is twice the rate over the
+// rate sum. A report with only a total debits it as one bundle token. Without
+// usable rates the count is returned as it is.
+func estimateBundleTokens(tokens int64, rate, rateSum *big.Int) int64 {
+	if tokens <= 0 {
+		return 0
+	}
+
+	if rateSum.Sign() <= 0 {
+		return tokens
+	}
+
+	valueTwice := new(big.Int).Mul(big.NewInt(tokens), rate)
+	valueTwice.Mul(valueTwice, big.NewInt(2))
+
+	return max(tokens, satInt64(quotient(valueTwice, rateSum, true)))
+}
+
+// completionTokensWithin is the inverse of completionBundleTokens, rounded
+// down: the most completion tokens the given bundle tokens pay for.
+func completionTokensWithin(bundleTokens int64, config *ModelConfig) int64 {
+	if config == nil || bundleTokens <= 0 {
+		return max(bundleTokens, 0)
+	}
+
+	r := config.rates()
+	if r.output.Sign() <= 0 {
+		return bundleTokens
+	}
+
+	value := new(big.Int).Mul(big.NewInt(bundleTokens), r.rateSum())
+	outputTwice := new(big.Int).Mul(r.output, big.NewInt(2))
+
+	return min(bundleTokens, satInt64(quotient(value, outputTwice, false)))
+}
+
 // remainingValueSats values the remaining bundle tokens at the blended rate,
 // rounding down so the reported balance never exceeds the tokens available.
 func remainingValueSats(tokens int64, config *ModelConfig) int64 {
