@@ -121,8 +121,9 @@ func (c *backendCertCheck) check() error {
 }
 
 // WaitForBackendCerts blocks until the TLS certificate of every https service
-// that sets one can be loaded. Other services never use their certificate, so
-// it is not waited for. A backend may write its certificate only once it is
+// that sets one can be loaded. Other services never use their certificate, and
+// neither do services at an address where every https service sets
+// tlsskipverify, so theirs is not waited for. A backend may write its certificate only once it is
 // up, which can be long after aperture starts. A certificate file that does
 // not exist yet, or does not hold a certificate yet because it is still being
 // written, is waited for, and once a read has failed a file is taken only when
@@ -139,15 +140,18 @@ func WaitForBackendCerts(services []*Service, timeout time.Duration,
 		deadline = timer.C
 	}
 
-	var https []*Service
-	for _, service := range services {
-		if service.Protocol == protocolHTTPS {
-			https = append(https, service)
+	var (
+		unverified = unverifiedAddresses(services)
+		verified   []*Service
+	)
+	for _, service := range httpsServices(services) {
+		if _, ok := unverified[service.Address]; !ok {
+			verified = append(verified, service)
 		}
 	}
 
 	var (
-		certs   = &backendCertCheck{services: https}
+		certs   = &backendCertCheck{services: verified}
 		lastLog time.Time
 	)
 	for {
