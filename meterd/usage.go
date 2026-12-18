@@ -484,17 +484,6 @@ func skipJSONValue(dec *json.Decoder) error {
 	return nil
 }
 
-// maxTokensFromRequestText extracts the max_tokens hint from the JSON body of
-// a serialized HTTP request, as produced by httputil.DumpRequest. Zero is
-// returned when no positive max_tokens can be extracted. Both the OpenAI
-// max_tokens field and its newer max_completion_tokens alias are recognized,
-// preferring the larger of the two.
-func maxTokensFromRequestText(text string) int64 {
-	maxTokens, _ := completionFromRequestText(text)
-
-	return maxTokens
-}
-
 // completionFromRequestText returns a request's max_tokens hint and its n, in
 // one parse. Either is zero when absent or unparseable.
 func completionFromRequestText(text string) (int64, int64) {

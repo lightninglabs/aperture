@@ -648,6 +648,10 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 				"retry after %v", key, retryAfter)
 			addCorsHeaders(w.Header())
 			sendRateLimitResponse(w, r, retryAfter)
+
+			// A session request is charged when its credential is
+			// accepted, so one refused here gets the charge back.
+			returnSessionCharge(r)
 		}
 
 		return allowed
@@ -715,6 +719,19 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		// The session authenticator charged a session credential when
+		// it accepted it. Record the charge, so the request gets it back
+		// if it is refused below or the backend never answers. If L402
+		// won authentication, there was no session charge.
+		if !l402Verified {
+			var recorded bool
+			r, recorded = p.withSessionCharge(w, r)
+			if !recorded {
+				return
+			}
+			defer releaseSessionCharge(r)
+		}
+
 		// User is authenticated, apply rate limit with the L402 token
 		// ID if an L402 is what verified, and by IP otherwise.
 		// This runs before the metered check on purpose: that check
@@ -736,14 +753,14 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// An MPP session bearer request was already charged the
-		// challenge's per-unit estimate by the authenticator. Annotate
-		// it so the response modifier can reconcile that estimate
-		// against what the request turns out to cost. If L402 won
-		// authentication, the session authenticator did not make that
-		// initial charge, so there is nothing to reconcile.
-		if !l402Verified {
-			r = p.checkSessionMetering(r, target)
+		// An MPP session bearer request was already charged the amount
+		// of the challenge it echoes by the authenticator. Charge it the
+		// rest of the most it can cost, and annotate it so the response
+		// modifier can reconcile that charge against what the request
+		// turns out to cost.
+		r, proceed = p.checkSessionMetering(w, r, target, resourceName)
+		if !proceed {
+			return
 		}
 
 		// Inject receipt headers into the request context for the
@@ -806,6 +823,14 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			// headers and apply rate limit by L402 token, if an
 			// L402 is what verified.
 			r = p.injectReceiptContext(r, resourceName)
+			if !l402Verified {
+				var recorded bool
+				r, recorded = p.withSessionCharge(w, r)
+				if !recorded {
+					return
+				}
+				defer releaseSessionCharge(r)
+			}
 
 			if !checkRateLimit(l402Verified) {
 				return
@@ -1178,6 +1203,13 @@ func (p *Proxy) cutOffByWriteTimeout(r *http.Request) bool {
 		return false
 	}
 
+	// Only a server with a write timeout cuts a request off. The Tor
+	// server shares this proxy but has none.
+	server, _ := r.Context().Value(http.ServerContextKey).(*http.Server)
+	if server == nil || server.WriteTimeout <= 0 {
+		return false
+	}
+
 	proxied, ok := r.Context().Value(
 		proxiedRequestContextKey{},
 	).(proxiedRequest)
@@ -1287,7 +1319,7 @@ func (p *Proxy) UpdateServices(services []*Service) error {
 			attachUsageObserver(res)
 
 			// For MPP session bearer requests, observe it so the
-			// estimate deducted at request time is reconciled
+			// charge deducted at request time is reconciled
 			// against what the response actually cost.
 			attachSessionObserver(res)
 
@@ -1310,6 +1342,15 @@ func (p *Proxy) UpdateServices(services []*Service) error {
 				releaseReservation(
 					info, http.StatusBadGateway,
 				)
+			}
+
+			// A session request was charged when its credential was
+			// accepted. It gets the charge back if the backend failed
+			// or was too slow to answer, but not if the client hung
+			// up: the backend may have done the work by then, and no
+			// other payment is given back on a hang-up either.
+			if !requestCanceled(r, err) || p.cutOffByWriteTimeout(r) {
+				returnSessionCharge(r)
 			}
 
 			w.WriteHeader(http.StatusBadGateway)
@@ -2092,10 +2133,13 @@ func abortIfRequestDone(r *http.Request, err error) {
 	panic(http.ErrAbortHandler)
 }
 
-// handlePaymentRequired returns fresh challenge header fields and status code
-// to the client signaling that a payment is required to fulfil the request.
-func (p *Proxy) handlePaymentRequired(w http.ResponseWriter, r *http.Request,
-	target *Service, serviceName string, servicePrice int64) {
+// startChallenge admits a request to a fresh challenge, or answers it if no
+// challenge may be minted for it now. It returns the context to mint the
+// challenge under, which ends at the challenge deadline, and a function the
+// caller must call once the challenge is written, to end that context and give
+// back the request's challenge slot.
+func (p *Proxy) startChallenge(w http.ResponseWriter,
+	r *http.Request) (context.Context, func(), bool) {
 
 	// A request whose context is already done gets no challenge, so no
 	// invoice is minted for a client that is gone. A client that leaves
@@ -2116,10 +2160,11 @@ func (p *Proxy) handlePaymentRequired(w http.ResponseWriter, r *http.Request,
 	// many networks cannot pile up work on the invoice backend. This comes
 	// before the per-network limit, so a refused request does not use up
 	// its network's challenges, and it writes nothing.
+	release := func() {}
 	if slots := p.challengeSlots; slots != nil {
 		select {
 		case slots <- struct{}{}:
-			defer func() { <-slots }()
+			release = func() { <-slots }
 
 		default:
 			prefixLog.Debugf("Too many challenges in progress, " +
@@ -2130,7 +2175,7 @@ func (p *Proxy) handlePaymentRequired(w http.ResponseWriter, r *http.Request,
 				"too many challenges in progress",
 			)
 
-			return
+			return nil, nil, false
 		}
 	}
 
@@ -2141,7 +2186,10 @@ func (p *Proxy) handlePaymentRequired(w http.ResponseWriter, r *http.Request,
 		timeout = defaultChallengeTimeout
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), timeout)
-	defer cancel()
+	done := func() {
+		cancel()
+		release()
+	}
 
 	// Every challenge mints invoices before anyone has paid, so bound how
 	// many one client network can request before touching the invoice
@@ -2156,10 +2204,25 @@ func (p *Proxy) handlePaymentRequired(w http.ResponseWriter, r *http.Request,
 				"retry after %v", key, retryAfter)
 			addCorsHeaders(w.Header())
 			sendRateLimitResponse(w, r, retryAfter)
+			done()
 
-			return
+			return nil, nil, false
 		}
 	}
+
+	return ctx, done, true
+}
+
+// handlePaymentRequired returns fresh challenge header fields and status code
+// to the client signaling that a payment is required to fulfil the request.
+func (p *Proxy) handlePaymentRequired(w http.ResponseWriter, r *http.Request,
+	target *Service, serviceName string, servicePrice int64) {
+
+	ctx, done, ok := p.startChallenge(w, r)
+	if !ok {
+		return
+	}
+	defer done()
 
 	// The intents a challenge can carry ask different questions of the
 	// pricer. L402 and the MPP charge intent quote a one-shot purchase,

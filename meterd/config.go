@@ -104,8 +104,10 @@ type Config struct {
 
 	// EstimatedTokens is the per-request token estimate reserved on
 	// authorization when the request carries no max_tokens hint. It bounds
-	// concurrent overdraw on a near-empty bundle.
-	EstimatedTokens int64 `yaml:"estimatedtokens" long:"estimatedtokens" description:"Per-request token estimate reserved on authorization to bound concurrent overdraw"`
+	// concurrent overdraw on a near-empty bundle. A session request that
+	// sets no output limit is quoted at it, and aperture sets it as the
+	// request's output limit, so it also caps that request's output.
+	EstimatedTokens int64 `yaml:"estimatedtokens" long:"estimatedtokens" description:"Per-request completion token estimate when a request sets no max_tokens; also the output limit aperture sets on such a session request"`
 
 	// PromptBytesPerToken is the body bytes counted as one prompt token.
 	// Raising it trades overdraw protection for concurrency. Zero uses the
