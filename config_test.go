@@ -1,11 +1,14 @@
 package aperture
 
 import (
+	"context"
 	"testing"
 	"time"
 
 	"github.com/goccy/go-yaml"
+	"github.com/lightninglabs/aperture/auth"
 	"github.com/lightninglabs/aperture/proxy"
+	"github.com/lightningnetwork/lnd/lntypes"
 	"github.com/stretchr/testify/require"
 )
 
@@ -28,6 +31,112 @@ func TestMPPChallengeExpiryConfig(t *testing.T) {
 	if err := cfg.validate(); err != nil {
 		require.NotContains(t, err.Error(), "challenge expiry")
 	}
+}
+
+// TestNanoAuthConfig verifies that the Nano charge options are only accepted
+// together with MPP, and that each one is checked at startup.
+func TestNanoAuthConfig(t *testing.T) {
+	const account = "nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3"
+
+	newCfg := func() *AuthConfig {
+		return &AuthConfig{
+			EnableMPP:          true,
+			MPPChallengeExpiry: 15 * time.Minute,
+			Network:            "regtest",
+			NanoAccount:        account,
+			NanoNodeURL:        "https://rpc.example.com",
+			NanoRawPerSat:      "1000000000000000000000",
+		}
+	}
+
+	// A good Nano section leaves only errors about the unrelated backend
+	// fields.
+	if err := newCfg().validate(); err != nil {
+		require.NotContains(t, err.Error(), "nano")
+	}
+
+	cfg := newCfg()
+	cfg.EnableMPP = false
+	require.ErrorContains(t, cfg.validate(), "nanoaccount requires enablempp")
+
+	cfg = newCfg()
+	cfg.NanoAccount = account[:64] + "1"
+	require.ErrorContains(t, cfg.validate(), "nanoaccount")
+
+	for _, rate := range []string{"", "0", "-5", "1.5", "abc"} {
+		cfg = newCfg()
+		cfg.NanoRawPerSat = rate
+		require.ErrorContains(t, cfg.validate(), "nanorawpersat", rate)
+	}
+
+	for _, u := range []string{"", "http://rpc.example.com",
+		"https://127.0.0.1:7076"} {
+
+		cfg = newCfg()
+		cfg.NanoNodeURL = u
+		require.Error(t, cfg.validate(), u)
+	}
+
+	// A local node is allowed once the operator opts in.
+	cfg = newCfg()
+	cfg.NanoNodeURL = "http://127.0.0.1:7076"
+	cfg.NanoAllowPrivateNode = true
+	if err := cfg.validate(); err != nil {
+		require.NotContains(t, err.Error(), "nano")
+	}
+
+	var parsed Config
+	require.NoError(t, yaml.Unmarshal([]byte(
+		"authenticator:\n  nanoaccount: "+account+
+			"\n  nanonodeurl: https://rpc.example.com\n"+
+			"  nanorawpersat: \"1000\"\n",
+	), &parsed))
+	require.Equal(t, account, parsed.Authenticator.NanoAccount)
+	require.Equal(t, "1000", parsed.Authenticator.NanoRawPerSat)
+}
+
+// stubChargeStore is a charge store that records nothing, enough to build an
+// authenticator.
+type stubChargeStore struct{}
+
+func (stubChargeStore) ConsumeCharge(context.Context, lntypes.Hash, string,
+	time.Time) (bool, error) {
+
+	return true, nil
+}
+
+func (stubChargeStore) PruneConsumedCharges(context.Context,
+	time.Time) (int64, error) {
+
+	return 0, nil
+}
+
+// TestNewNanoAuthenticator checks that the auth config is turned into a Nano
+// charge authenticator that offers the configured account.
+func TestNewNanoAuthenticator(t *testing.T) {
+	cfg := &AuthConfig{
+		NanoAccount:   "nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3",
+		NanoNodeURL:   "https://rpc.example.com",
+		NanoRawPerSat: "1000",
+	}
+
+	nanoAuth, err := newNanoAuthenticator(
+		cfg, "realm", []byte("secret"), stubChargeStore{},
+	)
+	require.NoError(t, err)
+	require.Equal(t, auth.AuthSchemeMPP, nanoAuth.Scheme())
+
+	header, err := nanoAuth.FreshChallengeHeader(
+		context.Background(), "svc", 10,
+	)
+	require.NoError(t, err)
+	require.Contains(t, header.Get("WWW-Authenticate"), `method="nano"`)
+
+	cfg.NanoNodeURL = "https://10.0.0.1"
+	_, err = newNanoAuthenticator(
+		cfg, "realm", []byte("secret"), stubChargeStore{},
+	)
+	require.Error(t, err)
 }
 
 // TestTrustedProxiesConfig checks that trustedproxies is validated at startup,
