@@ -285,3 +285,60 @@ func (m *MultiAuthenticator) SettleSessionRequest(ctx context.Context,
 
 	return fmt.Errorf("no authenticator holds session %s", sessionID)
 }
+
+// The proxy reaches the session authenticator's request tracking through the
+// MultiAuthenticator that wraps it.
+var _ SessionRequestTracker = (*MultiAuthenticator)(nil)
+
+// SessionStopped returns the stop channel of the first wrapped authenticator
+// that tracks the session's requests.
+//
+// NOTE: This is part of the SessionRequestTracker interface.
+func (m *MultiAuthenticator) SessionStopped(sessionID string) <-chan struct{} {
+	for _, auth := range m.authenticators {
+		tracker, ok := auth.(SessionRequestTracker)
+		if !ok {
+			continue
+		}
+
+		if stop := tracker.SessionStopped(sessionID); stop != nil {
+			return stop
+		}
+	}
+
+	return nil
+}
+
+// BearerSessionRequest asks each wrapped authenticator that tracks session
+// requests for the session the bearer credential was counted against.
+//
+// NOTE: This is part of the SessionRequestTracker interface.
+func (m *MultiAuthenticator) BearerSessionRequest(
+	header *http.Header) (string, bool) {
+
+	for _, auth := range m.authenticators {
+		tracker, ok := auth.(SessionRequestTracker)
+		if !ok {
+			continue
+		}
+
+		if sessionID, ok := tracker.BearerSessionRequest(header); ok {
+			return sessionID, true
+		}
+	}
+
+	return "", false
+}
+
+// EndSessionRequest reports the end of a request to every wrapped authenticator
+// that tracks session requests. Only the one that charged the request counts
+// it, and the others ignore a session they do not know.
+//
+// NOTE: This is part of the SessionRequestTracker interface.
+func (m *MultiAuthenticator) EndSessionRequest(sessionID string) {
+	for _, auth := range m.authenticators {
+		if tracker, ok := auth.(SessionRequestTracker); ok {
+			tracker.EndSessionRequest(sessionID)
+		}
+	}
+}
