@@ -336,8 +336,7 @@ func (s *MPPSessionsStore) CreditSession(ctx context.Context, sessionID string,
 }
 
 // DeductSessionBalance atomically adds the given amount to the session's
-// spent counter. The caller is responsible for checking that the deduction
-// does not exceed the deposit balance.
+// spent counter, if the session is open and its balance covers the amount.
 //
 // NOTE: This implements the auth.SessionStore interface.
 func (s *MPPSessionsStore) DeductSessionBalance(ctx context.Context,
@@ -367,9 +366,8 @@ func (s *MPPSessionsStore) DeductSessionBalance(ctx context.Context,
 			return err
 		}
 		if rows == 0 {
-			return fmt.Errorf("session %s: not found, "+
-				"closed, or insufficient balance",
-				sessionID)
+			return fmt.Errorf("session %s: %w", sessionID,
+				auth.ErrSessionBalanceShort)
 		}
 		return nil
 	})
