@@ -203,3 +203,34 @@ func TestAdminRESTBodyLimit(t *testing.T) {
 	)
 	require.Equal(t, http.StatusOK, status)
 }
+
+// TestAdminRESTIgnoresHost makes sure the admin REST API decides on the
+// macaroon alone, whatever the request's Host is. Only the dashboard, which
+// adds the macaroon itself, checks the Host.
+func TestAdminRESTIgnoresHost(t *testing.T) {
+	url, macHex, _ := startAdminREST(t)
+
+	for _, host := range []string{"localhost", "evil.example:8090"} {
+		for _, mac := range []string{"", macHex} {
+			req, err := http.NewRequest(
+				http.MethodGet, url+"/api/admin/services", nil,
+			)
+			require.NoError(t, err)
+			req.Host = host
+			if mac != "" {
+				req.Header.Set("Grpc-Metadata-Macaroon", mac)
+			}
+
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			_, _ = io.Copy(io.Discard, resp.Body)
+			require.NoError(t, resp.Body.Close())
+
+			want := http.StatusUnauthorized
+			if mac != "" {
+				want = http.StatusOK
+			}
+			require.Equal(t, want, resp.StatusCode, "host %q", host)
+		}
+	}
+}

@@ -244,6 +244,12 @@ Changes that need attention when upgrading from an earlier version:
 * `postgres.requireSSL`, from the old sample config, was never read, so
   aperture connected to postgres without SSL. Startup now fails on it; use
   `postgres.requiressl`, which requires SSL when set to `true`.
+* The dashboard now only answers a request whose `Host` is `localhost` or a
+  loopback IP literal (any IP literal on an `admin.dashboardallownonloopback`
+  listener). A dashboard opened by the machine's hostname now falls through
+  on the main listener, and one opened by a DNS name on a dedicated listener
+  gets a 403. Browse to `localhost` or a loopback IP such as `127.0.0.1`, or,
+  on an `admin.dashboardallownonloopback` listener, to its IP address.
 
 ## Admin API
 
@@ -294,7 +300,8 @@ and token administration.
 
 The dashboard communicates with the admin API through a server-side proxy that
 injects the macaroon automatically, so no client-side credentials are needed.
-Access is restricted to loopback connections for security.
+Access is restricted to direct loopback connections addressed to localhost or
+a loopback IP.
 
 See [docs/dashboard.md](docs/dashboard.md) for setup and screenshots.
 
