@@ -37,10 +37,10 @@ service Prices {
     /*
     QuoteSession prices a single request drawn against a prepaid MPP session
     balance. GetPrice quotes a whole one-shot purchase, which for a metered
-    pricer is a token bundle; this quotes the estimated cost of the one
-    request in hand. That estimate is what a session challenge advertises as
-    its per-unit amount and what aperture deducts from the session balance
-    before proxying.
+    pricer is a token bundle; this quotes the most the one request in hand
+    can cost. A session challenge advertises the quote as its per-unit
+    amount, and aperture holds it against the session balance before
+    proxying, charging more than the challenge it was paid with if needed.
     */
     rpc QuoteSession (QuoteSessionRequest) returns (QuoteSessionResponse);
 
@@ -48,10 +48,10 @@ service Prices {
     SettleSession costs a response that was served against a session balance
     and returns what the request should actually have cost, derived from the
     captured response excerpt in the same way ReportUsage derives a debit.
-    Aperture already deducted an estimate before proxying, so it reconciles
-    the difference against the session's balance. Unlike ReportUsage, the
-    balance itself lives in aperture rather than in the pricer: the pricer
-    costs, aperture holds and moves the funds.
+    Aperture already deducted at least the request's quote before proxying,
+    so it reconciles the difference against the session's balance. Unlike
+    ReportUsage, the balance itself lives in aperture rather than in the pricer:
+    the pricer costs, aperture holds and moves the funds.
     */
     rpc SettleSession (SettleSessionRequest) returns (SettleSessionResponse);
 }
@@ -195,17 +195,52 @@ message QuoteSessionRequest {
     // The session the request will be served against. Empty when the quote is
     // for a fresh challenge, which is minted before any session exists.
     string session_id = 4;
+
+    // The pricing fields of the request body, read by aperture from the
+    // whole body. When set, the pricer must price from them rather than from
+    // http_request_text, which holds only a prefix of a large body.
+    //
+    // Aperture sets them for every session request whose body is a JSON
+    // object it could read, and sets them empty for a request with no
+    // body. A pricer that prices from them should refuse a
+    // request with a session_id and no fields, since its body is not one
+    // the pricer can bound.
+    RequestFields request_fields = 5;
+}
+
+// RequestFields are the fields of a JSON request body that its cost depends
+// on, read by aperture from the whole body.
+message RequestFields {
+    // The model the request asks for.
+    string model = 1;
+
+    // The largest of max_tokens, max_completion_tokens and
+    // max_output_tokens, or zero if the body sets none of them.
+    int64 max_tokens = 2;
+
+    // The number of choices to generate, the larger of n and llama.cpp's
+    // n_cmpl, or zero if the body sets neither.
+    int64 n = 3;
+
+    // The size of the whole request body in bytes.
+    int64 body_bytes = 4;
 }
 
 message QuoteSessionResponse {
-    // The estimated cost in satoshis of serving one request of this shape.
-    // This is the per-unit amount a session challenge advertises and the
-    // amount deducted from the session balance before proxying.
+    // The most serving this request can cost, in satoshis. This is the
+    // per-unit amount a session challenge advertises and the amount held
+    // against the session balance before proxying.
     int64 unit_price_sats = 1;
 
     // The deposit in satoshis to ask for when opening a fresh session. Zero
     // leaves the deposit to aperture's configured deposit multiplier.
     int64 deposit_sats = 2;
+
+    // The output tokens per choice that unit_price_sats covers when the
+    // request sets no output limit. Aperture sets it as the limit in the
+    // field the backend reads before forwarding, so the backend cannot
+    // generate more than was paid for. Zero if the request sets its own.
+    int64 max_tokens = 3;
 }
 
 message SettleSessionRequest {
@@ -235,7 +270,7 @@ message SettleSessionRequest {
     // trailing chunks, including any final usage object.
     bytes response_tail = 8;
 
-    // The estimate in satoshis aperture already deducted from the session
+    // The amount in satoshis aperture already deducted from the session
     // balance before proxying this request.
     int64 estimate_sats = 9;
 
@@ -243,11 +278,16 @@ message SettleSessionRequest {
     // way an L402 token bundle does, so the request is echoed back here for
     // the pricer to resolve the model it must be costed at.
     string http_request_text = 10;
+
+    // The pricing fields of the request body, read by aperture from the
+    // whole body. When set, the pricer must resolve the model from them
+    // rather than from http_request_text.
+    RequestFields request_fields = 11;
 }
 
 message SettleSessionResponse {
     // What the request actually cost, in satoshis. Aperture reconciles this
-    // against the estimate it already deducted, charging the shortfall or
-    // giving back the excess.
+    // against the amount it already deducted, charging the shortfall out of
+    // the session's free balance or giving back the excess.
     int64 cost_sats = 1;
 }

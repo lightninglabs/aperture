@@ -608,7 +608,17 @@ type QuoteSessionRequest struct {
 	ServiceName string `protobuf:"bytes,3,opt,name=service_name,json=serviceName,proto3" json:"service_name,omitempty"`
 	// The session the request will be served against. Empty when the quote is
 	// for a fresh challenge, which is minted before any session exists.
-	SessionId     string `protobuf:"bytes,4,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	SessionId string `protobuf:"bytes,4,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	// The pricing fields of the request body, read by aperture from the
+	// whole body. When set, the pricer must price from them rather than from
+	// http_request_text, which holds only a prefix of a large body.
+	//
+	// Aperture sets them for every session request whose body is a JSON
+	// object it could read, and sets them empty for a request with no
+	// body. A pricer that prices from them should refuse a
+	// request with a session_id and no fields, since its body is not one
+	// the pricer can bound.
+	RequestFields *RequestFields `protobuf:"bytes,5,opt,name=request_fields,json=requestFields,proto3" json:"request_fields,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -671,22 +681,110 @@ func (x *QuoteSessionRequest) GetSessionId() string {
 	return ""
 }
 
+func (x *QuoteSessionRequest) GetRequestFields() *RequestFields {
+	if x != nil {
+		return x.RequestFields
+	}
+	return nil
+}
+
+// RequestFields are the fields of a JSON request body that its cost depends
+// on, read by aperture from the whole body.
+type RequestFields struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The model the request asks for.
+	Model string `protobuf:"bytes,1,opt,name=model,proto3" json:"model,omitempty"`
+	// The largest of max_tokens, max_completion_tokens and
+	// max_output_tokens, or zero if the body sets none of them.
+	MaxTokens int64 `protobuf:"varint,2,opt,name=max_tokens,json=maxTokens,proto3" json:"max_tokens,omitempty"`
+	// The number of choices to generate, the larger of n and llama.cpp's
+	// n_cmpl, or zero if the body sets neither.
+	N int64 `protobuf:"varint,3,opt,name=n,proto3" json:"n,omitempty"`
+	// The size of the whole request body in bytes.
+	BodyBytes     int64 `protobuf:"varint,4,opt,name=body_bytes,json=bodyBytes,proto3" json:"body_bytes,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RequestFields) Reset() {
+	*x = RequestFields{}
+	mi := &file_prices_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RequestFields) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RequestFields) ProtoMessage() {}
+
+func (x *RequestFields) ProtoReflect() protoreflect.Message {
+	mi := &file_prices_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RequestFields.ProtoReflect.Descriptor instead.
+func (*RequestFields) Descriptor() ([]byte, []int) {
+	return file_prices_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *RequestFields) GetModel() string {
+	if x != nil {
+		return x.Model
+	}
+	return ""
+}
+
+func (x *RequestFields) GetMaxTokens() int64 {
+	if x != nil {
+		return x.MaxTokens
+	}
+	return 0
+}
+
+func (x *RequestFields) GetN() int64 {
+	if x != nil {
+		return x.N
+	}
+	return 0
+}
+
+func (x *RequestFields) GetBodyBytes() int64 {
+	if x != nil {
+		return x.BodyBytes
+	}
+	return 0
+}
+
 type QuoteSessionResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// The estimated cost in satoshis of serving one request of this shape.
-	// This is the per-unit amount a session challenge advertises and the
-	// amount deducted from the session balance before proxying.
+	// The most serving this request can cost, in satoshis. This is the
+	// per-unit amount a session challenge advertises and the amount held
+	// against the session balance before proxying.
 	UnitPriceSats int64 `protobuf:"varint,1,opt,name=unit_price_sats,json=unitPriceSats,proto3" json:"unit_price_sats,omitempty"`
 	// The deposit in satoshis to ask for when opening a fresh session. Zero
 	// leaves the deposit to aperture's configured deposit multiplier.
-	DepositSats   int64 `protobuf:"varint,2,opt,name=deposit_sats,json=depositSats,proto3" json:"deposit_sats,omitempty"`
+	DepositSats int64 `protobuf:"varint,2,opt,name=deposit_sats,json=depositSats,proto3" json:"deposit_sats,omitempty"`
+	// The output tokens per choice that unit_price_sats covers when the
+	// request sets no output limit. Aperture sets it as the limit in the
+	// field the backend reads before forwarding, so the backend cannot
+	// generate more than was paid for. Zero if the request sets its own.
+	MaxTokens     int64 `protobuf:"varint,3,opt,name=max_tokens,json=maxTokens,proto3" json:"max_tokens,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *QuoteSessionResponse) Reset() {
 	*x = QuoteSessionResponse{}
-	mi := &file_prices_proto_msgTypes[9]
+	mi := &file_prices_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -698,7 +796,7 @@ func (x *QuoteSessionResponse) String() string {
 func (*QuoteSessionResponse) ProtoMessage() {}
 
 func (x *QuoteSessionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_prices_proto_msgTypes[9]
+	mi := &file_prices_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -711,7 +809,7 @@ func (x *QuoteSessionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QuoteSessionResponse.ProtoReflect.Descriptor instead.
 func (*QuoteSessionResponse) Descriptor() ([]byte, []int) {
-	return file_prices_proto_rawDescGZIP(), []int{9}
+	return file_prices_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *QuoteSessionResponse) GetUnitPriceSats() int64 {
@@ -724,6 +822,13 @@ func (x *QuoteSessionResponse) GetUnitPriceSats() int64 {
 func (x *QuoteSessionResponse) GetDepositSats() int64 {
 	if x != nil {
 		return x.DepositSats
+	}
+	return 0
+}
+
+func (x *QuoteSessionResponse) GetMaxTokens() int64 {
+	if x != nil {
+		return x.MaxTokens
 	}
 	return 0
 }
@@ -748,20 +853,24 @@ type SettleSessionRequest struct {
 	// A capped tail of the response body. For SSE streams this contains the
 	// trailing chunks, including any final usage object.
 	ResponseTail []byte `protobuf:"bytes,8,opt,name=response_tail,json=responseTail,proto3" json:"response_tail,omitempty"`
-	// The estimate in satoshis aperture already deducted from the session
+	// The amount in satoshis aperture already deducted from the session
 	// balance before proxying this request.
 	EstimateSats int64 `protobuf:"varint,9,opt,name=estimate_sats,json=estimateSats,proto3" json:"estimate_sats,omitempty"`
 	// The full HTTP request serialized as text. A session books no model the
 	// way an L402 token bundle does, so the request is echoed back here for
 	// the pricer to resolve the model it must be costed at.
 	HttpRequestText string `protobuf:"bytes,10,opt,name=http_request_text,json=httpRequestText,proto3" json:"http_request_text,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// The pricing fields of the request body, read by aperture from the
+	// whole body. When set, the pricer must resolve the model from them
+	// rather than from http_request_text.
+	RequestFields *RequestFields `protobuf:"bytes,11,opt,name=request_fields,json=requestFields,proto3" json:"request_fields,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SettleSessionRequest) Reset() {
 	*x = SettleSessionRequest{}
-	mi := &file_prices_proto_msgTypes[10]
+	mi := &file_prices_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -773,7 +882,7 @@ func (x *SettleSessionRequest) String() string {
 func (*SettleSessionRequest) ProtoMessage() {}
 
 func (x *SettleSessionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_prices_proto_msgTypes[10]
+	mi := &file_prices_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -786,7 +895,7 @@ func (x *SettleSessionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SettleSessionRequest.ProtoReflect.Descriptor instead.
 func (*SettleSessionRequest) Descriptor() ([]byte, []int) {
-	return file_prices_proto_rawDescGZIP(), []int{10}
+	return file_prices_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *SettleSessionRequest) GetSessionId() string {
@@ -859,11 +968,18 @@ func (x *SettleSessionRequest) GetHttpRequestText() string {
 	return ""
 }
 
+func (x *SettleSessionRequest) GetRequestFields() *RequestFields {
+	if x != nil {
+		return x.RequestFields
+	}
+	return nil
+}
+
 type SettleSessionResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// What the request actually cost, in satoshis. Aperture reconciles this
-	// against the estimate it already deducted, charging the shortfall or
-	// giving back the excess.
+	// against the amount it already deducted, charging the shortfall out of
+	// the session's free balance or giving back the excess.
 	CostSats      int64 `protobuf:"varint,1,opt,name=cost_sats,json=costSats,proto3" json:"cost_sats,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -871,7 +987,7 @@ type SettleSessionResponse struct {
 
 func (x *SettleSessionResponse) Reset() {
 	*x = SettleSessionResponse{}
-	mi := &file_prices_proto_msgTypes[11]
+	mi := &file_prices_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -883,7 +999,7 @@ func (x *SettleSessionResponse) String() string {
 func (*SettleSessionResponse) ProtoMessage() {}
 
 func (x *SettleSessionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_prices_proto_msgTypes[11]
+	mi := &file_prices_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -896,7 +1012,7 @@ func (x *SettleSessionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SettleSessionResponse.ProtoReflect.Descriptor instead.
 func (*SettleSessionResponse) Descriptor() ([]byte, []int) {
-	return file_prices_proto_rawDescGZIP(), []int{11}
+	return file_prices_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *SettleSessionResponse) GetCostSats() int64 {
@@ -954,16 +1070,26 @@ const file_prices_proto_rawDesc = "" +
 	" \x01(\x03R\x0esettleEstimate\"_\n" +
 	"\x13ReportUsageResponse\x12!\n" +
 	"\fdebited_sats\x18\x01 \x01(\x03R\vdebitedSats\x12%\n" +
-	"\x0eremaining_sats\x18\x02 \x01(\x03R\rremainingSats\"\x97\x01\n" +
+	"\x0eremaining_sats\x18\x02 \x01(\x03R\rremainingSats\"\xd8\x01\n" +
 	"\x13QuoteSessionRequest\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12*\n" +
 	"\x11http_request_text\x18\x02 \x01(\tR\x0fhttpRequestText\x12!\n" +
 	"\fservice_name\x18\x03 \x01(\tR\vserviceName\x12\x1d\n" +
 	"\n" +
-	"session_id\x18\x04 \x01(\tR\tsessionId\"a\n" +
+	"session_id\x18\x04 \x01(\tR\tsessionId\x12?\n" +
+	"\x0erequest_fields\x18\x05 \x01(\v2\x18.pricesrpc.RequestFieldsR\rrequestFields\"q\n" +
+	"\rRequestFields\x12\x14\n" +
+	"\x05model\x18\x01 \x01(\tR\x05model\x12\x1d\n" +
+	"\n" +
+	"max_tokens\x18\x02 \x01(\x03R\tmaxTokens\x12\f\n" +
+	"\x01n\x18\x03 \x01(\x03R\x01n\x12\x1d\n" +
+	"\n" +
+	"body_bytes\x18\x04 \x01(\x03R\tbodyBytes\"\x80\x01\n" +
 	"\x14QuoteSessionResponse\x12&\n" +
 	"\x0funit_price_sats\x18\x01 \x01(\x03R\runitPriceSats\x12!\n" +
-	"\fdeposit_sats\x18\x02 \x01(\x03R\vdepositSats\"\xed\x02\n" +
+	"\fdeposit_sats\x18\x02 \x01(\x03R\vdepositSats\x12\x1d\n" +
+	"\n" +
+	"max_tokens\x18\x03 \x01(\x03R\tmaxTokens\"\xae\x03\n" +
 	"\x14SettleSessionRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x12\n" +
@@ -977,7 +1103,8 @@ const file_prices_proto_rawDesc = "" +
 	"\rresponse_tail\x18\b \x01(\fR\fresponseTail\x12#\n" +
 	"\restimate_sats\x18\t \x01(\x03R\festimateSats\x12*\n" +
 	"\x11http_request_text\x18\n" +
-	" \x01(\tR\x0fhttpRequestText\"4\n" +
+	" \x01(\tR\x0fhttpRequestText\x12?\n" +
+	"\x0erequest_fields\x18\v \x01(\v2\x18.pricesrpc.RequestFieldsR\rrequestFields\"4\n" +
 	"\x15SettleSessionResponse\x12\x1b\n" +
 	"\tcost_sats\x18\x01 \x01(\x03R\bcostSats2\xf7\x03\n" +
 	"\x06Prices\x12C\n" +
@@ -1000,7 +1127,7 @@ func file_prices_proto_rawDescGZIP() []byte {
 	return file_prices_proto_rawDescData
 }
 
-var file_prices_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
+var file_prices_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
 var file_prices_proto_goTypes = []any{
 	(*GetPriceRequest)(nil),          // 0: pricesrpc.GetPriceRequest
 	(*GetPriceResponse)(nil),         // 1: pricesrpc.GetPriceResponse
@@ -1011,28 +1138,31 @@ var file_prices_proto_goTypes = []any{
 	(*ReportUsageRequest)(nil),       // 6: pricesrpc.ReportUsageRequest
 	(*ReportUsageResponse)(nil),      // 7: pricesrpc.ReportUsageResponse
 	(*QuoteSessionRequest)(nil),      // 8: pricesrpc.QuoteSessionRequest
-	(*QuoteSessionResponse)(nil),     // 9: pricesrpc.QuoteSessionResponse
-	(*SettleSessionRequest)(nil),     // 10: pricesrpc.SettleSessionRequest
-	(*SettleSessionResponse)(nil),    // 11: pricesrpc.SettleSessionResponse
+	(*RequestFields)(nil),            // 9: pricesrpc.RequestFields
+	(*QuoteSessionResponse)(nil),     // 10: pricesrpc.QuoteSessionResponse
+	(*SettleSessionRequest)(nil),     // 11: pricesrpc.SettleSessionRequest
+	(*SettleSessionResponse)(nil),    // 12: pricesrpc.SettleSessionResponse
 }
 var file_prices_proto_depIdxs = []int32{
-	0,  // 0: pricesrpc.Prices.GetPrice:input_type -> pricesrpc.GetPriceRequest
-	2,  // 1: pricesrpc.Prices.ChallengeMinted:input_type -> pricesrpc.ChallengeMintedRequest
-	4,  // 2: pricesrpc.Prices.AuthorizeRequest:input_type -> pricesrpc.AuthorizeRequestRequest
-	6,  // 3: pricesrpc.Prices.ReportUsage:input_type -> pricesrpc.ReportUsageRequest
-	8,  // 4: pricesrpc.Prices.QuoteSession:input_type -> pricesrpc.QuoteSessionRequest
-	10, // 5: pricesrpc.Prices.SettleSession:input_type -> pricesrpc.SettleSessionRequest
-	1,  // 6: pricesrpc.Prices.GetPrice:output_type -> pricesrpc.GetPriceResponse
-	3,  // 7: pricesrpc.Prices.ChallengeMinted:output_type -> pricesrpc.ChallengeMintedResponse
-	5,  // 8: pricesrpc.Prices.AuthorizeRequest:output_type -> pricesrpc.AuthorizeRequestResponse
-	7,  // 9: pricesrpc.Prices.ReportUsage:output_type -> pricesrpc.ReportUsageResponse
-	9,  // 10: pricesrpc.Prices.QuoteSession:output_type -> pricesrpc.QuoteSessionResponse
-	11, // 11: pricesrpc.Prices.SettleSession:output_type -> pricesrpc.SettleSessionResponse
-	6,  // [6:12] is the sub-list for method output_type
-	0,  // [0:6] is the sub-list for method input_type
-	0,  // [0:0] is the sub-list for extension type_name
-	0,  // [0:0] is the sub-list for extension extendee
-	0,  // [0:0] is the sub-list for field type_name
+	9,  // 0: pricesrpc.QuoteSessionRequest.request_fields:type_name -> pricesrpc.RequestFields
+	9,  // 1: pricesrpc.SettleSessionRequest.request_fields:type_name -> pricesrpc.RequestFields
+	0,  // 2: pricesrpc.Prices.GetPrice:input_type -> pricesrpc.GetPriceRequest
+	2,  // 3: pricesrpc.Prices.ChallengeMinted:input_type -> pricesrpc.ChallengeMintedRequest
+	4,  // 4: pricesrpc.Prices.AuthorizeRequest:input_type -> pricesrpc.AuthorizeRequestRequest
+	6,  // 5: pricesrpc.Prices.ReportUsage:input_type -> pricesrpc.ReportUsageRequest
+	8,  // 6: pricesrpc.Prices.QuoteSession:input_type -> pricesrpc.QuoteSessionRequest
+	11, // 7: pricesrpc.Prices.SettleSession:input_type -> pricesrpc.SettleSessionRequest
+	1,  // 8: pricesrpc.Prices.GetPrice:output_type -> pricesrpc.GetPriceResponse
+	3,  // 9: pricesrpc.Prices.ChallengeMinted:output_type -> pricesrpc.ChallengeMintedResponse
+	5,  // 10: pricesrpc.Prices.AuthorizeRequest:output_type -> pricesrpc.AuthorizeRequestResponse
+	7,  // 11: pricesrpc.Prices.ReportUsage:output_type -> pricesrpc.ReportUsageResponse
+	10, // 12: pricesrpc.Prices.QuoteSession:output_type -> pricesrpc.QuoteSessionResponse
+	12, // 13: pricesrpc.Prices.SettleSession:output_type -> pricesrpc.SettleSessionResponse
+	8,  // [8:14] is the sub-list for method output_type
+	2,  // [2:8] is the sub-list for method input_type
+	2,  // [2:2] is the sub-list for extension type_name
+	2,  // [2:2] is the sub-list for extension extendee
+	0,  // [0:2] is the sub-list for field type_name
 }
 
 func init() { file_prices_proto_init() }
@@ -1046,7 +1176,7 @@ func file_prices_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_prices_proto_rawDesc), len(file_prices_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   12,
+			NumMessages:   13,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

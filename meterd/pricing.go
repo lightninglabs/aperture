@@ -100,6 +100,24 @@ func bundleQuoteSats(bundleTokens int64, rates *ModelConfig) int64 {
 	return blendedValueSats(bundleTokens, rates, true)
 }
 
+// maxCostSats prices the most a request can cost, in satoshis rounded up:
+// promptTokens at the full input rate, with no cache discount, plus
+// completionTokens for each of choices choices at the output rate.
+func maxCostSats(promptTokens, completionTokens, choices int64,
+	config *ModelConfig) int64 {
+
+	r := config.rates()
+	value := new(big.Int).Mul(big.NewInt(promptTokens), r.input)
+	completion := new(big.Int).Mul(
+		big.NewInt(completionTokens), big.NewInt(choices),
+	)
+	value.Add(value, completion.Mul(completion, r.output))
+
+	return satInt64(quotient(
+		value, big.NewInt(perThousandTokens*1000), true,
+	))
+}
+
 // weightedDebit converts the value of a split usage count into bundle tokens,
 // rounded up. A cached prompt token contributes its discounted value rather
 // than the full fresh-input value.

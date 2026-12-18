@@ -27,6 +27,13 @@ type mockSessionStore struct {
 	// credits records which session each already-credited payment hash
 	// funded, mirroring the unique index the durable store relies on.
 	credits map[lntypes.Hash]string
+
+	// closeErr, if set, fails every close the way a store error would.
+	closeErr error
+
+	// getErr, if set, fails every session read the way a store error
+	// would.
+	getErr error
 }
 
 func newMockSessionStore() *mockSessionStore {
@@ -62,6 +69,10 @@ func (m *mockSessionStore) GetSession(_ context.Context,
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	if m.getErr != nil {
+		return nil, m.getErr
+	}
 
 	s, ok := m.sessions[sessionID]
 	if !ok {
@@ -129,12 +140,14 @@ func (m *mockSessionStore) DeductSessionBalance(_ context.Context,
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	// The durable store only charges open sessions, and reports any
+	// session it cannot charge the same way.
 	s, ok := m.sessions[sessionID]
-	if !ok {
-		return fmt.Errorf("session not found")
-	}
-	if amount > s.DepositSats-s.SpentSats {
-		return fmt.Errorf("insufficient balance")
+	if !ok || s.Status != sessionStatusOpen ||
+		amount > s.DepositSats-s.SpentSats {
+
+		return fmt.Errorf("session %s: %w", sessionID,
+			ErrSessionBalanceShort)
 	}
 	s.SpentSats += amount
 	s.UpdatedAt = time.Now()
@@ -195,6 +208,10 @@ func (m *mockSessionStore) CloseSessionAndGetBalance(_ context.Context,
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	if m.closeErr != nil {
+		return 0, m.closeErr
+	}
 
 	s, ok := m.sessions[sessionID]
 	if !ok {
