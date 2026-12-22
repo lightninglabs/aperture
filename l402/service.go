@@ -124,7 +124,7 @@ func decodeServicesCaveatValue(s string) ([]Service, error) {
 			return nil, fmt.Errorf("%w: %v", ErrInvalidService,
 				"empty name")
 		}
-		tier, err := strconv.Atoi(tierStr)
+		tier, err := strconv.ParseUint(tierStr, 10, 8)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrInvalidService, err)
 		}
