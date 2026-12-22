@@ -131,3 +131,21 @@ func TestServicesCaveatRejectsSeparators(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []Service{{Name: "svc/v1/items"}}, services)
 }
+
+// TestDecodeServicesCaveatTierBounds verifies that out-of-range uint8 tier
+// values (negative or > 255) are rejected rather than silently wrapping.
+func TestDecodeServicesCaveatTierBounds(t *testing.T) {
+	t.Parallel()
+
+	invalidCases := []string{
+		"loop:-1",
+		"loop:256",
+		"loop:65536",
+	}
+	for _, tc := range invalidCases {
+		_, err := decodeServicesCaveatValue(tc)
+		if err == nil {
+			t.Fatalf("expected error for %q, got nil", tc)
+		}
+	}
+}
