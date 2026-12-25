@@ -287,7 +287,7 @@ func (a *MPPNanoAuthenticator) Accept(header *http.Header,
 
 	// An unconfirmed block is refused without being consumed, so the
 	// client can present it again once it is cemented.
-	if block.Confirmed != "true" {
+	if block.Confirmed != nanoRPCTrue {
 		log.Debugf("MPP nano: Block %x not confirmed", cred.hash[:])
 		return false
 	}

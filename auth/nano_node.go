@@ -25,6 +25,10 @@ const (
 	// nanoNodeMaxResponse bounds how much of a node's answer is read. A
 	// block_info answer is well under a kilobyte.
 	nanoNodeMaxResponse = 64 * 1024
+
+	// nanoRPCTrue is how the node RPC spells a true flag, both in
+	// requests (json_block) and in answers (confirmed).
+	nanoRPCTrue = "true"
 )
 
 // errNanoNodeAddress is returned when the node URL, or the address it
@@ -193,7 +197,7 @@ func (c *NanoNodeClient) BlockInfo(ctx context.Context,
 
 	body, err := json.Marshal(map[string]string{
 		"action":     "block_info",
-		"json_block": "true",
+		"json_block": nanoRPCTrue,
 		"hash":       strings.ToUpper(hex.EncodeToString(hash[:])),
 	})
 	if err != nil {

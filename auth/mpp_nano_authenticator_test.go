@@ -44,7 +44,7 @@ type fakeNanoNode struct {
 func (f *fakeNanoNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var req map[string]string
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil ||
-		req["action"] != "block_info" || req["json_block"] != "true" {
+		req["action"] != "block_info" || req["json_block"] != nanoRPCTrue {
 
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
@@ -109,13 +109,13 @@ func newTestNanoAuth(t *testing.T) (*MPPNanoAuthenticator, *fakeNanoNode,
 }
 
 // nanoChallenge mints a challenge and returns it with the amount it asks for.
-func nanoChallenge(t *testing.T, a *MPPNanoAuthenticator,
-	service string) (mpp.ChallengeEcho, string) {
+func nanoChallenge(t *testing.T,
+	a *MPPNanoAuthenticator) (mpp.ChallengeEcho, string) {
 
 	t.Helper()
 
 	header, err := a.FreshChallengeHeader(
-		context.Background(), service, testNanoPrice,
+		context.Background(), testNanoService, testNanoPrice,
 	)
 	require.NoError(t, err)
 
@@ -184,7 +184,7 @@ func TestMPPNanoChallengeAmount(t *testing.T) {
 
 	seen := make(map[string]bool)
 	for i := 0; i < 20; i++ {
-		_, amount := nanoChallenge(t, a, testNanoService)
+		_, amount := nanoChallenge(t, a)
 
 		v, ok := new(big.Int).SetString(amount, 10)
 		require.True(t, ok)
@@ -202,7 +202,7 @@ func TestMPPNanoChallengeAmount(t *testing.T) {
 func TestMPPNanoAcceptAndReceipt(t *testing.T) {
 	a, node, store := newTestNanoAuth(t)
 
-	challenge, amount := nanoChallenge(t, a, testNanoService)
+	challenge, amount := nanoChallenge(t, a)
 	hash := randomBlockHash(t)
 	node.setBlock(hash, "send", testNanoAccount, amount, true)
 
@@ -229,7 +229,7 @@ func TestMPPNanoReceiptNeedsAccept(t *testing.T) {
 
 	// A well formed credential for a live challenge proves nothing until
 	// the node has confirmed the block it names.
-	challenge, _ := nanoChallenge(t, a, testNanoService)
+	challenge, _ := nanoChallenge(t, a)
 	header := nanoCredentialHeader(t, challenge, randomBlockHash(t))
 	require.Nil(t, a.ReceiptHeader(header, testNanoService))
 }
@@ -237,7 +237,7 @@ func TestMPPNanoReceiptNeedsAccept(t *testing.T) {
 func TestMPPNanoRefusesReusedBlock(t *testing.T) {
 	a, node, _ := newTestNanoAuth(t)
 
-	challenge, amount := nanoChallenge(t, a, testNanoService)
+	challenge, amount := nanoChallenge(t, a)
 	hash := randomBlockHash(t)
 	node.setBlock(hash, "send", testNanoAccount, amount, true)
 
@@ -249,7 +249,7 @@ func TestMPPNanoRefusesReusedBlock(t *testing.T) {
 func TestMPPNanoConcurrentPresentations(t *testing.T) {
 	a, node, _ := newTestNanoAuth(t)
 
-	challenge, amount := nanoChallenge(t, a, testNanoService)
+	challenge, amount := nanoChallenge(t, a)
 	hash := randomBlockHash(t)
 	node.setBlock(hash, "send", testNanoAccount, amount, true)
 
@@ -279,7 +279,7 @@ func TestMPPNanoConcurrentPresentations(t *testing.T) {
 func TestMPPNanoUnconfirmedNotConsumed(t *testing.T) {
 	a, node, store := newTestNanoAuth(t)
 
-	challenge, amount := nanoChallenge(t, a, testNanoService)
+	challenge, amount := nanoChallenge(t, a)
 	hash := randomBlockHash(t)
 	node.setBlock(hash, "send", testNanoAccount, amount, false)
 
@@ -316,7 +316,7 @@ func TestMPPNanoRefusesWrongBlocks(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			a, node, store := newTestNanoAuth(t)
 
-			challenge, amount := nanoChallenge(t, a, testNanoService)
+			challenge, amount := nanoChallenge(t, a)
 			hash := randomBlockHash(t)
 			node.setBlock(
 				hash, tc.subtype, tc.payee,
@@ -333,7 +333,7 @@ func TestMPPNanoRefusesWrongBlocks(t *testing.T) {
 func TestMPPNanoRefusesUnknownBlock(t *testing.T) {
 	a, _, _ := newTestNanoAuth(t)
 
-	challenge, _ := nanoChallenge(t, a, testNanoService)
+	challenge, _ := nanoChallenge(t, a)
 	header := nanoCredentialHeader(t, challenge, randomBlockHash(t))
 	require.False(t, a.Accept(header, testNanoService))
 }
@@ -341,7 +341,7 @@ func TestMPPNanoRefusesUnknownBlock(t *testing.T) {
 func TestMPPNanoRefusesForeignChallenges(t *testing.T) {
 	a, node, _ := newTestNanoAuth(t)
 
-	challenge, amount := nanoChallenge(t, a, testNanoService)
+	challenge, amount := nanoChallenge(t, a)
 	hash := randomBlockHash(t)
 	node.setBlock(hash, "send", testNanoAccount, amount, true)
 
@@ -386,7 +386,7 @@ func TestMPPNanoFailsClosedOnStoreError(t *testing.T) {
 	a, node, store := newTestNanoAuth(t)
 	store.failWith = errors.New("database unavailable")
 
-	challenge, amount := nanoChallenge(t, a, testNanoService)
+	challenge, amount := nanoChallenge(t, a)
 	hash := randomBlockHash(t)
 	node.setBlock(hash, "send", testNanoAccount, amount, true)
 
